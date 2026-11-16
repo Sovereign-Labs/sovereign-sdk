@@ -76,3 +76,30 @@ async fn eth_get_logs_with_cursor_malformed_filter_returns_invalid_params() -> a
     assert_invalid_params(&response);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eth_get_logs_block_range_over_limit_returns_invalid_params() -> anyhow::Result<()> {
+    let rollup = setup_test_rollup(0, EVM_EXTENSION).await;
+    let client = Client::new();
+
+    // 10_001 blocks: one more than the cap. The range check runs before the head check,
+    // so the blocks do not need to exist.
+    let response = rpc_call(
+        &client,
+        rollup.http_addr,
+        "eth_getLogs",
+        json!([{
+            "fromBlock": "0x0",
+            "toBlock": "0x2710"
+        }]),
+    )
+    .await?;
+
+    assert_invalid_params(&response);
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("exceeds limit of 10000"),
+        "Expected the block range cap error, got: {message}"
+    );
+    Ok(())
+}

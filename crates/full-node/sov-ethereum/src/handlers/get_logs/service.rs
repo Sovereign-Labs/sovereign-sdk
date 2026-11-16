@@ -26,6 +26,13 @@ use std::ops::Range;
 use std::ops::RangeInclusive;
 use thiserror::Error;
 
+/// Maximum number of blocks a single `eth_getLogs` range may span.
+const MAX_BLOCK_RANGE: u64 = 10_000;
+/// Maximum number of addresses in a filter. Matches geth.
+const MAX_FILTER_ADDRESSES: usize = 1_000;
+/// Maximum number of values in each topic position of a filter. Matches geth.
+const MAX_FILTER_TOPIC_VALUES: usize = 1_000;
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Receipt for index {0} not found. The state may have already been pruned.")]
@@ -53,6 +60,14 @@ pub enum Error {
     InvalidCursorLogIdx { cursor: u32, range: Range<u32> },
     #[error(transparent)]
     ParseBlockNumber(ParseBlockNumberError),
+    #[error("Block range of {0} blocks exceeds limit of {MAX_BLOCK_RANGE}")]
+    BlockRangeTooLarge(u64),
+    #[error("Filter has {0} addresses, exceeds limit of {MAX_FILTER_ADDRESSES}")]
+    TooManyAddresses(usize),
+    #[error(
+        "Filter topic {position} has {count} values, exceeds limit of {MAX_FILTER_TOPIC_VALUES}"
+    )]
+    TooManyTopicValues { position: usize, count: usize },
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -67,9 +82,12 @@ impl From<Error> for ErrorObjectOwned {
             | Error::InvalidCursorTxIdx { .. }
             | Error::InvalidCursorLogIdx { .. } => rpc_resource_not_found(err.to_string()),
             Error::TooManyLogsInBlock(_, _) => rpc_limit_exceeded(err.to_string()),
-            Error::PendingBlock | Error::InvalidBlock(_) | Error::ParseBlockNumber(_) => {
-                rpc_invalid_params(err.to_string())
-            }
+            Error::PendingBlock
+            | Error::InvalidBlock(_)
+            | Error::ParseBlockNumber(_)
+            | Error::BlockRangeTooLarge(_)
+            | Error::TooManyAddresses(_)
+            | Error::TooManyTopicValues { .. } => rpc_invalid_params(err.to_string()),
         }
     }
 }
@@ -121,6 +139,7 @@ where
     }
 
     pub fn logs_for_filter(self) -> Result<LogsWithMaybeCursor> {
+        check_filter_size(&self.filter)?;
         match self.filter.block_option {
             FilterBlockOption::AtBlockHash(block_hash) => self.by_hash(block_hash),
             FilterBlockOption::Range {
@@ -156,6 +175,7 @@ where
                 "invalid block range params".to_string(),
             ));
         }
+        check_block_range_len(start, end)?;
         // Match expected eth_getLogs semantics: explicit numeric ranges that extend past
         // the current head should fail with invalid params instead of surfacing internal
         // "block not found/pruned" errors.
@@ -359,6 +379,31 @@ where
     }
 }
 
+/// Rejects filters whose address or topic sets are too large. Matching cost grows with these
+/// sets for every block and receipt scanned.
+fn check_filter_size(filter: &Filter) -> Result<()> {
+    if filter.address.len() > MAX_FILTER_ADDRESSES {
+        return Err(Error::TooManyAddresses(filter.address.len()));
+    }
+    for (position, topic) in filter.topics.iter().enumerate() {
+        if topic.len() > MAX_FILTER_TOPIC_VALUES {
+            return Err(Error::TooManyTopicValues {
+                position,
+                count: topic.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Rejects block ranges longer than [`MAX_BLOCK_RANGE`]. Expects `start <= end`.
+fn check_block_range_len(start: BlockNumber, end: BlockNumber) -> Result<()> {
+    if end - start >= MAX_BLOCK_RANGE {
+        return Err(Error::BlockRangeTooLarge((end - start).saturating_add(1)));
+    }
+    Ok(())
+}
+
 fn serialized_size(log: &LogWithExecutionTimestamp) -> usize {
     b"\"{address\":".len() + 44 // 20 byte address, hex-encoded + open/close quotes and 0x
         + b",\"data\":".len() + 4 + log.log.inner.data.data.len() * 2 // 32 byte data, hex-encoded + open/close quotes and 0x + quotation marks
@@ -377,10 +422,52 @@ fn serialized_size(log: &LogWithExecutionTimestamp) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::B256;
+    use alloy_primitives::{Address, B256};
+    use alloy_rpc_types::eth::Filter;
     use jsonrpsee::types::error::INVALID_PARAMS_CODE;
 
-    use super::Error;
+    use super::{
+        check_block_range_len, check_filter_size, Error, MAX_BLOCK_RANGE, MAX_FILTER_ADDRESSES,
+        MAX_FILTER_TOPIC_VALUES,
+    };
+
+    #[test]
+    fn block_range_at_limit_is_allowed() {
+        assert!(check_block_range_len(1_000, 1_000 + MAX_BLOCK_RANGE - 1).is_ok());
+    }
+
+    #[test]
+    fn block_range_over_limit_is_invalid_params() {
+        let err = check_block_range_len(1_000, 1_000 + MAX_BLOCK_RANGE).unwrap_err();
+        assert_eq!(
+            jsonrpsee::types::ErrorObjectOwned::from(err).code(),
+            INVALID_PARAMS_CODE
+        );
+    }
+
+    #[test]
+    fn too_many_addresses_is_invalid_params() {
+        let addresses: Vec<Address> = (0..=MAX_FILTER_ADDRESSES)
+            .map(|i| Address::left_padding_from(&i.to_be_bytes()))
+            .collect();
+        let err = check_filter_size(&Filter::new().address(addresses)).unwrap_err();
+        assert_eq!(
+            jsonrpsee::types::ErrorObjectOwned::from(err).code(),
+            INVALID_PARAMS_CODE
+        );
+    }
+
+    #[test]
+    fn too_many_topic_values_is_invalid_params() {
+        let topics: Vec<B256> = (0..=MAX_FILTER_TOPIC_VALUES)
+            .map(|i| B256::left_padding_from(&i.to_be_bytes()))
+            .collect();
+        let err = check_filter_size(&Filter::new().event_signature(topics)).unwrap_err();
+        assert_eq!(
+            jsonrpsee::types::ErrorObjectOwned::from(err).code(),
+            INVALID_PARAMS_CODE
+        );
+    }
 
     #[test]
     fn receipt_pruned_maps_to_resource_not_found() {
