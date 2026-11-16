@@ -315,6 +315,7 @@ where
         methods: RpcModule<()>,
         cors_configuration: CorsConfiguration,
         max_rpc_response_body_size: u32,
+        request_timeout: Duration,
         rpc_aggregation: sov_metrics::RpcAggregationConfig,
     ) -> anyhow::Result<()> {
         let HttpServerStart {
@@ -329,6 +330,7 @@ where
             self.runner_shutdown.clone(),
             cors_configuration,
             max_rpc_response_body_size,
+            request_timeout,
             rpc_aggregation,
         )
         .await?;

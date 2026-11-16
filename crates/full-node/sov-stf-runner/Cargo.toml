@@ -39,7 +39,7 @@ sov-rollup-interface = { workspace = true }
 sov-shutdown = { workspace = true }
 sov-rollup-full-node-interface = { workspace = true }
 sov-metrics = { workspace = true }
-tower-http = { workspace = true, features = ["normalize-path", "cors"] }
+tower-http = { workspace = true, features = ["normalize-path", "cors", "timeout"] }
 tower-layer = "0.3.3"
 futures-util = "0.3.31"
 

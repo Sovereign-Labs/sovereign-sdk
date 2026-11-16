@@ -18,14 +18,18 @@ use sov_metrics::{track_metrics, HttpMetrics, RpcAggregationConfig, RpcStatsAggr
 use sov_shutdown::{BackgroundHandle, RunnerShutdownController};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tower::BoxError;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::NormalizePathLayer;
+use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
 use tower_layer::{Identity, Layer, Stack};
 mod id_provider;
 mod rpc_metrics;
+mod rpc_timeout;
 use rpc_metrics::RpcMetricsLayer;
+use rpc_timeout::RpcTimeoutLayer;
 use sov_rest_utils::get_client_ip;
 use sov_rest_utils::GetIPResult;
 use sov_rest_utils::SealedBlocksOnly;
@@ -97,6 +101,7 @@ pub(crate) async fn start_http_server(
     shutdown: RunnerShutdownController,
     cors_configuration: CorsConfiguration,
     max_rpc_response_body_size: u32,
+    request_timeout: Duration,
     rpc_aggregation: RpcAggregationConfig,
 ) -> anyhow::Result<HttpServerStart> {
     let rest_address = axum_listener.local_addr()?;
@@ -104,6 +109,7 @@ pub(crate) async fn start_http_server(
         methods,
         cors_configuration,
         max_rpc_response_body_size,
+        request_timeout,
         rpc_aggregation,
     );
 
@@ -119,7 +125,14 @@ pub(crate) async fn start_http_server(
 
     let handle = BackgroundHandle::spawn("http-server", async move {
         tracing::info!(%rest_address, "Starting HTTP server");
-        let mut router = router.layer(axum::middleware::from_fn(measure_time));
+        // Applied before `/rpc` is nested, so it covers only the REST routes. JSON-RPC calls have
+        // their own timeout in `rpc_module_to_router`, which returns a JSON-RPC error.
+        let mut router = router
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::GATEWAY_TIMEOUT,
+                request_timeout,
+            ))
+            .layer(axum::middleware::from_fn(measure_time));
         if let CorsConfiguration::Permissive = cors_configuration {
             router = router.layer(CorsLayer::permissive());
         }
@@ -171,6 +184,7 @@ pub fn rpc_module_to_router(
     methods: RpcModule<()>,
     cors_config: CorsConfiguration,
     max_response_body_size: u32,
+    request_timeout: Duration,
     rpc_aggregation: RpcAggregationConfig,
 ) -> (axum::Router, ServerHandle, Arc<RpcStatsAggregator>) {
     let (stop_handle, server_handle) = stop_channel();
@@ -193,12 +207,14 @@ pub fn rpc_module_to_router(
         methods.clone(),
         stop_handle.clone(),
         RpcMetricsLayer::new(aggregator.clone(), true),
+        RpcTimeoutLayer::new(request_timeout, methods.clone(), max_response_body_size),
         max_response_body_size,
     );
     let http_service = http_service(
-        methods,
+        methods.clone(),
         stop_handle,
         RpcMetricsLayer::new(aggregator.clone(), false),
+        RpcTimeoutLayer::new(request_timeout, methods, max_response_body_size),
         max_response_body_size,
     );
     let error_layer = HandleErrorLayer::new(|error: BoxError| async move {
@@ -218,6 +234,11 @@ pub fn rpc_module_to_router(
     let http_service = inject_addr_layer.layer(http_service);
     let ws_service = inject_addr_layer.layer(ws_service);
 
+    // jsonrpsee reads the whole request body before any RPC middleware runs, so the call
+    // timeout does not cover the upload. This limits the time between two received body chunks
+    // (not the total upload time). A stalled upload fails with an internal error.
+    let http_service = RequestBodyTimeoutLayer::new(request_timeout).layer(http_service);
+
     let router = axum::routing::get_service(ws_service)
         .post_service(http_service)
         .layer(cors_layer);
@@ -232,8 +253,9 @@ fn http_service(
     methods: Methods,
     stop_handle: StopHandle,
     metrics: RpcMetricsLayer,
+    timeout: RpcTimeoutLayer,
     max_response_body_size: u32,
-) -> TowerService<Stack<RpcMetricsLayer, Identity>, Identity> {
+) -> TowerService<Stack<RpcTimeoutLayer, Stack<RpcMetricsLayer, Identity>>, Identity> {
     // TODO: Into config.toml
     let config = ServerConfig::builder()
         .http_only()
@@ -242,7 +264,8 @@ fn http_service(
         .build();
 
     ServerBuilder::with_config(config)
-        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics))
+        // Metrics wrap the timeout, so timed-out calls are recorded with their error code.
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics).layer(timeout))
         .to_service_builder()
         .build(methods, stop_handle)
 }
@@ -251,8 +274,9 @@ fn ws_service(
     methods: Methods,
     stop_handle: StopHandle,
     metrics: RpcMetricsLayer,
+    timeout: RpcTimeoutLayer,
     max_response_body_size: u32,
-) -> TowerService<Stack<RpcMetricsLayer, Identity>, Identity> {
+) -> TowerService<Stack<RpcTimeoutLayer, Stack<RpcMetricsLayer, Identity>>, Identity> {
     // TODO: Into config.toml
     let config = ServerConfig::builder()
         .set_id_provider(HexIdProvider::default())
@@ -262,7 +286,8 @@ fn ws_service(
         .max_response_body_size(max_response_body_size)
         .build();
     ServerBuilder::with_config(config)
-        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics))
+        // Metrics wrap the timeout, so timed-out calls are recorded with their error code.
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics).layer(timeout))
         .to_service_builder()
         .build(methods, stop_handle)
 }
@@ -317,6 +342,14 @@ mod tests {
     const RPC_READ_METHOD: &str = "test_hello";
     const RPC_SUBSCRIBE_METHOD: &str = "subscribe_numbers";
     const RPC_UNSUBSCRIBE_METHOD: &str = "unsubscribe_numbers";
+    const RPC_SLOW_METHOD: &str = "test_slow";
+    const RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD: &str = "subscribe_slow_accept";
+    const RPC_SLOW_ACCEPT_UNSUBSCRIBE_METHOD: &str = "unsubscribe_slow_accept";
+    /// How long the slow-accept subscription waits before it accepts. Longer than the request
+    /// timeout in the tests that use it.
+    const SLOW_ACCEPT_DELAY: Duration = Duration::from_millis(300);
+    /// Longer than any request timeout used in these tests.
+    const SLOW_HANDLER_DURATION: Duration = Duration::from_secs(60);
 
     fn build_test_json_rpc() -> RpcModule<()> {
         let mut module = RpcModule::new(());
@@ -326,6 +359,30 @@ mod tests {
                 tracing::info!("Regular method '{}' called", RPC_READ_METHOD);
                 "hi"
             })
+            .unwrap();
+
+        module
+            .register_async_method(RPC_SLOW_METHOD, |_, _, _| async {
+                tokio::time::sleep(SLOW_HANDLER_DURATION).await;
+                "too late"
+            })
+            .unwrap();
+
+        module
+            .register_subscription(
+                RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD,
+                RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD,
+                RPC_SLOW_ACCEPT_UNSUBSCRIBE_METHOD,
+                |_, pending, _, _| async move {
+                    tokio::time::sleep(SLOW_ACCEPT_DELAY).await;
+                    let sub = pending.accept().await?;
+                    sub.send(JsonRawValue::from_string("1".to_string())?)
+                        .await?;
+                    // Keep the subscription open until the client unsubscribes.
+                    sub.closed().await;
+                    Ok(())
+                },
+            )
             .unwrap();
 
         module
@@ -369,11 +426,25 @@ mod tests {
     }
 
     fn build_test_axum_router() -> axum::Router<()> {
-        axum::Router::new().route("/", axum::routing::get(|| async { "hi" }))
+        axum::Router::new()
+            .route("/", axum::routing::get(|| async { "hi" }))
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(SLOW_HANDLER_DURATION).await;
+                    "too late"
+                }),
+            )
     }
 
     // Returns the shutdown controller used to stop the server.
     async fn build_and_start_test_server() -> (SocketAddr, RunnerShutdownController) {
+        start_test_server_with_timeout(Duration::from_secs(30)).await
+    }
+
+    async fn start_test_server_with_timeout(
+        request_timeout: Duration,
+    ) -> (SocketAddr, RunnerShutdownController) {
         let methods = build_test_json_rpc();
         let axum_router = build_test_axum_router();
         let shutdown = RunnerShutdownController::new();
@@ -386,6 +457,7 @@ mod tests {
             shutdown.clone(),
             CorsConfiguration::Restrictive,
             10 * 1024 * 1024,
+            request_timeout,
             RpcAggregationConfig::standard(),
         )
         .await
@@ -414,6 +486,159 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_rpc_call_times_out() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let ws_client = WsClientBuilder::default()
+            .build(&format!("ws://{addr}/rpc"))
+            .await?;
+
+        let error = ws_client
+            .request::<String, [u8; 0]>(RPC_SLOW_METHOD, [])
+            .await
+            .unwrap_err();
+        let jsonrpsee::core::client::Error::Call(error) = error else {
+            panic!("Expected a JSON-RPC error response, got: {error:?}");
+        };
+        assert_eq!(
+            error.code(),
+            rpc_timeout::REQUEST_TIMEOUT_CODE,
+            "A call that runs past the request timeout should fail with the timeout error code"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_call_times_out() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let http_client = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(format!("http://{addr}/rpc"))?;
+
+        let error = http_client
+            .request::<String, [u8; 0]>(RPC_SLOW_METHOD, [])
+            .await
+            .unwrap_err();
+        let jsonrpsee::core::client::Error::Call(error) = error else {
+            panic!("Expected a JSON-RPC error response, got: {error:?}");
+        };
+        assert_eq!(
+            error.code(),
+            rpc_timeout::REQUEST_TIMEOUT_CODE,
+            "An HTTP call that runs past the request timeout should fail with the timeout error code"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_batch_times_out_with_error_per_call() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let http_client = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(format!("http://{addr}/rpc"))?;
+        let mut batch = jsonrpsee::core::params::BatchRequestBuilder::new();
+        batch.insert(RPC_READ_METHOD, jsonrpsee::rpc_params![])?;
+        batch.insert(RPC_SLOW_METHOD, jsonrpsee::rpc_params![])?;
+
+        // The client fails to parse anything but an array with one response per call.
+        let responses = http_client.batch_request::<String>(batch).await?;
+        let error_codes: Vec<Option<i32>> = responses
+            .into_iter()
+            .map(|entry| entry.err().map(|error| error.code()))
+            .collect();
+        assert_eq!(
+            error_codes,
+            vec![
+                Some(rpc_timeout::REQUEST_TIMEOUT_CODE),
+                Some(rpc_timeout::REQUEST_TIMEOUT_CODE)
+            ],
+            "A batch that runs past the request timeout should return a timeout error for each call"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_slow_subscription_accept_is_not_timed_out() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let ws_client = WsClientBuilder::default()
+            .build(&format!("ws://{addr}/rpc"))
+            .await?;
+
+        let mut subscription = ws_client
+            .subscribe::<u64, [u8; 0]>(
+                RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD,
+                [],
+                RPC_SLOW_ACCEPT_UNSUBSCRIBE_METHOD,
+            )
+            .await?;
+        let first = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(
+            first, 1,
+            "A subscription that accepts after the request timeout should still deliver notifications"
+        );
+
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stalled_rpc_body_times_out() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        // Announce a 100-byte body but send only part of it, and then stall.
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                b"POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"jsonrpc\":",
+            )
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .expect("The server should answer a stalled body before the test timeout")?;
+
+        let status_line = response.lines().next().unwrap_or_default();
+        assert_eq!(
+            status_line, "HTTP/1.1 500 Internal Server Error",
+            "A JSON-RPC request whose body stalls past the request timeout should fail"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rest_request_times_out() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .expect("The server should answer a slow REST request before the test timeout")?;
+
+        let status_line = response.lines().next().unwrap_or_default();
+        assert_eq!(
+            status_line, "HTTP/1.1 504 Gateway Timeout",
+            "A REST request that runs past the request timeout should fail with 504"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_subscription() -> anyhow::Result<()> {
         let (addr, shutdown) = build_and_start_test_server().await;
 
@@ -436,6 +661,39 @@ mod tests {
         .await?;
         subscription.unsubscribe().await?;
         assert_eq!(numbers, (0..10).collect::<Vec<u64>>());
+
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_subscription_outlives_request_timeout() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let ws_client = WsClientBuilder::default()
+            .build(&format!("ws://{addr}/rpc"))
+            .await?;
+
+        let mut subscription = ws_client
+            .subscribe::<u64, [u8; 0]>(RPC_SUBSCRIBE_METHOD, [], RPC_UNSUBSCRIBE_METHOD)
+            .await?;
+
+        // Notifications arrive every 10 ms, so 30 of them span about 3x the request timeout.
+        let numbers = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut numbers: Vec<u64> = vec![];
+            for _ in 0..30 {
+                let number: u64 = subscription.next().await.unwrap().unwrap();
+                numbers.push(number);
+            }
+            numbers
+        })
+        .await?;
+        subscription.unsubscribe().await?;
+        assert_eq!(
+            numbers,
+            (0..30).collect::<Vec<u64>>(),
+            "The request timeout should not end a subscription"
+        );
 
         shutdown.shutdown();
         Ok(())

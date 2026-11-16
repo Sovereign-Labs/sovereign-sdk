@@ -1,8 +1,10 @@
 //! jsonrpsee middleware that records every JSON-RPC call — over both HTTP and
 //! WebSocket — into an in-process [`RpcStatsAggregator`], which aggregates
 //! per-method statistics and periodically flushes them to the metrics server.
-//! Calls whose future is dropped before completion (client disconnect or
-//! timeout) are recorded as cancelled via a drop guard. Slow calls
+//! Calls whose future is dropped before completion (for example, on client
+//! disconnect) are recorded as cancelled via a drop guard. Calls cut off by the
+//! request timeout (see `rpc_timeout`) are recorded as errors with their
+//! timeout error code instead, because that middleware runs inside this one. Slow calls
 //! additionally emit an individual metric point (capped per window) and a
 //! debug-level log line that includes the request parameters; parameters are
 //! deliberately kept out of the emitted metrics.
@@ -59,8 +61,8 @@ enum GuardTarget {
 }
 
 /// Records the call as cancelled when dropped before [`Self::complete`] —
-/// which happens exactly when the in-flight request future is dropped (client
-/// disconnect or timeout). Without this, the slowest calls — the ones clients
+/// which happens exactly when the in-flight request future is dropped (for
+/// example, on client disconnect). Without this, the slowest calls — the ones clients
 /// give up on — would be invisible to the metrics, making an overload look
 /// like a traffic drop instead of a latency spike.
 ///

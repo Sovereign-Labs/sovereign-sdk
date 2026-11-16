@@ -806,6 +806,9 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
             inner: endpoints,
             cors_configuration: rollup_config.runner.http_config.cors,
             max_rpc_response_body_size: rollup_config.runner.http_config.max_rpc_response_body_size,
+            request_timeout: std::time::Duration::from_secs(
+                rollup_config.runner.http_config.request_timeout_secs.get(),
+            ),
         };
 
         background_handles.extend(sequencer.background_handles);
@@ -951,6 +954,7 @@ pub struct NodeEndpointsContainer {
     inner: NodeEndpoints,
     cors_configuration: CorsConfiguration,
     max_rpc_response_body_size: u32,
+    request_timeout: std::time::Duration,
 }
 
 /// Dependencies needed to run the rollup.
@@ -996,6 +1000,7 @@ impl<S: FullNodeBlueprint<M>, M: ExecutionMode> Rollup<S, M> {
             inner,
             cors_configuration,
             max_rpc_response_body_size,
+            request_timeout,
         } = endpoints;
         let NodeEndpoints {
             axum_router,
@@ -1008,6 +1013,7 @@ impl<S: FullNodeBlueprint<M>, M: ExecutionMode> Rollup<S, M> {
                 jsonrpsee_module,
                 cors_configuration,
                 max_rpc_response_body_size,
+                request_timeout,
                 rpc_aggregation_config,
             )
             .await

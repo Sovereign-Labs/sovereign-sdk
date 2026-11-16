@@ -60,10 +60,23 @@ pub struct HttpServerConfig {
     /// exceed this fail with a "Response is too big" error. Defaults to 10 MiB.
     #[serde(default = "default_max_rpc_response_body_size")]
     pub max_rpc_response_body_size: u32,
+    /// Maximum time in seconds to serve a single REST request, JSON-RPC call or JSON-RPC batch.
+    /// Requests that take longer fail with a timeout error: HTTP 504 for REST, and JSON-RPC error
+    /// -32002 for JSON-RPC. The timeout stops work only at an `.await`. Synchronous JSON-RPC
+    /// methods, CPU-bound code and work on another task (such as `spawn_blocking`) run to
+    /// completion. Subscription calls are not timed out. The same value is also the idle timeout
+    /// for JSON-RPC HTTP request bodies: a body that sends nothing for this long fails with HTTP 500.
+    /// Defaults to 30 seconds.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: NonZero<u64>,
 }
 
 fn default_max_rpc_response_body_size() -> u32 {
     10 * 1024 * 1024
+}
+
+fn default_request_timeout_secs() -> NonZero<u64> {
+    NonZero::new(30).unwrap()
 }
 
 /// See [`HttpServerConfig::cors`].
@@ -102,6 +115,7 @@ impl HttpServerConfig {
             public_address: None,
             cors: CorsConfiguration::Permissive,
             max_rpc_response_body_size: default_max_rpc_response_body_size(),
+            request_timeout_secs: default_request_timeout_secs(),
         }
     }
 
@@ -114,6 +128,7 @@ impl HttpServerConfig {
             public_address: None,
             cors: CorsConfiguration::Permissive,
             max_rpc_response_body_size: default_max_rpc_response_body_size(),
+            request_timeout_secs: default_request_timeout_secs(),
         }
     }
 

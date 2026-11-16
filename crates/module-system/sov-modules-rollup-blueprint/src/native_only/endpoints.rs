@@ -402,6 +402,7 @@ mod tests {
                 public_address: public_address.map(|s| s.to_string()),
                 cors: sov_stf_runner::CorsConfiguration::Permissive,
                 max_rpc_response_body_size: 10 * 1024 * 1024,
+                request_timeout_secs: NonZero::new(30).unwrap(),
             },
             save_tx_bodies: false,
             concurrent_sync_tasks: 1,
