@@ -10,7 +10,8 @@ use axum::serve::ListenerExt;
 use axum::ServiceExt;
 use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
 use jsonrpsee::server::{
-    stop_channel, Methods, ServerBuilder, ServerConfig, ServerHandle, StopHandle, TowerService,
+    stop_channel, BatchRequestConfig, Methods, ServerBuilder, ServerConfig, ServerHandle,
+    StopHandle, TowerService,
 };
 use jsonrpsee::types::{ErrorCode, ErrorObject};
 use jsonrpsee::RpcModule;
@@ -33,6 +34,19 @@ use rpc_timeout::RpcTimeoutLayer;
 use sov_rest_utils::get_client_ip;
 use sov_rest_utils::GetIPResult;
 use sov_rest_utils::SealedBlocksOnly;
+
+/// Maximum number of calls in one JSON-RPC batch, for HTTP and WebSocket. Same as geth's
+/// default `BatchRequestLimit`. jsonrpsee rejects a larger batch with one error.
+const MAX_BATCH_LEN: u32 = 1000;
+/// Maximum size in bytes of one WebSocket message.
+const MAX_WS_MESSAGE_SIZE: u32 = 1024 * 1024;
+/// Number of WebSocket messages (single calls or batches) that one connection can have in
+/// flight. jsonrpsee also uses it as the size of the connection's outgoing message buffer, which
+/// subscription notifications share. While all of them are in flight, the server stops reading
+/// from the connection. This occurs when the calls are slow, or when the client does not read
+/// its responses. Thus a connection that does not read holds at most about
+/// `2 * WS_MESSAGE_BUFFER_CAPACITY * max_response_body_size` bytes of responses.
+const WS_MESSAGE_BUFFER_CAPACITY: u32 = 8;
 
 // Middleware to inject SocketAddr from axum's ConnectInfo (and the `SealedBlocksOnly` marker) into the request extensions
 // so that jsonrpsee RPC handlers can access it via the Extensions parameter
@@ -261,6 +275,7 @@ fn http_service(
         .http_only()
         .max_connections(10_000)
         .max_response_body_size(max_response_body_size)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH_LEN))
         .build();
 
     ServerBuilder::with_config(config)
@@ -284,6 +299,9 @@ fn ws_service(
         .max_connections(10_000)
         .max_subscriptions_per_connection(100)
         .max_response_body_size(max_response_body_size)
+        .max_request_body_size(MAX_WS_MESSAGE_SIZE)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH_LEN))
+        .set_message_buffer_capacity(WS_MESSAGE_BUFFER_CAPACITY)
         .build();
     ServerBuilder::with_config(config)
         // Metrics wrap the timeout, so timed-out calls are recorded with their error code.
@@ -345,6 +363,11 @@ mod tests {
     const RPC_SLOW_METHOD: &str = "test_slow";
     const RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD: &str = "subscribe_slow_accept";
     const RPC_SLOW_ACCEPT_UNSUBSCRIBE_METHOD: &str = "unsubscribe_slow_accept";
+    const RPC_PARKED_METHOD: &str = "test_parked";
+    /// Number of calls to [`RPC_PARKED_METHOD`] that have started.
+    static PARKED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Calls to [`RPC_PARKED_METHOD`] wait until this semaphore has a permit.
+    static PARKED_CALLS_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     /// How long the slow-accept subscription waits before it accepts. Longer than the request
     /// timeout in the tests that use it.
     const SLOW_ACCEPT_DELAY: Duration = Duration::from_millis(300);
@@ -365,6 +388,14 @@ mod tests {
             .register_async_method(RPC_SLOW_METHOD, |_, _, _| async {
                 tokio::time::sleep(SLOW_HANDLER_DURATION).await;
                 "too late"
+            })
+            .unwrap();
+
+        module
+            .register_async_method(RPC_PARKED_METHOD, |_, _, _| async {
+                PARKED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _permit = PARKED_CALLS_GATE.acquire().await;
+                "released"
             })
             .unwrap();
 
@@ -724,6 +755,150 @@ mod tests {
         };
         assert!(response.contains("\"result\":\"hi\""));
 
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    /// Returns a JSON-RPC batch with `len` calls to [`RPC_READ_METHOD`].
+    fn read_batch(len: usize) -> String {
+        let calls: Vec<String> = (0..len)
+            .map(|id| {
+                format!(r#"{{"jsonrpc":"2.0","method":"{RPC_READ_METHOD}","params":[],"id":{id}}}"#)
+            })
+            .collect();
+        format!("[{}]", calls.join(","))
+    }
+
+    /// Sends one text message on a new WebSocket connection and returns the error code of the
+    /// response.
+    async fn ws_error_code(addr: SocketAddr, message: String) -> anyhow::Result<i64> {
+        let (ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        let (mut write, mut read) = ws_stream.split();
+        write.send(TungsteniteMessage::Text(message.into())).await?;
+        let response = read.next().await.expect("No response")?;
+        let response: serde_json::Value = serde_json::from_str(response.to_text()?)?;
+        Ok(response["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("Expected an error response, got: {response}")))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_batch_over_limit_is_rejected() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        let code = ws_error_code(addr, read_batch(MAX_BATCH_LEN as usize + 1)).await?;
+        assert_eq!(
+            code,
+            i64::from(jsonrpsee::types::error::TOO_BIG_BATCH_REQUEST_CODE),
+            "A WebSocket batch with more calls than the limit should be rejected"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_batch_over_limit_is_rejected() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        let body = read_batch(MAX_BATCH_LEN as usize + 1);
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!(
+                    "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        let (_, response_body) = response
+            .split_once("\r\n\r\n")
+            .expect("The response should have a body");
+        let response_body: serde_json::Value = serde_json::from_str(response_body)?;
+
+        assert_eq!(
+            response_body["error"]["code"].as_i64(),
+            Some(i64::from(
+                jsonrpsee::types::error::TOO_BIG_BATCH_REQUEST_CODE
+            )),
+            "An HTTP batch with more calls than the limit should be rejected"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_message_over_size_limit_is_rejected() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        let message = " ".repeat(MAX_WS_MESSAGE_SIZE as usize + 1);
+        let code = ws_error_code(addr, message).await?;
+        assert_eq!(
+            code,
+            i64::from(jsonrpsee::types::error::OVERSIZED_REQUEST_CODE),
+            "A WebSocket message larger than the limit should be rejected"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the jsonrpsee release with paritytech/jsonrpsee#1675 (expected 0.26.2)"]
+    async fn test_ws_calls_in_flight_are_capped() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let cap = WS_MESSAGE_BUFFER_CAPACITY as usize;
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        for id in 0..cap * 2 {
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","method":"{RPC_PARKED_METHOD}","params":[],"id":{id}}}"#
+            );
+            ws_stream
+                .send(TungsteniteMessage::Text(call.into()))
+                .await?;
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while PARKED_CALLS.load(Ordering::SeqCst) < cap {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("The server should start calls up to the in-flight cap");
+        // We must wait to show that no more calls start. Without the cap, the remaining calls
+        // start within milliseconds.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(
+            PARKED_CALLS.load(Ordering::SeqCst),
+            cap,
+            "A WebSocket connection should not start more calls than the in-flight cap"
+        );
+
+        // When the parked calls finish, the server reads the remaining calls and answers all.
+        PARKED_CALLS_GATE.add_permits(cap * 2);
+        for _ in 0..cap * 2 {
+            let response = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+                .await?
+                .expect("No response")?;
+            let response: serde_json::Value = serde_json::from_str(response.to_text()?)?;
+            assert_eq!(
+                response["result"].as_str(),
+                Some("released"),
+                "Each call should succeed after the in-flight calls finish"
+            );
+        }
+        assert_eq!(
+            PARKED_CALLS.load(Ordering::SeqCst),
+            cap * 2,
+            "The server should start the remaining calls when in-flight calls finish"
+        );
         shutdown.shutdown();
         Ok(())
     }
