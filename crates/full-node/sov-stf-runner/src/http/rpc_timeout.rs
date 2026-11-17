@@ -78,16 +78,28 @@ fn timeout_error(timeout: Duration) -> ErrorObject<'static> {
     )
 }
 
-/// Builds the response for a batch that timed out: one timeout error for each call, so that
+/// Returns the ids of the calls in `batch`. Notifications get no response. Malformed entries are
+/// left out, because their ids cannot be read without consuming them.
+pub(crate) fn batch_call_ids(batch: &Batch<'_>) -> Vec<Id<'static>> {
+    batch
+        .iter()
+        .filter_map(|entry| match entry {
+            Ok(BatchEntry::Call(request)) => Some(request.id.clone().into_owned()),
+            Ok(BatchEntry::Notification(_)) | Err(_) => None,
+        })
+        .collect()
+}
+
+/// Builds the response for a batch that failed as a whole: one `error` for each call, so that
 /// clients that expect an array of responses get one.
-fn timeout_batch_response(
+pub(crate) fn error_batch_response(
     call_ids: Vec<Id<'static>>,
-    timeout: Duration,
+    error: ErrorObject<'static>,
     max_response_body_size: usize,
 ) -> MethodResponse {
     let mut builder = BatchResponseBuilder::new_with_limit(max_response_body_size);
     for id in call_ids {
-        if let Err(response) = builder.append(MethodResponse::error(id, timeout_error(timeout))) {
+        if let Err(response) = builder.append(MethodResponse::error(id, error.clone())) {
             return response;
         }
     }
@@ -140,21 +152,15 @@ where
         let timeout = self.timeout;
         let max_response_body_size = self.max_response_body_size;
         // Batches that contain a subscription call are timed out too; see the module documentation.
-        // Collected up front because the inner service consumes `batch`. Notifications get no
-        // response. Malformed entries are left out, because their ids cannot be read without
-        // consuming them.
-        let call_ids: Vec<Id<'static>> = batch
-            .iter()
-            .filter_map(|entry| match entry {
-                Ok(BatchEntry::Call(request)) => Some(request.id.clone().into_owned()),
-                Ok(BatchEntry::Notification(_)) | Err(_) => None,
-            })
-            .collect();
+        // Collected up front because the inner service consumes `batch`.
+        let call_ids = batch_call_ids(&batch);
 
         async move {
             match tokio::time::timeout(timeout, inner.batch(batch)).await {
                 Ok(response) => response,
-                Err(_) => timeout_batch_response(call_ids, timeout, max_response_body_size),
+                Err(_) => {
+                    error_batch_response(call_ids, timeout_error(timeout), max_response_body_size)
+                }
             }
         }
     }

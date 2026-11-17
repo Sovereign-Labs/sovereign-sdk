@@ -28,8 +28,10 @@ use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
 use tower_layer::{Identity, Layer, Stack};
 mod id_provider;
 mod rpc_metrics;
+mod rpc_rate_limit;
 mod rpc_timeout;
 use rpc_metrics::RpcMetricsLayer;
+use rpc_rate_limit::RpcRateLimitLayer;
 use rpc_timeout::RpcTimeoutLayer;
 use sov_rest_utils::get_client_ip;
 use sov_rest_utils::GetIPResult;
@@ -47,6 +49,12 @@ const MAX_WS_MESSAGE_SIZE: u32 = 1024 * 1024;
 /// its responses. Thus a connection that does not read holds at most about
 /// `2 * WS_MESSAGE_BUFFER_CAPACITY * max_response_body_size` bytes of responses.
 const WS_MESSAGE_BUFFER_CAPACITY: u32 = 8;
+/// Sustained number of JSON-RPC calls per second on one WebSocket connection. Each batch entry
+/// counts as one call.
+const WS_CALLS_PER_SECOND: u64 = 100;
+/// Number of calls a WebSocket connection can make at once before [`WS_CALLS_PER_SECOND`]
+/// applies. Equal to [`MAX_BATCH_LEN`], so that a batch of the maximum size can pass.
+const WS_CALL_BURST: u64 = MAX_BATCH_LEN as u64;
 
 // Middleware to inject SocketAddr from axum's ConnectInfo (and the `SealedBlocksOnly` marker) into the request extensions
 // so that jsonrpsee RPC handlers can access it via the Extensions parameter
@@ -285,13 +293,19 @@ fn http_service(
         .build(methods, stop_handle)
 }
 
+/// The JSON-RPC middleware of [`ws_service`]: metrics, then the rate limit, then the timeout.
+type WsRpcMiddleware =
+    Stack<RpcTimeoutLayer, Stack<RpcRateLimitLayer, Stack<RpcMetricsLayer, Identity>>>;
+
 fn ws_service(
     methods: Methods,
     stop_handle: StopHandle,
     metrics: RpcMetricsLayer,
     timeout: RpcTimeoutLayer,
     max_response_body_size: u32,
-) -> TowerService<Stack<RpcTimeoutLayer, Stack<RpcMetricsLayer, Identity>>, Identity> {
+) -> TowerService<WsRpcMiddleware, Identity> {
+    let rate_limit =
+        RpcRateLimitLayer::new(WS_CALLS_PER_SECOND, WS_CALL_BURST, max_response_body_size);
     // TODO: Into config.toml
     let config = ServerConfig::builder()
         .set_id_provider(HexIdProvider::default())
@@ -304,8 +318,15 @@ fn ws_service(
         .set_message_buffer_capacity(WS_MESSAGE_BUFFER_CAPACITY)
         .build();
     ServerBuilder::with_config(config)
-        // Metrics wrap the timeout, so timed-out calls are recorded with their error code.
-        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics).layer(timeout))
+        // Metrics wrap the rate limit and the timeout, so rejected and timed-out calls are
+        // recorded with their error code. The rate limit wraps the timeout, so a rejected call
+        // does not start a timer.
+        .set_rpc_middleware(
+            RpcServiceBuilder::new()
+                .layer(metrics)
+                .layer(rate_limit)
+                .layer(timeout),
+        )
         .to_service_builder()
         .build(methods, stop_handle)
 }
@@ -898,6 +919,73 @@ mod tests {
             PARKED_CALLS.load(Ordering::SeqCst),
             cap * 2,
             "The server should start the remaining calls when in-flight calls finish"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    /// Sends `message` on `ws_stream` and returns the parsed response.
+    async fn ws_request(
+        ws_stream: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        message: String,
+    ) -> anyhow::Result<serde_json::Value> {
+        ws_stream
+            .send(TungsteniteMessage::Text(message.into()))
+            .await?;
+        let response = ws_stream.next().await.expect("No response")?;
+        Ok(serde_json::from_str(response.to_text()?)?)
+    }
+
+    /// Returns the error code of each entry in a batch response.
+    fn batch_error_codes(response: &serde_json::Value) -> Vec<Option<i64>> {
+        response
+            .as_array()
+            .unwrap_or_else(|| panic!("Expected a batch response, got: {response}"))
+            .iter()
+            .map(|entry| entry["error"]["code"].as_i64())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_calls_over_rate_limit_are_rejected() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let burst = WS_CALL_BURST as usize;
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        let first = ws_request(&mut ws_stream, read_batch(burst)).await?;
+        assert_eq!(
+            batch_error_codes(&first),
+            vec![None; burst],
+            "A batch the size of the burst should pass on a new connection"
+        );
+        // Refilling a whole burst takes 10 s, which is much longer than this test.
+        let second = ws_request(&mut ws_stream, read_batch(burst)).await?;
+        assert_eq!(
+            batch_error_codes(&second),
+            vec![Some(i64::from(rpc_rate_limit::RATE_LIMIT_CODE)); burst],
+            "Each call of a batch over the rate limit should get the rate-limit error"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_rate_limit_is_per_connection() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let burst = WS_CALL_BURST as usize;
+
+        let (mut first_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        ws_request(&mut first_stream, read_batch(burst)).await?;
+        // A shared bucket would need 10 s to refill a whole burst for this connection.
+        let (mut second_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        let response = ws_request(&mut second_stream, read_batch(burst)).await?;
+
+        assert_eq!(
+            batch_error_codes(&response),
+            vec![None; burst],
+            "A connection should not use the rate limit of another connection"
         );
         shutdown.shutdown();
         Ok(())
