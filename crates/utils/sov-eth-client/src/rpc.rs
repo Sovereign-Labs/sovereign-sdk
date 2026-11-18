@@ -18,6 +18,9 @@ use sov_rpc_eth_types::LogsWithMaybeCursor;
 
 pub struct RpcClient {
     pub ws: jsonrpsee::ws_client::WsClient,
+    /// For many request-response calls in a row. The node rate-limits calls on each WebSocket
+    /// connection, but not over HTTP.
+    pub http: jsonrpsee::http_client::HttpClient,
     pub pub_sub: RootProvider,
     http_provider: RootProvider,
     signer: PrivateKeySigner,
@@ -30,6 +33,9 @@ impl RpcClient {
         let ws_conn_str = &format!("ws://127.0.0.1:{}/rpc", http_addr.port());
 
         let ws = WsClientBuilder::default().build(ws_conn_str).await.unwrap();
+        let http = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(http_conn_str)
+            .unwrap();
 
         let pub_sub = ProviderBuilder::default()
             .connect(ws_conn_str)
@@ -46,6 +52,7 @@ impl RpcClient {
         Self {
             http_provider,
             ws,
+            http,
             pub_sub,
             signer,
             chain_id,

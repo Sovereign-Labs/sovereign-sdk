@@ -9,13 +9,14 @@ use jsonrpsee::rpc_params;
 use serde::Serialize;
 use sov_eth_client::SimpleStorageClient;
 
+/// Uses HTTP, not WebSocket, for the reason given on [`call_all_endpoints`].
 pub async fn tx_count(
     client: &SimpleStorageClient,
     address: Address,
     block: impl Serialize,
 ) -> anyhow::Result<u64> {
     let count: U64 = client
-        .ws
+        .http
         .request("eth_getTransactionCount", rpc_params![address, block])
         .await?;
     Ok(count.to::<u64>())
@@ -88,23 +89,28 @@ pub struct EndpointResults {
 
 /// Calls all 4 simulation/submission endpoints with the same request.
 /// Returns individual results without any consistency assertions.
+///
+/// Uses HTTP, not WebSocket. The exhaustive consistency tests call this for hundreds of
+/// requests in a row, which is thousands of sequential RPC calls. The node rate-limits JSON-RPC
+/// calls on each WebSocket connection (100 per second, burst 1000), but not over HTTP. These
+/// tests check what the endpoints return, not the transport, so HTTP is correct here.
 pub async fn call_all_endpoints(
     client: &SimpleStorageClient,
     request: &TransactionRequest,
     signer: &PrivateKeySigner,
 ) -> EndpointResults {
     let estimate_gas: Result<U64, _> = client
-        .ws
+        .http
         .request("eth_estimateGas", rpc_params![request, "latest"])
         .await;
 
     let call: Result<String, _> = client
-        .ws
+        .http
         .request("eth_call", rpc_params![request, "latest"])
         .await;
 
     let access_list_result: Result<AccessListResult, _> = client
-        .ws
+        .http
         .request("eth_createAccessList", rpc_params![request, "latest"])
         .await;
 
@@ -115,7 +121,7 @@ pub async fn call_all_endpoints(
     };
 
     let chain_id: U64 = client
-        .ws
+        .http
         .request("eth_chainId", rpc_params![])
         .await
         .unwrap();
@@ -129,7 +135,7 @@ pub async fn call_all_endpoints(
         Some(fee) => fee,
         None => {
             let gas_price: U256 = client
-                .ws
+                .http
                 .request("eth_gasPrice", rpc_params![])
                 .await
                 .unwrap();
@@ -160,7 +166,7 @@ pub async fn call_all_endpoints(
     .unwrap();
 
     let send_raw_tx: Result<B256, _> = client
-        .ws
+        .http
         .request("eth_sendRawTransaction", rpc_params![&raw_tx])
         .await;
 
