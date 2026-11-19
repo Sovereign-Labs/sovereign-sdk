@@ -35,6 +35,8 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/Slot"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/slots/finalized:
     get:
       tags:
@@ -48,6 +50,8 @@ paths:
           $ref: "#/components/responses/Slot"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/slots/{slotId}:
     get:
       tags:
@@ -62,6 +66,8 @@ paths:
           $ref: "#/components/responses/Slot"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/slots/{slotId}/events:
     get:
       tags:
@@ -79,6 +85,8 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/LedgerEventResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/slots/{slotId}/batches/{batchOffset}:
     get:
       tags:
@@ -94,6 +102,8 @@ paths:
           $ref: "#/components/responses/LedgerBatch"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/slots/{slotId}/batches/{batchOffset}/txs/{txOffset}:
     get:
       tags:
@@ -110,6 +120,8 @@ paths:
           $ref: "#/components/responses/LedgerTx"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/slots/{slotId}/batches/{batchOffset}/txs/{txOffset}/events/{eventOffset}:
     get:
       tags:
@@ -127,6 +139,8 @@ paths:
           $ref: "#/components/responses/LedgerEvent"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/batches/{batchId}:
     get:
       tags:
@@ -141,6 +155,8 @@ paths:
           $ref: "#/components/responses/LedgerBatch"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/batches/{batchId}/txs/{txOffset}:
     get:
       tags:
@@ -156,6 +172,8 @@ paths:
           $ref: "#/components/responses/LedgerTx"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/batches/{batchId}/txs/{txOffset}/events/{eventOffset}:
     get:
       tags:
@@ -171,6 +189,8 @@ paths:
           $ref: "#/components/responses/LedgerEvent"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/txs/{txId}:
     get:
       tags:
@@ -185,6 +205,8 @@ paths:
           $ref: "#/components/responses/LedgerTx"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/txs/{txId}/events/{eventOffset}:
     get:
       tags:
@@ -199,6 +221,8 @@ paths:
           $ref: "#/components/responses/LedgerEvent"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/events/by-key:
     get:
       tags:
@@ -227,6 +251,8 @@ paths:
           $ref: "#/components/responses/ApiErrorResponse"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/events/counts:
     get:
       tags:
@@ -243,6 +269,8 @@ paths:
                 additionalProperties:
                   type: integer
                   format: uint64
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/events:
     get:
       tags:
@@ -270,6 +298,8 @@ paths:
                   $ref: "#/components/schemas/LedgerEvent"
         "400":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/events/latest:
     get:
       tags:
@@ -281,6 +311,8 @@ paths:
           $ref: "#/components/responses/LedgerEvent"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/events/{eventId}:
     get:
       tags:
@@ -294,6 +326,8 @@ paths:
           $ref: "#/components/responses/LedgerEvent"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /ledger/aggregated-proofs/latest:
     get:
       tags:
@@ -308,6 +342,8 @@ paths:
           $ref: "#/components/responses/AggregatedProof"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /sequencer/txs:
     post:
       summary: Submit a transaction to the rollup
@@ -353,6 +389,8 @@ paths:
           description: Sequencer is ready
         "503":
           "$ref": "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /sequencer/txs/{txHash}/status:
     get:
       summary: Get a transaction status by hash
@@ -370,6 +408,8 @@ paths:
                 $ref: "#/components/schemas/TxInfo"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /sequencer/txs/{txHash}:
     get:
       summary: Get a transaction by hash
@@ -387,6 +427,8 @@ paths:
                 $ref: "#/components/schemas/ApiAcceptedTx"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /sequencer/unstable/events/{eventOffset}:
     get:
       summary: |
@@ -405,6 +447,8 @@ paths:
           $ref: "#/components/responses/LedgerEvent"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /sequencer/unstable/events:
     get:
       summary: |
@@ -427,6 +471,8 @@ paths:
           $ref: "#/components/responses/ApiErrorResponse"
         "404":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /rollup/base-fee-per-gas/latest:
     get:
       summary: Retrieve the latest base fee per gas
@@ -440,6 +486,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BaseFeePerGas"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /rollup/schema:
     get:
       summary: Get schema
@@ -456,6 +504,8 @@ paths:
           $ref: "#/components/responses/Schema"
         "400":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /rollup/constants:
     get:
       summary: Get constants
@@ -471,6 +521,8 @@ paths:
           $ref: "#/components/responses/Constants"
         "400":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /rollup/addresses/{credential_id}/dedup:
     get:
       summary: Deduplicate a credential id
@@ -494,6 +546,8 @@ paths:
           $ref: "#/components/responses/Dedup"
         "400":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /rollup/simulate:
     post:
       summary: Simulate transaction execution
@@ -520,6 +574,8 @@ paths:
           $ref: "#/components/responses/ApiErrorResponse"
         "500":
           $ref: "#/components/responses/ApiErrorResponse"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
   /rollup/sync-status:
     get:
       summary: Get the current sync status of the rollup
@@ -533,6 +589,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SyncStatus"
+        "504":
+          $ref: "#/components/responses/RequestTimeoutResponse"
 components:
   parameters:
     pageType:
@@ -753,6 +811,14 @@ components:
             $ref: "#/components/schemas/Constants"
     ApiErrorResponse:
       description: The request sent was invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    RequestTimeoutResponse:
+      description: >-
+        The node took longer than its request timeout (`runner.http_config.request_timeout_secs`)
+        to answer the request.
       content:
         application/json:
           schema:

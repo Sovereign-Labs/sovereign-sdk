@@ -15,6 +15,9 @@ paths:
         "404":
           # Referring type from `runtime-base.yaml`
           $ref: "#/components/responses/StateNotFound"
+        "504":
+          # Referring type from `runtime-base.yaml`
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
   /checkpoint:
     get:
       summary: Get the current checkpoint of merkle tree
@@ -26,6 +29,9 @@ paths:
         "404":
           # Referring type from `runtime-base.yaml`
           $ref: "#/components/responses/StateNotFound"
+        "504":
+          # Referring type from `runtime-base.yaml`
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
 
 components:
   schemas:

@@ -372,6 +372,9 @@ pub fn state_value_paths_with_response(
                     },
                     "404": {
                         "$ref": "#/components/responses/StateNotFound"
+                    },
+                    "504": {
+                        "$ref": "#/components/responses/RuntimeRequestTimeoutResponse"
                     }
                 }
             }
@@ -404,6 +407,9 @@ pub fn state_map_paths_with_response(
                         },
                         "400": {
                             "$ref": "#/components/responses/BadRequestResponse"
+                        },
+                        "504": {
+                            "$ref": "#/components/responses/RuntimeRequestTimeoutResponse"
                         }
                     }
                 }
@@ -447,6 +453,9 @@ pub fn state_map_paths_with_response(
                         },
                         "400": {
                             "$ref": "#/components/responses/BadRequestResponse"
+                        },
+                        "504": {
+                            "$ref": "#/components/responses/RuntimeRequestTimeoutResponse"
                         }
                     }
                 }
@@ -481,6 +490,9 @@ pub fn state_map_paths_with_response(
                         },
                         "404": {
                             "$ref": "#/components/responses/StateNotFound"
+                        },
+                        "504": {
+                            "$ref": "#/components/responses/RuntimeRequestTimeoutResponse"
                         }
                     }
                 }
@@ -511,6 +523,9 @@ pub fn state_vec_paths_with_response(
                     "responses": {
                         "200": {
                             "$ref": "#/components/responses/StateVecInfoResponse"
+                        },
+                        "504": {
+                            "$ref": "#/components/responses/RuntimeRequestTimeoutResponse"
                         }
                     }
                 }
@@ -546,6 +561,9 @@ pub fn state_vec_paths_with_response(
                         },
                         "404": {
                             "$ref": "#/components/responses/StateNotFound"
+                        },
+                        "504": {
+                            "$ref": "#/components/responses/RuntimeRequestTimeoutResponse"
                         }
                     }
                 }

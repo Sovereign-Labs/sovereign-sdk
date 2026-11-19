@@ -23,6 +23,9 @@ paths:
         '404':
           # Referring type from `runtime-base.yaml`
           $ref: '#/components/responses/StateNotFound'
+        '504':
+          # Referring type from `runtime-base.yaml`
+          $ref: '#/components/responses/RuntimeRequestTimeoutResponse'
   /route/{route}/limits:
     get:
       summary: Get transfer limits of a warp route
@@ -42,6 +45,9 @@ paths:
         '404':
           # Referring type from `runtime-base.yaml`
           $ref: '#/components/responses/StateNotFound'
+        '504':
+          # Referring type from `runtime-base.yaml`
+          $ref: '#/components/responses/RuntimeRequestTimeoutResponse'
 
 components:
   schemas:

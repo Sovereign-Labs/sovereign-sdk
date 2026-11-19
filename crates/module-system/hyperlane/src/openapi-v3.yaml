@@ -12,6 +12,9 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/NonceResponse"
+        "504":
+          # Referring type from `runtime-base.yaml`
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
   /recipient-ism/{hyperlane-address}:
     get:
       summary: Fetch the type of ISM used by the recipient with a given address
@@ -29,6 +32,9 @@ paths:
         "404":
           # Referring type from `runtime-base.yaml`
           $ref: "#/components/responses/StateNotFound"
+        "504":
+          # Referring type from `runtime-base.yaml`
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
   /recipient-ism/{hyperlane-address}/validators_and_threshold:
     get:
       summary: Fetch the multisig configuration of MessageIdMultisig ISM
@@ -48,6 +54,8 @@ paths:
           $ref: "#/components/responses/BadRequestResponse"
         "404":
           $ref: "#/components/responses/StateNotFound"
+        "504":
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
   /quote-dispatch:
     get:
       summary: Get the estimated gas price for relaying message
@@ -83,6 +91,9 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/QuoteDispatchResponse"
+        "504":
+          # Referring type from `runtime-base.yaml`
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
 
 components:
   schemas:

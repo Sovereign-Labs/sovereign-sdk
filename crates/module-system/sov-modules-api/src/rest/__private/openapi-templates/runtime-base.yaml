@@ -26,6 +26,8 @@ paths:
                 properties:
                   modules:
                     $ref: "#/components/schemas/Modules"
+        "504":
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
   /modules/{moduleName}:
     get:
       summary: Get module information by name
@@ -47,6 +49,8 @@ paths:
                 $ref: "#/components/schemas/Module"
         "404":
           $ref: "#/components/responses/StateNotFound"
+        "504":
+          $ref: "#/components/responses/RuntimeRequestTimeoutResponse"
 components:
   parameters:
     rollup_height:
@@ -131,6 +135,16 @@ components:
             $ref: "#/components/schemas/RuntimeError"
     BadRequestResponse:
       description: The request has invalid parameters.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/RuntimeError"
+    # Not named `RequestTimeoutResponse`: the ledger and sequencer spec, which is merged with
+    # this one, has a response with that name.
+    RuntimeRequestTimeoutResponse:
+      description: >-
+        The node took longer than its request timeout (`runner.http_config.request_timeout_secs`)
+        to answer the request.
       content:
         application/json:
           schema:
