@@ -320,7 +320,7 @@
           ]
         },
         "request_timeout_secs": {
-          "description": "Maximum time in seconds to serve a single REST request, JSON-RPC call or JSON-RPC batch.\nRequests that take longer fail with a timeout error: HTTP 504 for REST, and JSON-RPC error\n-32002 for JSON-RPC. The timeout stops work only at an `.await`. Synchronous JSON-RPC\nmethods, CPU-bound code and work on another task (such as `spawn_blocking`) run to\ncompletion. Subscription calls are not timed out. The same value is also the idle timeout\nfor JSON-RPC HTTP request bodies: a body that sends nothing for this long fails with HTTP 500.\nDefaults to 30 seconds.",
+          "description": "Maximum time in seconds to serve a single REST request, JSON-RPC call or JSON-RPC batch.\nRequests that take longer fail with a timeout error: HTTP 504 for REST, and JSON-RPC error\n-32002 for JSON-RPC. The timeout stops work only at an `.await`. Synchronous JSON-RPC\nmethods, CPU-bound code and work on another task (such as `spawn_blocking`) run to\ncompletion. Subscription calls and transaction submissions are not timed out. The same\nvalue is also the idle timeout for the request bodies of JSON-RPC HTTP requests and REST\ntransaction submissions: a body that sends nothing for this long fails with HTTP 500 or\n400 respectively. Defaults to 30 seconds.",
           "type": "integer",
           "format": "uint64",
           "default": 30,

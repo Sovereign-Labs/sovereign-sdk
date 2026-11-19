@@ -1,15 +1,20 @@
 //! jsonrpsee middleware that limits how long a single JSON-RPC call or batch can run, over both
-//! HTTP and WebSocket. When the limit is reached, the request future is dropped and the client
-//! gets a timeout error. The remaining entries of a batch are not started.
+//! HTTP and WebSocket. When the limit is reached, the call future is dropped and the client gets
+//! a timeout error.
 //!
-//! Subscription calls are not timed out. jsonrpsee sends the subscription's success response
-//! straight to the connection, so a timeout error for the same call would give the client two
-//! responses with the same id.
+//! A batch has one deadline for all its entries. Entries that finished before the deadline keep
+//! their real responses. The entry that is running at the deadline and the entries after it,
+//! which are not started, get a timeout error each.
 //!
-//! Batches are always timed out, even when they contain a subscription call. Exempting them would
-//! let any batch skip the timeout by including one. If such a batch times out, the client gets a
-//! timeout error for the subscription call, but a subscription that was already accepted keeps
-//! running until the connection closes.
+//! Two kinds of calls are not timed out, on their own or as a batch entry (but a batch entry
+//! whose turn comes after the deadline is still not started):
+//! - Subscription calls. jsonrpsee sends the subscription's success response straight to the
+//!   connection, so a timeout error for the same call would give the client two responses with
+//!   the same id.
+//! - Transaction submissions ([`TX_SUBMISSION_METHODS`]). The sequencer finishes accepting a
+//!   transaction on its own task even if the call is dropped, so a timeout error would report a
+//!   failure for a transaction that can still be included. Submission load is limited by the
+//!   sequencer instead.
 //!
 //! Dropping the future only stops work at an `.await`. These are not cut off:
 //! - synchronous methods (`register_method`), which run to completion before the timer starts;
@@ -22,10 +27,21 @@ use jsonrpsee::server::middleware::rpc::{
     Batch, BatchEntry, MethodResponse, Notification, Request, RpcServiceT,
 };
 use jsonrpsee::server::{BatchResponseBuilder, MethodCallback, Methods};
-use jsonrpsee::types::{ErrorObject, Id};
+use jsonrpsee::types::ErrorObject;
+use tokio::time::Instant;
 
-/// Error code for a call or batch that exceeds the timeout. Matches geth's `errcodeTimeout`.
+/// Error code for a call that exceeds the timeout. Matches geth's `errcodeTimeout`.
 pub(crate) const REQUEST_TIMEOUT_CODE: i32 = -32002;
+
+/// Methods that submit a transaction to the sequencer. They are not timed out; see the
+/// [module documentation](self).
+const TX_SUBMISSION_METHODS: [&str; 4] = [
+    "eth_sendRawTransaction",
+    "eth_sendRawTransactionSync",
+    "realtime_sendRawTransaction",
+    // Registered only with the `local` feature of `sov-ethereum`.
+    "eth_sendTransaction",
+];
 
 /// A [`tower_layer::Layer`] producing [`RpcTimeoutService`], for use with
 /// `jsonrpsee`'s `RpcServiceBuilder`.
@@ -34,7 +50,7 @@ pub(crate) struct RpcTimeoutLayer {
     timeout: Duration,
     /// Used to find subscription methods, which are not timed out.
     methods: Methods,
-    /// Size limit for the response to a batch that timed out.
+    /// Size limit for a batch response.
     max_response_body_size: usize,
 }
 
@@ -78,32 +94,46 @@ fn timeout_error(timeout: Duration) -> ErrorObject<'static> {
     )
 }
 
-/// Returns the ids of the calls in `batch`. Notifications get no response. Malformed entries are
-/// left out, because their ids cannot be read without consuming them.
-pub(crate) fn batch_call_ids(batch: &Batch<'_>) -> Vec<Id<'static>> {
-    batch
-        .iter()
-        .filter_map(|entry| match entry {
-            Ok(BatchEntry::Call(request)) => Some(request.id.clone().into_owned()),
-            Ok(BatchEntry::Notification(_)) | Err(_) => None,
-        })
-        .collect()
+/// The instant `timeout` from now, or `None` if `timeout` is too large to add to the current
+/// time (`Instant + Duration` panics on overflow). With `None`, calls have no deadline.
+fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
 }
 
-/// Builds the response for a batch that failed as a whole: one `error` for each call, so that
-/// clients that expect an array of responses get one.
-pub(crate) fn error_batch_response(
-    call_ids: Vec<Id<'static>>,
-    error: ErrorObject<'static>,
-    max_response_body_size: usize,
-) -> MethodResponse {
-    let mut builder = BatchResponseBuilder::new_with_limit(max_response_body_size);
-    for id in call_ids {
-        if let Err(response) = builder.append(MethodResponse::error(id, error.clone())) {
-            return response;
-        }
+/// Whether a call to `method_name` is cut off at the deadline; see the
+/// [module documentation](self) for the exceptions.
+fn is_timed(methods: &Methods, method_name: &str) -> bool {
+    !TX_SUBMISSION_METHODS.contains(&method_name)
+        && !matches!(
+            methods.method(method_name),
+            Some(MethodCallback::Subscription(_))
+        )
+}
+
+/// Runs one call. A call that is not started before `deadline` fails with a timeout error, and
+/// so does a `timed` call that is still running at `deadline`. Without a `deadline`, the call
+/// runs to completion.
+async fn call_until<S>(
+    inner: &S,
+    request: Request<'_>,
+    timed: bool,
+    deadline: Option<Instant>,
+    timeout: Duration,
+) -> MethodResponse
+where
+    S: RpcServiceT<MethodResponse = MethodResponse>,
+{
+    let id = request.id.clone().into_owned();
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return MethodResponse::error(id, timeout_error(timeout));
     }
-    MethodResponse::from_batch(builder.finish())
+    let Some(deadline) = deadline.filter(|_| timed) else {
+        return inner.call(request).await;
+    };
+    match tokio::time::timeout_at(deadline, inner.call(request)).await {
+        Ok(response) => response,
+        Err(_) => MethodResponse::error(id, timeout_error(timeout)),
+    }
 }
 
 impl<S> RpcServiceT for RpcTimeoutService<S>
@@ -127,20 +157,11 @@ where
     ) -> impl std::future::Future<Output = Self::MethodResponse> + Send + 'a {
         let inner = self.inner.clone();
         let timeout = self.timeout;
-        let id = request.id.clone().into_owned();
-        let is_subscription = matches!(
-            self.methods.method(request.method_name()),
-            Some(MethodCallback::Subscription(_))
-        );
+        let timed = is_timed(&self.methods, request.method_name());
 
         async move {
-            if is_subscription {
-                return inner.call(request).await;
-            }
-            match tokio::time::timeout(timeout, inner.call(request)).await {
-                Ok(response) => response,
-                Err(_) => MethodResponse::error(id, timeout_error(timeout)),
-            }
+            let deadline = deadline_after(timeout);
+            call_until(&inner, request, timed, deadline, timeout).await
         }
     }
 
@@ -150,17 +171,43 @@ where
     ) -> impl std::future::Future<Output = Self::BatchResponse> + Send + 'a {
         let inner = self.inner.clone();
         let timeout = self.timeout;
-        let max_response_body_size = self.max_response_body_size;
-        // Batches that contain a subscription call are timed out too; see the module documentation.
-        // Collected up front because the inner service consumes `batch`.
-        let call_ids = batch_call_ids(&batch);
+        let methods = self.methods.clone();
+        let mut responses = BatchResponseBuilder::new_with_limit(self.max_response_body_size);
 
+        // Does the work of jsonrpsee's `RpcService::batch` instead of calling `inner.batch`,
+        // which can only be dropped as a whole, losing the responses of the finished entries.
+        // This skips the `batch` of any middleware inside this one (their `call` still runs).
         async move {
-            match tokio::time::timeout(timeout, inner.batch(batch)).await {
-                Ok(response) => response,
-                Err(_) => {
-                    error_batch_response(call_ids, timeout_error(timeout), max_response_body_size)
+            let deadline = deadline_after(timeout);
+            let mut got_notification = false;
+
+            for entry in batch.into_iter() {
+                let response = match entry {
+                    Ok(BatchEntry::Call(request)) => {
+                        let timed = is_timed(&methods, request.method_name());
+                        call_until(&inner, request, timed, deadline, timeout).await
+                    }
+                    Ok(BatchEntry::Notification(notification)) => {
+                        got_notification = true;
+                        inner.notification(notification).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        let (error, id) = error.into_parts();
+                        MethodResponse::error(id, error)
+                    }
+                };
+                if let Err(too_big) = responses.append(response) {
+                    return too_big;
                 }
+            }
+
+            // A batch of only notifications gets no response. An empty batch is an invalid
+            // request, which `finish` reports.
+            if responses.is_empty() && got_notification {
+                MethodResponse::notification()
+            } else {
+                MethodResponse::from_batch(responses.finish())
             }
         }
     }

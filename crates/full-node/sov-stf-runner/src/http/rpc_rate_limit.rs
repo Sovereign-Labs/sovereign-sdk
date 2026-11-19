@@ -17,9 +17,8 @@ use std::time::Instant;
 use jsonrpsee::server::middleware::rpc::{
     Batch, BatchEntry, MethodResponse, Notification, Request, RpcServiceT,
 };
-use jsonrpsee::types::ErrorObject;
-
-use super::rpc_timeout::{batch_call_ids, error_batch_response};
+use jsonrpsee::server::BatchResponseBuilder;
+use jsonrpsee::types::{ErrorObject, Id};
 
 /// Error code for a call or batch that exceeds the rate limit. EIP-1474 "Limit exceeded".
 pub(crate) const RATE_LIMIT_CODE: i32 = -32005;
@@ -72,6 +71,34 @@ impl TokenBucket {
             false
         }
     }
+}
+
+/// Returns the ids of the calls in `batch`. Notifications get no response. Malformed entries are
+/// left out, because their ids cannot be read without consuming them.
+fn batch_call_ids(batch: &Batch<'_>) -> Vec<Id<'static>> {
+    batch
+        .iter()
+        .filter_map(|entry| match entry {
+            Ok(BatchEntry::Call(request)) => Some(request.id.clone().into_owned()),
+            Ok(BatchEntry::Notification(_)) | Err(_) => None,
+        })
+        .collect()
+}
+
+/// Builds the response for a batch that failed as a whole: one `error` for each call, so that
+/// clients that expect an array of responses get one.
+fn error_batch_response(
+    call_ids: Vec<Id<'static>>,
+    error: ErrorObject<'static>,
+    max_response_body_size: usize,
+) -> MethodResponse {
+    let mut builder = BatchResponseBuilder::new_with_limit(max_response_body_size);
+    for id in call_ids {
+        if let Err(response) = builder.append(MethodResponse::error(id, error.clone())) {
+            return response;
+        }
+    }
+    MethodResponse::from_batch(builder.finish())
 }
 
 /// A [`tower_layer::Layer`] producing [`RpcRateLimitService`], for use with

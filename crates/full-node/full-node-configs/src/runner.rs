@@ -64,9 +64,10 @@ pub struct HttpServerConfig {
     /// Requests that take longer fail with a timeout error: HTTP 504 for REST, and JSON-RPC error
     /// -32002 for JSON-RPC. The timeout stops work only at an `.await`. Synchronous JSON-RPC
     /// methods, CPU-bound code and work on another task (such as `spawn_blocking`) run to
-    /// completion. Subscription calls are not timed out. The same value is also the idle timeout
-    /// for JSON-RPC HTTP request bodies: a body that sends nothing for this long fails with HTTP 500.
-    /// Defaults to 30 seconds.
+    /// completion. Subscription calls and transaction submissions are not timed out. The same
+    /// value is also the idle timeout for the request bodies of JSON-RPC HTTP requests and REST
+    /// transaction submissions: a body that sends nothing for this long fails with HTTP 500 or
+    /// 400 respectively. Defaults to 30 seconds.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: NonZero<u64>,
     /// Maximum number of concurrent WebSocket subscriptions on the REST API of this node

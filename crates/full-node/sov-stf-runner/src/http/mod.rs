@@ -2,8 +2,8 @@ use crate::http::id_provider::HexIdProvider;
 use crate::CorsConfiguration;
 use axum::body::HttpBody;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::{ConnectInfo, MatchedPath, Request};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::serve::ListenerExt;
@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use tower::BoxError;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::NormalizePathLayer;
-use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
+use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutBody};
 use tower_layer::{Identity, Layer, Stack};
 mod id_provider;
 mod rpc_metrics;
@@ -150,9 +150,9 @@ pub(crate) async fn start_http_server(
         // Applied before `/rpc` is nested, so it covers only the REST routes. JSON-RPC calls have
         // their own timeout in `rpc_module_to_router`, which returns a JSON-RPC error.
         let mut router = router
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::GATEWAY_TIMEOUT,
+            .layer(axum::middleware::from_fn_with_state(
                 request_timeout,
+                rest_timeout,
             ))
             .layer(axum::middleware::from_fn(measure_time));
         if let CorsConfiguration::Permissive = cors_configuration {
@@ -288,6 +288,8 @@ fn http_service(
 
     ServerBuilder::with_config(config)
         // Metrics wrap the timeout, so timed-out calls are recorded with their error code.
+        // The timeout must stay the innermost layer: it runs batches itself, so the `batch` of
+        // a layer placed inside it would never be called.
         .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics).layer(timeout))
         .to_service_builder()
         .build(methods, stop_handle)
@@ -321,6 +323,8 @@ fn ws_service(
         // Metrics wrap the rate limit and the timeout, so rejected and timed-out calls are
         // recorded with their error code. The rate limit wraps the timeout, so a rejected call
         // does not start a timer.
+        // The timeout must stay the innermost layer: it runs batches itself, so the `batch` of
+        // a layer placed inside it would never be called.
         .set_rpc_middleware(
             RpcServiceBuilder::new()
                 .layer(metrics)
@@ -329,6 +333,41 @@ fn ws_service(
         )
         .to_service_builder()
         .build(methods, stop_handle)
+}
+
+/// Matched path of the REST route that submits a transaction to the sequencer (with `POST`).
+const TX_SUBMISSION_PATH: &str = "/sequencer/txs";
+
+/// Fails a REST request with HTTP 504 if its handler takes longer than `timeout` to respond.
+///
+/// Transaction submissions are not timed out. The sequencer finishes accepting a transaction on
+/// its own task even if the handler is dropped, so a 504 would report a failure for a
+/// transaction that can still be included. Submission load is limited by the sequencer instead.
+/// Only the wait for the handler is exempt: `timeout` still limits the time between two received
+/// chunks of the request body, so a stalled upload fails in the handler's body extractor.
+async fn rest_timeout(
+    State(timeout): State<Duration>,
+    matched_path: Option<MatchedPath>,
+    req: Request,
+    next: Next,
+) -> axum::response::Response {
+    let is_tx_submission = req.method() == Method::POST
+        && matched_path.is_some_and(|path| path.as_str() == TX_SUBMISSION_PATH);
+    if is_tx_submission {
+        let req = req.map(|body| axum::body::Body::new(TimeoutBody::new(timeout, body)));
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(timeout, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => sov_rest_utils::ErrorObject {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "Request timed out".to_string(),
+            details: sov_rest_utils::json_obj!({
+                "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+            }),
+        }
+        .into_response(),
+    }
 }
 
 async fn measure_time(
@@ -382,6 +421,8 @@ mod tests {
     const RPC_SUBSCRIBE_METHOD: &str = "subscribe_numbers";
     const RPC_UNSUBSCRIBE_METHOD: &str = "unsubscribe_numbers";
     const RPC_SLOW_METHOD: &str = "test_slow";
+    /// Registered under the name of a real transaction submission method, which is not timed out.
+    const RPC_SLOW_TX_SUBMISSION_METHOD: &str = "eth_sendRawTransaction";
     const RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD: &str = "subscribe_slow_accept";
     const RPC_SLOW_ACCEPT_UNSUBSCRIBE_METHOD: &str = "unsubscribe_slow_accept";
     const RPC_PARKED_METHOD: &str = "test_parked";
@@ -389,8 +430,8 @@ mod tests {
     static PARKED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     /// Calls to [`RPC_PARKED_METHOD`] wait until this semaphore has a permit.
     static PARKED_CALLS_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
-    /// How long the slow-accept subscription waits before it accepts. Longer than the request
-    /// timeout in the tests that use it.
+    /// How long the slow-accept subscription and the transaction submission handlers wait before
+    /// they respond. Longer than the request timeout in the tests that use them.
     const SLOW_ACCEPT_DELAY: Duration = Duration::from_millis(300);
     /// Longer than any request timeout used in these tests.
     const SLOW_HANDLER_DURATION: Duration = Duration::from_secs(60);
@@ -409,6 +450,13 @@ mod tests {
             .register_async_method(RPC_SLOW_METHOD, |_, _, _| async {
                 tokio::time::sleep(SLOW_HANDLER_DURATION).await;
                 "too late"
+            })
+            .unwrap();
+
+        module
+            .register_async_method(RPC_SLOW_TX_SUBMISSION_METHOD, |_, _, _| async {
+                tokio::time::sleep(SLOW_ACCEPT_DELAY).await;
+                "accepted"
             })
             .unwrap();
 
@@ -487,6 +535,14 @@ mod tests {
                     "too late"
                 }),
             )
+            .route(
+                TX_SUBMISSION_PATH,
+                // Reads the request body before it starts, as the real handler does.
+                axum::routing::post(|_body: axum::body::Bytes| async {
+                    tokio::time::sleep(SLOW_ACCEPT_DELAY).await;
+                    "accepted"
+                }),
+            )
     }
 
     // Returns the shutdown controller used to stop the server.
@@ -496,6 +552,13 @@ mod tests {
 
     async fn start_test_server_with_timeout(
         request_timeout: Duration,
+    ) -> (SocketAddr, RunnerShutdownController) {
+        start_test_server(request_timeout, 10 * 1024 * 1024).await
+    }
+
+    async fn start_test_server(
+        request_timeout: Duration,
+        max_rpc_response_body_size: u32,
     ) -> (SocketAddr, RunnerShutdownController) {
         let methods = build_test_json_rpc();
         let axum_router = build_test_axum_router();
@@ -508,7 +571,7 @@ mod tests {
             methods,
             shutdown.clone(),
             CorsConfiguration::Restrictive,
-            10 * 1024 * 1024,
+            max_rpc_response_body_size,
             request_timeout,
             RpcAggregationConfig::standard(),
         )
@@ -516,6 +579,30 @@ mod tests {
         .unwrap();
 
         (addr, shutdown)
+    }
+
+    /// Posts a raw JSON-RPC request body over HTTP and returns the body of the response.
+    async fn post_raw_rpc(addr: SocketAddr, body: &str) -> anyhow::Result<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!(
+                    "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .expect("The server should answer the request before the test timeout")?;
+        let (_headers, response_body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| anyhow::anyhow!("Malformed HTTP response: {response}"))?;
+        Ok(response_body.to_string())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -585,7 +672,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_http_rpc_batch_times_out_with_error_per_call() -> anyhow::Result<()> {
+    async fn test_rpc_call_with_huge_timeout() -> anyhow::Result<()> {
+        // Too large to add to the current time.
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::MAX).await;
+
+        let http_client = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(format!("http://{addr}/rpc"))?;
+
+        let response = http_client
+            .request::<String, [u8; 0]>(RPC_READ_METHOD, [])
+            .await?;
+        assert_eq!(
+            response, "hi",
+            "A call should be served when the request timeout is too large to compute a deadline"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_batch_times_out_only_unfinished_calls() -> anyhow::Result<()> {
         let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
 
         let http_client = jsonrpsee::http_client::HttpClientBuilder::default()
@@ -593,20 +699,136 @@ mod tests {
         let mut batch = jsonrpsee::core::params::BatchRequestBuilder::new();
         batch.insert(RPC_READ_METHOD, jsonrpsee::rpc_params![])?;
         batch.insert(RPC_SLOW_METHOD, jsonrpsee::rpc_params![])?;
+        batch.insert(RPC_READ_METHOD, jsonrpsee::rpc_params![])?;
 
-        // The client fails to parse anything but an array with one response per call.
         let responses = http_client.batch_request::<String>(batch).await?;
-        let error_codes: Vec<Option<i32>> = responses
+        let results: Vec<Result<String, i32>> = responses
             .into_iter()
-            .map(|entry| entry.err().map(|error| error.code()))
+            .map(|entry| entry.map_err(|error| error.code()))
             .collect();
         assert_eq!(
-            error_codes,
+            results,
             vec![
-                Some(rpc_timeout::REQUEST_TIMEOUT_CODE),
-                Some(rpc_timeout::REQUEST_TIMEOUT_CODE)
+                Ok("hi".to_string()),
+                Err(rpc_timeout::REQUEST_TIMEOUT_CODE),
+                Err(rpc_timeout::REQUEST_TIMEOUT_CODE)
             ],
-            "A batch that runs past the request timeout should return a timeout error for each call"
+            "A batch that runs past the request timeout should keep the responses of finished calls and fail the others with the timeout error code"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_batch_tx_submission_is_not_timed_out() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let http_client = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(format!("http://{addr}/rpc"))?;
+        let mut batch = jsonrpsee::core::params::BatchRequestBuilder::new();
+        batch.insert(RPC_SLOW_TX_SUBMISSION_METHOD, jsonrpsee::rpc_params![])?;
+
+        let responses = http_client.batch_request::<String>(batch).await?;
+        let results: Vec<Result<String, i32>> = responses
+            .into_iter()
+            .map(|entry| entry.map_err(|error| error.code()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![Ok("accepted".to_string())],
+            "A transaction submission in a batch that runs past the request timeout should still get its response"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_batch_reports_malformed_entry() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        let response = post_raw_rpc(
+            addr,
+            r#"[{"foo":1},{"jsonrpc":"2.0","method":"test_hello","params":[],"id":1}]"#,
+        )
+        .await?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response)?,
+            serde_json::json!([
+                { "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid request" } },
+                { "jsonrpc": "2.0", "id": 1, "result": "hi" }
+            ]),
+            "A malformed batch entry should get an Invalid Request error, next to the responses of the other entries"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_batch_of_notifications_gets_no_responses() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        let response = post_raw_rpc(
+            addr,
+            r#"[{"jsonrpc":"2.0","method":"test_hello","params":[]},{"jsonrpc":"2.0","method":"test_hello","params":[]}]"#,
+        )
+        .await?;
+        assert_eq!(
+            response, "null",
+            "A batch of only notifications should be acknowledged with `null`, not with a response for any entry"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_empty_batch_is_invalid_request() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        let response = post_raw_rpc(addr, "[]").await?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response)?,
+            serde_json::json!(
+                { "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid request" } }
+            ),
+            "An empty batch should get a single Invalid Request error"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_rpc_batch_response_over_size_limit_fails() -> anyhow::Result<()> {
+        // One response to `test_hello` is under 100 bytes, but four of them are over.
+        let (addr, shutdown) = start_test_server(Duration::from_secs(30), 100).await;
+
+        let response = post_raw_rpc(
+            addr,
+            r#"[{"jsonrpc":"2.0","method":"test_hello","params":[],"id":1},{"jsonrpc":"2.0","method":"test_hello","params":[],"id":2},{"jsonrpc":"2.0","method":"test_hello","params":[],"id":3},{"jsonrpc":"2.0","method":"test_hello","params":[],"id":4}]"#,
+        )
+        .await?;
+        let response = serde_json::from_str::<serde_json::Value>(&response)?;
+        assert_eq!(
+            response["error"]["code"],
+            serde_json::json!(jsonrpsee::types::error::TOO_BIG_BATCH_RESPONSE_CODE),
+            "A batch whose responses exceed the response size limit should fail as a whole"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rpc_tx_submission_is_not_timed_out() -> anyhow::Result<()> {
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let http_client = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(format!("http://{addr}/rpc"))?;
+
+        let response = http_client
+            .request::<String, [u8; 0]>(RPC_SLOW_TX_SUBMISSION_METHOD, [])
+            .await?;
+        assert_eq!(
+            response, "accepted",
+            "A transaction submission that runs past the request timeout should still get its response"
         );
         shutdown.shutdown();
         Ok(())
@@ -685,6 +907,69 @@ mod tests {
         assert_eq!(
             status_line, "HTTP/1.1 504 Gateway Timeout",
             "A REST request that runs past the request timeout should fail with 504"
+        );
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body)?,
+            serde_json::json!({ "status": 504, "message": "Request timed out", "details": { "timeout_ms": 100 } }),
+            "A REST timeout should use the same JSON error body as other REST errors"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rest_tx_submission_is_not_timed_out() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("POST {TX_SUBMISSION_PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .expect(
+                "The server should answer the transaction submission before the test timeout",
+            )?;
+
+        let status_line = response.lines().next().unwrap_or_default();
+        assert_eq!(
+            status_line, "HTTP/1.1 200 OK",
+            "A transaction submission that runs past the request timeout should still get its response"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stalled_rest_tx_submission_body_times_out() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        // Announce a 100-byte body but send only part of it, and then stall.
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("POST {TX_SUBMISSION_PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{\"body\":")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .expect("The server should answer a stalled body before the test timeout")?;
+
+        let status_line = response.lines().next().unwrap_or_default();
+        assert_eq!(
+            status_line, "HTTP/1.1 400 Bad Request",
+            "A transaction submission whose body stalls past the request timeout should fail"
         );
         shutdown.shutdown();
         Ok(())
