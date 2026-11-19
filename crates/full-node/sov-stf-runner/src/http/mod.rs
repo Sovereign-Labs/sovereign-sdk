@@ -868,7 +868,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs the jsonrpsee release with paritytech/jsonrpsee#1675 (expected 0.26.2)"]
     async fn test_ws_calls_in_flight_are_capped() -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
 
