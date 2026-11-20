@@ -41,11 +41,12 @@ use sov_sequencer::{AcceptTxErrorCode, AcceptTxErrorDetails, Sequencer};
 use sov_uniqueness::Uniqueness;
 use std::marker::PhantomData;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use std::time::Instant;
 pub use subscribe::eth_subscribe;
-use tokio::time::timeout;
+use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
 
 use crate::handlers::estimate_gas::AffordabilityPreflight;
 use crate::Ethereum;
@@ -58,6 +59,45 @@ type Receipt = TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>;
 const MAX_TIMEOUT: u64 = 2_000; // 2 seconds
 
 const IP_ADDRESS_ERROR: &str = "Unable to retrieve the peer IP address";
+
+/// Limits how many transaction submission pre-checks (decode, signature recovery, state reads)
+/// run at the same time, process-wide. Callers wait in FIFO order for a permit.
+static SEND_PRECHECK_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(send_precheck_permits())));
+
+/// Half of the available cores, at least one. Tokio starts one async worker per core by default,
+/// so this leaves CPU for the async workers while the pre-checks are busy.
+fn send_precheck_permits() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(cores) => (cores.get() / 2).max(1),
+        Err(e) => {
+            tracing::warn!(error = %e, "Cannot read the core count; using one send pre-check permit");
+            1
+        }
+    }
+}
+
+/// Runs the synchronous `precheck` on the blocking thread pool, after it gets a permit from `permits`.
+/// The permit is acquired before the task is spawned, so the waiting callers do not use blocking threads.
+/// The permit moves into the task, so it is held until `precheck` returns, also if the caller is dropped.
+async fn run_send_precheck<T: Send + 'static>(
+    permits: Arc<Semaphore>,
+    precheck: impl FnOnce() -> RpcResult<T> + Send + 'static,
+) -> RpcResult<T> {
+    let permit = permits
+        .acquire_owned()
+        .await
+        .map_err(|_| rpc_internal_error("The send pre-check semaphore is closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        precheck()
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "The send pre-check task failed");
+        rpc_internal_error("An internal error occurred while checking the transaction")
+    })?
+}
 
 pub struct Handlers<S, Seq>(PhantomData<(S, Seq)>);
 
@@ -99,10 +139,18 @@ where
             )));
         }
         let addr = get_peer_ip_addr(extensions)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
-        let result = timeout(
-            Duration::from_millis(timeout_ms),
-            Self::process_raw_transaction(data, ethereum, Self::get_receipt, addr),
+        // The pre-check is not under the timeout: it can wait for a permit, and a timeout there
+        // would drop the transaction before it is submitted.
+        let (tx_hash, tx) = Self::precheck_raw_transaction(data, &ethereum)
+            .await
+            .inspect_err(|err| {
+                track_metrics::<()>("eth_sendRawTransactionSync", start, &Err(err.clone()));
+            })?;
+        let result = timeout_at(
+            deadline,
+            Self::submit_raw_transaction(tx_hash, tx, ethereum, Self::get_receipt, addr),
         )
         .await
         .map_err(|_| {
@@ -206,18 +254,13 @@ where
         state: &mut ApiStateAccessor<S>,
         ethereum: &Arc<Ethereum<S, Seq>>,
     ) -> RpcResult<()> {
-        use alloy_consensus::transaction::SignerRecoverable;
         use alloy_consensus::Transaction;
 
-        let sender = signed_tx
-            .recover_signer()
-            .map_err(|_| rpc_invalid_params("failed to recover signer"))?;
-        let sender_rollup_addr = S::Address::from_vm_address(EthereumAddress::from(sender));
-
+        // The authenticator already recovered the signer; `default_address` is its rollup address.
         match Self::request_affordability_preflight(
             &authenticated_tx.authenticated_tx,
             auth_data,
-            sender_rollup_addr,
+            auth_data.default_address,
             signed_tx.value(),
             state,
             ethereum,
@@ -313,11 +356,35 @@ where
     where
         F: Fn(B256, Arc<Ethereum<S, Seq>>) -> RpcResult<T>,
     {
-        let (tx_hash, raw_message, signed_tx) = Self::decode_raw_transaction(&data)?;
-        let tx = Seq::Rt::encode_with_ethereum_auth(RawTx::new(raw_message));
-        let snapshot_state = ethereum.api_state_accessor();
-        Self::authenticate_and_preflight_send(&tx, &signed_tx, &snapshot_state, &ethereum)?;
+        let (tx_hash, tx) = Self::precheck_raw_transaction(data, &ethereum).await?;
+        Self::submit_raw_transaction(tx_hash, tx, ethereum, on_success, ip_addr).await
+    }
 
+    async fn precheck_raw_transaction(
+        data: Bytes,
+        ethereum: &Arc<Ethereum<S, Seq>>,
+    ) -> RpcResult<(B256, FullyBakedTx)> {
+        let ethereum = ethereum.clone();
+        run_send_precheck(SEND_PRECHECK_PERMITS.clone(), move || {
+            let (tx_hash, raw_message, signed_tx) = Self::decode_raw_transaction(&data)?;
+            let tx = Seq::Rt::encode_with_ethereum_auth(RawTx::new(raw_message));
+            let snapshot_state = ethereum.api_state_accessor();
+            Self::authenticate_and_preflight_send(&tx, &signed_tx, &snapshot_state, &ethereum)?;
+            Ok((tx_hash, tx))
+        })
+        .await
+    }
+
+    async fn submit_raw_transaction<T, F>(
+        tx_hash: B256,
+        tx: FullyBakedTx,
+        ethereum: Arc<Ethereum<S, Seq>>,
+        on_success: F,
+        ip_addr: IpAddr,
+    ) -> RpcResult<T>
+    where
+        F: Fn(B256, Arc<Ethereum<S, Seq>>) -> RpcResult<T>,
+    {
         let seq = ethereum.sequencer.clone();
         seq.accept_tx(tx, ip_addr)
             .await
@@ -411,7 +478,17 @@ where
         let message = borsh::to_vec(&raw_tx).expect("Failed to serialize raw tx");
         let tx = Seq::Rt::encode_with_ethereum_auth(RawTx::new(message));
 
-        Self::authenticate_and_preflight_send(&tx, &signed_tx, &snapshot_state, &ethereum)?;
+        let precheck_ethereum = ethereum.clone();
+        let tx = run_send_precheck(SEND_PRECHECK_PERMITS.clone(), move || {
+            Self::authenticate_and_preflight_send(
+                &tx,
+                &signed_tx,
+                &snapshot_state,
+                &precheck_ethereum,
+            )?;
+            Ok(tx)
+        })
+        .await?;
 
         let seq = ethereum.sequencer.clone();
         seq.accept_tx(tx, ip_addr)
@@ -575,5 +652,120 @@ mod tests {
 
         assert_eq!(err.code(), EthRpcErrorCode::InvalidInput.code());
         assert_eq!(err.message(), "max fee per gas less than block base fee");
+    }
+
+    mod send_precheck {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        use tokio::sync::Semaphore;
+
+        use super::super::run_send_precheck;
+
+        /// Bounds every wait in these tests, so that a regression fails instead of hanging.
+        const TEST_WAIT: Duration = Duration::from_secs(10);
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn runs_off_the_async_worker() {
+            let permits = Arc::new(Semaphore::new(1));
+
+            let precheck_thread = run_send_precheck(permits, || Ok(std::thread::current().id()))
+                .await
+                .unwrap();
+
+            assert_ne!(
+                precheck_thread,
+                std::thread::current().id(),
+                "The pre-check must not run on the async worker thread"
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn does_not_block_the_runtime() {
+            let permits = Arc::new(Semaphore::new(1));
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+
+            let precheck = tokio::spawn(run_send_precheck(permits, move || {
+                gate_rx
+                    .recv_timeout(TEST_WAIT)
+                    .map_err(|_| crate::rpc_internal_error("gate was not released"))
+            }));
+
+            // Stands in for other tasks on the runtime.
+            let other_task = tokio::spawn(async {});
+            tokio::time::timeout(TEST_WAIT, other_task)
+                .await
+                .expect("Other tasks must run while a pre-check is in progress")
+                .unwrap();
+
+            gate_tx.send(()).unwrap();
+            assert_eq!(precheck.await.unwrap(), Ok(()));
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn waits_for_a_permit() {
+            let permits = Arc::new(Semaphore::new(1));
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+
+            let first = tokio::spawn(run_send_precheck(permits.clone(), move || {
+                started_tx.send(()).unwrap();
+                gate_rx.recv_timeout(TEST_WAIT).unwrap();
+                Ok(())
+            }));
+            tokio::task::yield_now().await;
+            started_rx.recv_timeout(TEST_WAIT).unwrap();
+
+            let (second_started_tx, second_started_rx) = mpsc::channel::<()>();
+            let mut second = Box::pin(run_send_precheck(permits.clone(), move || {
+                second_started_tx.send(()).unwrap();
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut second).is_pending());
+            assert_eq!(
+                permits.available_permits(),
+                0,
+                "The first pre-check must still hold the only permit"
+            );
+            // Secondary check: the permit count does not show whether the second closure started,
+            // so also check that it does not start within a short time.
+            assert_eq!(
+                second_started_rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "The second pre-check must wait for the permit"
+            );
+
+            gate_tx.send(()).unwrap();
+            assert_eq!(first.await.unwrap(), Ok(()));
+            assert_eq!(second.await, Ok(()));
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn holds_the_permit_after_the_caller_is_dropped() {
+            let permits = Arc::new(Semaphore::new(1));
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+
+            let mut caller = Box::pin(run_send_precheck(permits.clone(), move || {
+                started_tx.send(()).unwrap();
+                gate_rx.recv_timeout(TEST_WAIT).unwrap();
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut caller).is_pending());
+            started_rx.recv_timeout(TEST_WAIT).unwrap();
+            drop(caller);
+
+            assert_eq!(
+                permits.available_permits(),
+                0,
+                "The running pre-check must keep its permit after the caller is dropped"
+            );
+
+            gate_tx.send(()).unwrap();
+            let _permit = tokio::time::timeout(TEST_WAIT, permits.acquire())
+                .await
+                .expect("The permit must be released when the pre-check returns")
+                .unwrap();
+        }
     }
 }

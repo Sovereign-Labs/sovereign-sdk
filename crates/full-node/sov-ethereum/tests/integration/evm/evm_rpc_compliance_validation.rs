@@ -389,6 +389,57 @@ async fn rpc_010_send_raw_transaction_sync_returns_receipt_under_preferred_seque
     Ok(())
 }
 
+/// The timeout of `eth_sendRawTransactionSync` must not drop a transaction that passed the pre-check.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_raw_transaction_sync_with_zero_timeout_submits_tx() -> anyhow::Result<()> {
+    let rollup = setup_test_rollup(0, EVM_EXTENSION).await;
+    rollup.wait_for_rollup_height_advance_by(1).await;
+    let signer: PrivateKeySigner = SENDER_PRIV_KEY.parse()?;
+    let client = create_simple_storage_client(rollup.http_addr, SENDER_PRIV_KEY).await;
+    let nonce = tx_count(&client, signer.address(), "latest").await?;
+    let chain_id: U64 = client.ws.request("eth_chainId", rpc_params![]).await?;
+
+    let raw = raw_signed_eip1559(
+        &signer,
+        chain_id.to::<u64>(),
+        nonce,
+        300_000,
+        TxKind::Call(Address::repeat_byte(0x22)),
+        U256::from(0x1234),
+        Bytes::new(),
+        MAX_FEE_PER_GAS,
+        MAX_PRIORITY_FEE_PER_GAS,
+    )
+    .await?;
+    let tx_hash = alloy_primitives::keccak256(alloy_primitives::hex::decode(&raw)?);
+
+    // The call can return the receipt or a timeout error; either way the tx must be executed.
+    let response = rpc_call(
+        &Client::new(),
+        rollup.http_addr,
+        "eth_sendRawTransactionSync",
+        json!([raw, 0]),
+    )
+    .await?;
+    if response.get("error").is_some() {
+        // 4 is the timeout error code of `eth_sendRawTransactionSync`.
+        assert_eq!(
+            rpc_error_code_from_response(&response, "eth_sendRawTransactionSync"),
+            4,
+            "The only accepted error is the timeout: {response}"
+        );
+    } else {
+        assert!(
+            response.get("result").is_some(),
+            "expected a result or a timeout error: {response}"
+        );
+    }
+
+    client.wait_for_receipt(tx_hash).await;
+
+    Ok(())
+}
+
 // RPC-011
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_011_pruned_log_range_should_not_use_custom_4444_code() -> anyhow::Result<()> {

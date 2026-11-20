@@ -42,7 +42,7 @@ sov-rpc-eth-types = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 derive_more = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
