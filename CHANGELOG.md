@@ -1,4 +1,7 @@
 # 2026-11-20
+- #PR_NUMBER **Breaking Change** API: a `GET /ledger/events` request with `prefix` now returns 400 when the number of event keys that match the prefix, multiplied by `page[cursor] + page[size]`, is more than 500. Example: with one matching key and `page[size]=100`, `page[cursor]` can be at most 400; at `page[cursor]=0` and `page[size]=100`, the prefix can match at most 5 keys. The existing limit of 10000 on `page[cursor]` for prefix queries stays. Results of accepted requests do not change. Not state- or chain-hash-breaking.
+
+# 2026-11-20
 - #PR_NUMBER EVM RPC: `eth_sendRawTransaction`, `eth_sendRawTransactionSync`, `realtime_sendRawTransaction` and `eth_sendTransaction` now run their pre-checks (decode, signature recovery and state reads) on the blocking thread pool. At most half of the available cores (at least one) run pre-checks at the same time; other submissions wait in FIFO order. The affordability pre-check uses the sender address from authentication, so it does not recover the signer a second time. The timeout of `eth_sendRawTransactionSync` still starts when the call starts, but it can only expire after the pre-check, so a transaction that passes the pre-check is always sent to the sequencer. Not state- or chain-hash-breaking.
 
 # 2026-11-17

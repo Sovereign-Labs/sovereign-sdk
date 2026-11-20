@@ -43,6 +43,12 @@ type PathMap = Path<HashMap<String, NumberOrHash>>;
 /// storage layer, deeper cursors are rejected with 400.
 const PREFIX_MAX_START: u64 = 10_000;
 
+/// Maximum cost of one prefix query on `list_events`. The cost is the number of
+/// matching event keys multiplied by `page[cursor] + page[size]`, which is an
+/// upper bound on the number of events read from the ledger for the request.
+/// Requests with a larger cost are rejected with 400.
+const PREFIX_MAX_EVENT_READS: u64 = 500;
+
 /// Error to be returned when our bespoke path captures parser fails.
 fn bad_path_error(key: &str) -> Response {
     ErrorObject {
@@ -451,9 +457,7 @@ where
                     format!("page[cursor] must be <= {PREFIX_MAX_START} when prefix is set; use a more selective prefix to narrow results"),
                 ));
             }
-            let events = Self::list_events_by_prefix(&state.ledger, prefix, start, limit)
-                .await
-                .map_err(errors::database_error_response_500)?;
+            let events = Self::list_events_by_prefix(&state.ledger, prefix, start, limit).await?;
             return Ok(events.into());
         }
 
@@ -472,33 +476,51 @@ where
         Ok(events.into())
     }
 
-    // Assumes the prefix selects a small number of distinct event keys (typically
-    // 1-5). Cost per page is O(M * (start + limit)) event reads where M is the
-    // number of matching keys, so deep pagination over a broad prefix gets
-    // expensive. If that ever becomes a real workload, push prefix iteration into
-    // LedgerStateProviderExt with an opaque cursor backed by a RocksDB prefix scan
-    // so the cost becomes proportional to the answer size.
+    // Reads up to `start + limit` events for each event key that matches the
+    // prefix, so the cost of a page is M * (start + limit) where M is the number of
+    // matching keys. Requests with a cost above PREFIX_MAX_EVENT_READS return 400.
+    // To serve deeper pages, push prefix iteration into LedgerStateProviderExt with
+    // an opaque cursor so the cost becomes proportional to the answer size.
     async fn list_events_by_prefix(
         ledger: &T,
         prefix: &str,
         start: u64,
         limit: usize,
-    ) -> Result<Vec<RuntimeEventResponse<E>>, T::Error> {
+    ) -> Result<Vec<RuntimeEventResponse<E>>, Response> {
         let matching_keys = ledger
             .get_event_key_counts()
-            .await?
+            .await
+            .map_err(errors::database_error_response_500)?
             .into_iter()
             .map(|(key, _)| key)
             .filter(|key| key.starts_with(prefix))
             .collect::<Vec<_>>();
 
-        let per_key_fetch = (start as usize).saturating_add(limit);
+        let per_key_fetch = start.saturating_add(limit as u64);
+        let cost = (matching_keys.len() as u64).saturating_mul(per_key_fetch);
+        if cost > PREFIX_MAX_EVENT_READS {
+            return Err(errors::bad_request_400(
+                "prefix query reads too many events",
+                format!(
+                    "the prefix matches {} event keys and page[cursor] + page[size] is {per_key_fetch}; \
+                     their product must be <= {PREFIX_MAX_EVENT_READS}; use a more selective prefix, \
+                     a smaller page[size] or a smaller page[cursor]",
+                    matching_keys.len()
+                ),
+            ));
+        }
 
         let mut events = Vec::new();
         for event_key in matching_keys {
             let mut response = ledger
-                .get_events_by_key::<RuntimeEventResponse<E>>(&event_key, None, per_key_fetch, None)
-                .await?
+                .get_events_by_key::<RuntimeEventResponse<E>>(
+                    &event_key,
+                    None,
+                    per_key_fetch as usize,
+                    None,
+                )
+                .await
+                .map_err(errors::database_error_response_500)?
                 .events_response;
             events.append(&mut response);
         }

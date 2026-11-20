@@ -461,8 +461,9 @@ async fn list_events_prefix_paginates() {
     let addr = ledger_service.axum_handle.listening().await.unwrap();
 
     // Complex fixture emits foo{N} at event number 2N for N in 0..266.
+    // `foo10` matches foo10 and foo100..foo109.
     let page1: serde_json::Value = reqwest::get(format!(
-        "http://{addr}/ledger/events?prefix=foo&page=first&page[size]=5"
+        "http://{addr}/ledger/events?prefix=foo10&page=first&page[size]=1"
     ))
     .await
     .unwrap()
@@ -474,11 +475,11 @@ async fn list_events_prefix_paginates() {
         .iter()
         .map(|e| e["number"].as_u64().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(page1_numbers, vec![0, 2, 4, 6, 8]);
+    assert_eq!(page1_numbers, vec![20]);
 
     let next_cursor = page1_numbers.last().unwrap() + 1;
     let page2: serde_json::Value = reqwest::get(format!(
-        "http://{addr}/ledger/events?prefix=foo&page=next&page[cursor]={next_cursor}&page[size]=5"
+        "http://{addr}/ledger/events?prefix=foo10&page=next&page[cursor]={next_cursor}&page[size]=1"
     ))
     .await
     .unwrap()
@@ -490,7 +491,55 @@ async fn list_events_prefix_paginates() {
         .iter()
         .map(|e| e["number"].as_u64().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(page2_numbers, vec![10, 12, 14, 16, 18]);
+    assert_eq!(page2_numbers, vec![200]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_prefix_rejects_broad_prefix_over_read_budget() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Complex)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    // `foo` matches 266 event keys, so a page of 100 needs 266 * 100 reads.
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events?prefix=foo&page=first&page[size]=100"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_prefix_rejects_single_key_cursor_over_read_budget() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Complex)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    // One matching key, but page[cursor] + page[size] = 501.
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events?prefix=foo100&page=next&page[cursor]=401&page[size]=100"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_prefix_accepts_cursor_at_read_budget() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Complex)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    // One matching key and page[cursor] + page[size] = 500, equal to the limit.
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events?prefix=foo100&page=next&page[cursor]=400&page[size]=100"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
