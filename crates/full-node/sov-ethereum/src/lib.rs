@@ -62,6 +62,7 @@ where
         sequencer_da_address,
         sequencer_type,
         primary_shutdown,
+        pending_header_cache: Default::default(),
     });
 
     register_rpc_methods::<S, Seq>(&mut rpc).expect("Failed to register sequencer RPC methods");
@@ -167,6 +168,51 @@ struct Ethereum<S: Spec, Seq: Sequencer<Spec = S>> {
     sequencer_da_address: <S::Da as DaSpec>::Address,
     sequencer_type: SequencerType,
     primary_shutdown: PrimaryShutdownController,
+    /// Shared by all `newHeads` subscriptions on this node.
+    pending_header_cache: PendingHeaderCache,
+}
+
+/// The RPC header of the newest pending (synthetic) block, built once and shared
+/// between `newHeads` subscriptions.
+#[derive(Default)]
+struct PendingHeaderCache(
+    std::sync::Mutex<
+        Option<(
+            sov_evm::SyntheticBlockWithoutRootsAndBloom,
+            alloy_rpc_types::Header,
+        )>,
+    >,
+);
+
+impl PendingHeaderCache {
+    /// Returns the cached header if it was built for `block`. Else calls `build`
+    /// and caches its result. Errors are not cached.
+    ///
+    /// The key is the whole `block` (parent hash, timestamp, tx range, ...), not its
+    /// synthetic hash, which covers only the block number and tx count. This assumes
+    /// that the transactions and receipts of a block are fixed for a given parent
+    /// hash, block env and tx range.
+    fn get_or_build(
+        &self,
+        block: &sov_evm::SyntheticBlockWithoutRootsAndBloom,
+        build: impl FnOnce() -> Result<alloy_rpc_types::Header, sov_rpc_eth_types::EthApiError>,
+    ) -> Result<alloy_rpc_types::Header, sov_rpc_eth_types::EthApiError> {
+        // The lock is held during `build` on purpose: concurrent callers wait for
+        // one build instead of each doing it. A poisoned lock still holds a
+        // complete entry (or none), so it is safe to recover.
+        let mut cached = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_block, header)) = cached.as_ref() {
+            if cached_block == block {
+                return Ok(header.clone());
+            }
+        }
+        let header = build()?;
+        *cached = Some((block.clone(), header.clone()));
+        Ok(header)
+    }
 }
 
 impl<S, Seq> Ethereum<S, Seq>

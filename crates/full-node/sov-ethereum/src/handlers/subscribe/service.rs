@@ -281,7 +281,7 @@ where
                     if let SyntheticBlockWatermarkAdvanceResult::NewSyntheticBlock = watermark.peek(&pending_block) {
                         if last_send_time.elapsed() >= Duration::from_millis(SYNTHETIC_NEW_HEADS_MAX_FREQUENCY_MS) {
                             watermark.advance(&pending_block);
-                            let (rpc_header, _txs) = self.evm.get_synthetic_block_contents_slow(pending_block, &mut state)?;
+                            let rpc_header = self.pending_header(&pending_block, &mut state)?;
                             self.send(&rpc_header).await?;
                             last_send_time = std::time::Instant::now();
                         } else {
@@ -311,7 +311,7 @@ where
                         // Only send the notification if it's for a synthetic block. Real blocks are guaranteed to be handeld by the main state_change watcher.
                         if let SyntheticBlockWatermarkAdvanceResult::NewSyntheticBlock = watermark.peek(&pending_block) {
                             watermark.advance(&pending_block);
-                            let (rpc_header, _txs) = self.evm.get_synthetic_block_contents_slow(pending_block, &mut state)?;
+                            let rpc_header = self.pending_header(&pending_block, &mut state)?;
                             self.send(&rpc_header).await?;
                             last_send_time = std::time::Instant::now();
                         }
@@ -392,6 +392,23 @@ where
         let rpc_header =
             Header::from_consensus(sealed.header, None, Some(U256::from(sealed.rlp_size)));
         Ok(self.send(&rpc_header).await?)
+    }
+
+    /// Returns the RPC header of `pending_block`. The last built header is shared
+    /// between all subscriptions.
+    fn pending_header(
+        &self,
+        pending_block: &SyntheticBlockWithoutRootsAndBloom,
+        state: &mut ApiStateAccessor<S>,
+    ) -> Result<Header, EthApiError> {
+        self.ethereum
+            .pending_header_cache
+            .get_or_build(pending_block, || {
+                let (rpc_header, _txs) = self
+                    .evm
+                    .get_synthetic_block_contents_slow(pending_block.clone(), state)?;
+                Ok(rpc_header)
+            })
     }
 
     /// End of the range of transactions that this subscriber may be notified about.
@@ -594,5 +611,104 @@ mod tests {
 
         assert_eq!(watermark.block_number_of_last_notification, 10);
         assert_eq!(watermark.tx_index_of_last_notification_if_known, Some(99)); // last_tx_index = end - 1
+    }
+
+    fn make_rpc_header(gas_used: u64) -> alloy_rpc_types::Header {
+        alloy_rpc_types::Header {
+            inner: Header {
+                gas_used,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Calls `get_or_build` with a build closure that counts its calls and returns a header
+    /// with `gas_used` set to the call count.
+    fn get_or_build_counting(
+        cache: &crate::PendingHeaderCache,
+        block: &SyntheticBlockWithoutRootsAndBloom,
+        builds: &std::cell::Cell<u64>,
+    ) -> alloy_rpc_types::Header {
+        cache
+            .get_or_build(block, || {
+                builds.set(builds.get() + 1);
+                Ok(make_rpc_header(builds.get()))
+            })
+            .expect("Build should succeed")
+    }
+
+    #[test]
+    fn pending_header_cache_builds_once_for_the_same_block() {
+        let cache = crate::PendingHeaderCache::default();
+        let builds = std::cell::Cell::new(0);
+        let block = make_synthetic_block(10, 0x1234, 0x1236);
+
+        let first = get_or_build_counting(&cache, &block, &builds);
+        let second = get_or_build_counting(&cache, &block, &builds);
+
+        assert_eq!(
+            builds.get(),
+            1,
+            "The second call should use the cached header"
+        );
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn pending_header_cache_rebuilds_for_new_transactions() {
+        let cache = crate::PendingHeaderCache::default();
+        let builds = std::cell::Cell::new(0);
+
+        get_or_build_counting(&cache, &make_synthetic_block(10, 0x1234, 0x1236), &builds);
+        let header =
+            get_or_build_counting(&cache, &make_synthetic_block(10, 0x1234, 0x1237), &builds);
+
+        assert_eq!(
+            builds.get(),
+            2,
+            "A block with a new tx should be built again"
+        );
+        assert_eq!(header, make_rpc_header(2));
+    }
+
+    #[test]
+    fn pending_header_cache_rebuilds_for_other_block_with_same_synthetic_hash() {
+        let cache = crate::PendingHeaderCache::default();
+        let builds = std::cell::Cell::new(0);
+        let block = make_synthetic_block(10, 0x1234, 0x1236);
+        let other_block = SyntheticBlockWithoutRootsAndBloom::new(
+            Header {
+                number: 10,
+                timestamp: 0x5678,
+                ..Default::default()
+            },
+            0x1234..0x1236,
+        );
+        assert_eq!(other_block.hash(), block.hash());
+
+        get_or_build_counting(&cache, &block, &builds);
+        let header = get_or_build_counting(&cache, &other_block, &builds);
+
+        assert_eq!(
+            builds.get(),
+            2,
+            "A block with a different header should be built again"
+        );
+        assert_eq!(header, make_rpc_header(2));
+    }
+
+    #[test]
+    fn pending_header_cache_does_not_cache_errors() {
+        let cache = crate::PendingHeaderCache::default();
+        let builds = std::cell::Cell::new(0);
+        let block = make_synthetic_block(10, 0x1234, 0x1236);
+
+        let result = cache.get_or_build(&block, || Err(EthApiError::EmptyRawTransactionData));
+        assert!(result.is_err());
+        let header = get_or_build_counting(&cache, &block, &builds);
+
+        assert_eq!(builds.get(), 1, "A failed build should not be cached");
+        assert_eq!(header, make_rpc_header(1));
     }
 }
