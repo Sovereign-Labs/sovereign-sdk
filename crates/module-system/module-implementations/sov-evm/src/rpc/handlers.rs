@@ -109,7 +109,7 @@ where
     }
 
     /// Handler for: `eth_getBalance`
-    #[rpc_method(name = "eth_getBalance")]
+    #[rpc_method(name = "eth_getBalance", blocking)]
     pub fn get_balance(
         &self,
         address: Address,
@@ -135,7 +135,7 @@ where
     }
 
     /// Handler for: `eth_getStorageAt`
-    #[rpc_method(name = "eth_getStorageAt")]
+    #[rpc_method(name = "eth_getStorageAt", blocking)]
     pub fn get_storage_at(
         &self,
         address: Address,
@@ -198,7 +198,7 @@ where
     }
 
     /// Handler for: `eth_getTransactionCount`
-    #[rpc_method(name = "eth_getTransactionCount")]
+    #[rpc_method(name = "eth_getTransactionCount", blocking)]
     pub fn get_transaction_count(
         &self,
         address: Address,
@@ -220,7 +220,7 @@ where
     }
 
     /// Handler for: `eth_getCode`
-    #[rpc_method(name = "eth_getCode")]
+    #[rpc_method(name = "eth_getCode", blocking)]
     pub fn get_code(
         &self,
         address: Address,

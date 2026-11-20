@@ -10,6 +10,7 @@ mod pruning;
 mod request_preflight;
 mod rpc_basefee;
 mod rpc_call_overrides;
+mod rpc_registration;
 mod runtime;
 mod state;
 mod trace;
