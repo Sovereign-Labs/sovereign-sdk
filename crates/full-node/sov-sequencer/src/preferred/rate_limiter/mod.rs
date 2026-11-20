@@ -7,7 +7,7 @@ use limiter::*;
 use resource::*;
 use sov_full_node_configs::sequencer::{Limits, SovRateLimiterConfig};
 use sov_modules_api::BasicAddress;
-use sov_modules_api::{CredentialId, Spec};
+use sov_modules_api::{CredentialId, Gas, Spec};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::{
@@ -16,6 +16,9 @@ use std::{
 };
 
 const TTL_MULTIPLIER: u32 = 5;
+/// Retention of keys in execution-time debt, in batch execution time limits. Must be a multiple
+/// of `TTL_MULTIPLIER`.
+const DEBT_TTL_MULTIPLIER: u32 = 200;
 
 #[derive(Debug)]
 pub(crate) struct LimiterToken<S: Spec> {
@@ -53,6 +56,9 @@ struct SovRateLimiterInner<S: Spec> {
     /// Prefix lengths of the configured IP subnets, used to resolve an incoming
     /// IP to its bucket key by probing only those lengths.
     ip_subnet_prefixes: SubnetPrefixes,
+    /// If true, [`Self::check_declared_gas`] refuses transactions whose declared gas does not fit
+    /// in the gas bucket.
+    enforce_declared_gas: bool,
 }
 
 impl<S: Spec> SovRateLimiterInner<S> {
@@ -81,6 +87,7 @@ impl<S: Spec> SovRateLimiterInner<S> {
                 ip_networks,
             ),
             ip_subnet_prefixes,
+            enforce_declared_gas: false,
         }
     }
 
@@ -104,20 +111,10 @@ impl<S: Spec> SovRateLimiterInner<S> {
             .candidate_supernets(ip)
             .find(|ip_net| self.by_ip_net_rate_limiter.contains_special_config(ip_net))
             .unwrap_or_else(|| ip.into());
-        let throttler_for_ip =
-            self.by_ip_net_rate_limiter
-                .allow(now, &ip_key)
-                .map_err(|reason| {
-                    if ip_key.prefix_len() == ip_key.max_prefix_len() {
-                        ResourceLimitExceededError::Ip { ip, reason }
-                    } else {
-                        ResourceLimitExceededError::IpSubnet {
-                            ip,
-                            subnet: ip_key,
-                            reason,
-                        }
-                    }
-                })?;
+        let throttler_for_ip = self
+            .by_ip_net_rate_limiter
+            .allow(now, &ip_key)
+            .map_err(|reason| ip_limit_error(ip, ip_key, reason))?;
 
         Ok(LimiterToken {
             address,
@@ -125,6 +122,29 @@ impl<S: Spec> SovRateLimiterInner<S> {
             ip_net: ip_key,
             throttler_for_ip,
         })
+    }
+
+    /// Checks that `declared_gas` fits in the remaining gas bucket of both keys of `token`.
+    /// Nothing is charged here: `update` charges the actual gas after execution.
+    fn check_declared_gas(
+        &self,
+        token: &LimiterToken<S>,
+        ip: IpAddr,
+        declared_gas: S::Gas,
+    ) -> Result<(), ResourceLimitExceededError<S>> {
+        if !self.enforce_declared_gas {
+            return Ok(());
+        }
+
+        self.by_addr_rate_limiter
+            .check_declared_gas(&token.address, &token.throttler_for_addr, declared_gas)
+            .map_err(|reason| ResourceLimitExceededError::Address {
+                address: token.address,
+                reason,
+            })?;
+        self.by_ip_net_rate_limiter
+            .check_declared_gas(&token.ip_net, &token.throttler_for_ip, declared_gas)
+            .map_err(|reason| ip_limit_error(ip, token.ip_net, reason))
     }
 
     fn update(&mut self, token: LimiterToken<S>, resource_used: ResourceUsed<S::Gas>) {
@@ -135,13 +155,37 @@ impl<S: Spec> SovRateLimiterInner<S> {
     }
 }
 
+fn ip_limit_error<S: Spec>(
+    ip: IpAddr,
+    ip_key: ipnet::IpNet,
+    reason: LimitExceeded<S::Gas>,
+) -> ResourceLimitExceededError<S> {
+    if ip_key.prefix_len() == ip_key.max_prefix_len() {
+        ResourceLimitExceededError::Ip { ip, reason }
+    } else {
+        ResourceLimitExceededError::IpSubnet {
+            ip,
+            subnet: ip_key,
+            reason,
+        }
+    }
+}
+
 fn calculate_limits<S: Spec>(
     limits: Limits,
     max_requests_per_second: u64,
     batch_execution_time_limit: Duration,
     max_batch_size_bytes: usize,
+    declared_gas_per_batch: Option<u64>,
 ) -> RateLimiterConfig<S> {
-    let max_gas = comfortable_gas_limit::<S>();
+    let max_gas = match declared_gas_per_batch {
+        Some(gas) => {
+            let mut max_gas = S::Gas::zero();
+            max_gas.as_mut().fill(gas);
+            max_gas
+        }
+        None => comfortable_gas_limit::<S>(),
+    };
     let batch_execution_time_limit_millis = batch_execution_time_limit
         .as_millis()
         .try_into()
@@ -201,6 +245,7 @@ fn to_limiter_config_map<K: Eq + Hash, S: Spec>(
     max_requests_per_second: u64,
     batch_execution_time_limit: Duration,
     max_batch_size_bytes: usize,
+    declared_gas_per_batch: Option<u64>,
     v: Vec<(K, Limits)>,
 ) -> HashMap<K, RateLimiterConfig<S>> {
     v.into_iter()
@@ -212,6 +257,7 @@ fn to_limiter_config_map<K: Eq + Hash, S: Spec>(
                     max_requests_per_second,
                     batch_execution_time_limit,
                     max_batch_size_bytes,
+                    declared_gas_per_batch,
                 ),
             )
         })
@@ -250,12 +296,14 @@ fn limits<S: Spec>(
         sov_config.max_requests_per_second,
         batch_execution_time_limit,
         max_batch_size_bytes,
+        sov_config.declared_gas_per_batch,
     );
 
     let addrs = to_limiter_config_map::<S::Address, S>(
         sov_config.max_requests_per_second,
         batch_execution_time_limit,
         max_batch_size_bytes,
+        sov_config.declared_gas_per_batch,
         sov_config.address_custom_limits,
     );
 
@@ -271,6 +319,7 @@ fn limits<S: Spec>(
         sov_config.max_requests_per_second,
         batch_execution_time_limit,
         max_batch_size_bytes,
+        sov_config.declared_gas_per_batch,
         ip_custom_limits,
     );
 
@@ -400,15 +449,18 @@ impl<S: Spec> SovRateLimiter<S> {
                 .collect();
             assert_no_overlapping_subnets(&configured_networks);
 
+            let enforce_declared_gas = sov_config.declared_gas_per_batch.is_some();
             let (config, addrs, ips) =
                 limits(sov_config, batch_execution_time_limit, max_batch_size_bytes);
-            SovRateLimiterInner::new(
+            let mut inner = SovRateLimiterInner::new(
                 max_nb_of_concurrent_users_in_rate_limiter,
                 ttl,
                 config,
                 addrs,
                 ips,
-            )
+            );
+            inner.enforce_declared_gas = enforce_declared_gas;
+            inner
         });
         Self { inner }
     }
@@ -434,6 +486,27 @@ impl<S: Spec> SovRateLimiter<S> {
         res
     }
 
+    /// Refuses the transaction if `declared_gas` does not fit in the gas bucket of the sender
+    /// address or IP. Always `Ok` when the rate limiter or gas admission is disabled.
+    pub(crate) fn check_declared_gas(
+        &self,
+        token: &Option<LimiterToken<S>>,
+        ip: IpAddr,
+        declared_gas: S::Gas,
+    ) -> Result<(), ResourceLimitExceededError<S>> {
+        let ip = ip.to_canonical();
+        let (Some(inner), Some(token)) = (&self.inner, token) else {
+            return Ok(());
+        };
+        let res = inner.check_declared_gas(token, ip, declared_gas);
+
+        if let Err(err) = &res {
+            tracing::debug!(ip = %ip, address = %token.address, %err, "Transaction not allowed.");
+        }
+
+        res
+    }
+
     pub(crate) fn update(
         &mut self,
         token: Option<LimiterToken<S>>,
@@ -447,10 +520,12 @@ impl<S: Spec> SovRateLimiter<S> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct IpAndCredentialId<Address: BasicAddress> {
+pub struct IpAndCredentialId<Address: BasicAddress, G: Gas> {
     pub address: Address,
     pub credential_id: CredentialId,
     pub ip_addr: IpAddr,
+    /// Gas limit from authentication (for EVM: after the fee multiplier). `G::max()` if the tx has none.
+    pub declared_gas: G,
 }
 
 #[cfg(test)]
@@ -520,6 +595,7 @@ mod tests {
             10000,
             Duration::from_millis(max_batch_exec_time),
             6000000,
+            None,
         );
 
         let max_allowed_resources_per_key = rate_limiter_config.max_allowed_resources;
@@ -548,6 +624,7 @@ mod tests {
             1000,
             Duration::from_millis(6000),
             6_000_000,
+            None,
         );
         assert_eq!(config.max_allowed_resources.inner.milli_req_counter, 60_000);
     }
@@ -564,6 +641,7 @@ mod tests {
             10,
             Duration::from_millis(10),
             6_000_000,
+            None,
         );
         assert_eq!(config.max_allowed_resources.inner.milli_req_counter, 1);
     }
@@ -580,6 +658,7 @@ mod tests {
             1000,
             Duration::from_millis(100),
             6_000_000,
+            None,
         );
         assert_eq!(config.max_allowed_resources.inner.milli_req_counter, 0);
     }
@@ -596,6 +675,7 @@ mod tests {
             0,
             Duration::from_millis(100),
             6_000_000,
+            None,
         );
         assert_eq!(config.max_allowed_resources.inner.milli_req_counter, 0);
     }
@@ -800,6 +880,7 @@ mod tests {
                 resources_per_bucket: 5,
                 refill_rate: 1,
             },
+            declared_gas_per_batch: None,
             address_custom_limits: Vec::default(),
             ip_custom_limits: vec![
                 (
@@ -833,6 +914,7 @@ mod tests {
             max_requests_per_second: 1000,
             max_nb_of_concurrent_users_in_rate_limiter: 1000,
             default_limits: limits,
+            declared_gas_per_batch: None,
             address_custom_limits: Vec::default(),
             ip_custom_limits: vec![
                 ("10.0.0.0/24".parse().unwrap(), limits),
@@ -917,6 +999,7 @@ mod tests {
                 resources_per_bucket: 5,
                 refill_rate: 0,
             },
+            declared_gas_per_batch: None,
             address_custom_limits: Vec::default(),
             ip_custom_limits: vec![(
                 "10.0.0.5/24".parse().unwrap(),
@@ -947,6 +1030,7 @@ mod tests {
                 resources_per_bucket: 5,
                 refill_rate: 0,
             },
+            declared_gas_per_batch: None,
             address_custom_limits: Vec::default(),
             ip_custom_limits: vec![(
                 "::ffff:10.0.0.42/120".parse().unwrap(),
@@ -968,6 +1052,91 @@ mod tests {
         assert_eq!(subnet, "10.0.0.0/24".parse::<ipnet::IpNet>().unwrap());
     }
 
+    const DECLARED_GAS_PER_BATCH: u64 = 0x1234_5000;
+
+    fn gas_admission_config(
+        declared_gas_per_batch: Option<u64>,
+        address_custom_limits: Vec<(<TestSpec as Spec>::Address, Limits)>,
+    ) -> SovRateLimiterConfig<<TestSpec as Spec>::Address> {
+        SovRateLimiterConfig {
+            max_requests_per_second: 1000,
+            max_nb_of_concurrent_users_in_rate_limiter: 1000,
+            default_limits: Limits {
+                resources_per_bucket: 5,
+                refill_rate: 0,
+            },
+            declared_gas_per_batch,
+            address_custom_limits,
+            ip_custom_limits: Vec::default(),
+        }
+    }
+
+    #[test]
+    fn calculate_limits_uses_declared_gas_per_batch() {
+        let config = calculate_limits::<TestSpec>(
+            Limits {
+                resources_per_bucket: 5,
+                refill_rate: 1,
+            },
+            10000,
+            Duration::from_millis(6000),
+            6_000_000,
+            Some(DECLARED_GAS_PER_BATCH),
+        );
+        assert_eq!(
+            config.max_allowed_resources.inner.gas_used,
+            Gas::from([DECLARED_GAS_PER_BATCH * 5 / 1000; 2])
+        );
+    }
+
+    #[test]
+    fn gas_check_is_off_without_declared_gas_per_batch() {
+        let mut rate_limiter = SovRateLimiter::<TestSpec>::new(
+            Some(gas_admission_config(None, Vec::default())),
+            Duration::from_millis(3000),
+            1_000_000,
+        );
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+
+        let token = rate_limiter.allow(ip, test_addr(1)).unwrap();
+        let result = rate_limiter.check_declared_gas(&token, ip, Gas::from([u64::MAX; 2]));
+        assert_eq!(result.map_err(|e| e.to_string()), Ok(()));
+    }
+
+    #[test]
+    fn gas_refusal_names_the_ip_bucket() {
+        let addr = test_addr(1);
+        let large = Limits {
+            resources_per_bucket: 1000,
+            refill_rate: 0,
+        };
+        let mut rate_limiter = SovRateLimiter::<TestSpec>::new(
+            Some(gas_admission_config(
+                Some(DECLARED_GAS_PER_BATCH),
+                vec![(addr, large)],
+            )),
+            Duration::from_millis(3000),
+            1_000_000,
+        );
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        // Under the address bucket (the full batch), above the IP bucket (5/1000 of it).
+        let declared = Gas::from([0x0100_0000; 2]);
+
+        let token = rate_limiter.allow(ip, addr).unwrap();
+        let err = rate_limiter
+            .check_declared_gas(&token, ip, declared)
+            .unwrap_err();
+
+        let expected = ResourceLimitExceededError::<TestSpec>::Ip {
+            ip,
+            reason: LimitExceeded::Gas {
+                total_accumulated: declared,
+                max_allowed: Gas::from([DECLARED_GAS_PER_BATCH * 5 / 1000; 2]),
+            },
+        };
+        assert_eq!(err.to_string(), expected.to_string());
+    }
+
     #[test]
     fn address_and_ip_throttlers_charge_independently() {
         // Tight custom limits on both a specific address and an IP subnet, with a
@@ -987,6 +1156,7 @@ mod tests {
             max_requests_per_second: 1000,
             max_nb_of_concurrent_users_in_rate_limiter: 1000,
             default_limits: loose,
+            declared_gas_per_batch: None,
             address_custom_limits: vec![(limited_addr, tight)],
             ip_custom_limits: vec![(subnet, tight)],
         };

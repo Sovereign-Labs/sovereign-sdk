@@ -37,6 +37,7 @@ async fn evm_test_rate_limit() -> anyhow::Result<()> {
         max_nb_of_concurrent_users_in_rate_limiter: 1000,
         max_requests_per_second: 1,
         address_custom_limits: Vec::default(),
+        declared_gas_per_batch: None,
         ip_custom_limits: Vec::default(),
     };
 
@@ -64,6 +65,58 @@ async fn evm_test_rate_limit() -> anyhow::Result<()> {
         let err = client.send_transaction(tx).await.unwrap_err();
         assert_err(err);
     }
+    Ok(())
+}
+
+/// Gas admission is on; a key may use at most 20_000_000 declared gas.
+fn gas_admission_config() -> SovRateLimiterConfig<sov_address::MultiAddressEvm> {
+    SovRateLimiterConfig {
+        default_limits: Limits {
+            resources_per_bucket: 1000,
+            refill_rate: 1,
+        },
+        max_nb_of_concurrent_users_in_rate_limiter: 1000,
+        max_requests_per_second: 1_000_000,
+        address_custom_limits: Vec::default(),
+        declared_gas_per_batch: Some(20_000_000),
+        ip_custom_limits: Vec::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evm_tx_with_declared_gas_above_bucket_is_refused() -> anyhow::Result<()> {
+    let rollup =
+        setup_test_rollup_with_rate_limiter(0, EVM_EXTENSION, gas_admission_config()).await;
+    rollup.wait_for_rollup_height_advance_by(1).await;
+
+    let client = make_client_with_x_forwarded_for_header(rollup.http_addr, SENDER_PRIV_KEY);
+    let tx = TransactionRequest::default()
+        .with_to(Address::ZERO)
+        .with_gas_limit(30_000_000);
+    let err = client.send_transaction(tx).await.unwrap_err();
+
+    let payload = err.as_error_resp().unwrap();
+    assert!(
+        payload.message.as_ref().contains("Gas {"),
+        "The tx must be refused by the gas dimension before execution, got: {}",
+        payload.message,
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evm_tx_with_declared_gas_under_bucket_is_accepted() -> anyhow::Result<()> {
+    let rollup =
+        setup_test_rollup_with_rate_limiter(0, EVM_EXTENSION, gas_admission_config()).await;
+    rollup.wait_for_rollup_height_advance_by(1).await;
+
+    let client = make_client_with_x_forwarded_for_header(rollup.http_addr, SENDER_PRIV_KEY);
+    let tx = TransactionRequest::default()
+        .with_to(Address::ZERO)
+        .with_gas_limit(100_000);
+    let receipt = client.send_transaction(tx).await?.get_receipt().await?;
+
+    assert!(receipt.status(), "The transfer must succeed");
     Ok(())
 }
 

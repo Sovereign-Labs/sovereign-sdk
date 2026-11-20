@@ -144,7 +144,7 @@ where
         baked_tx: &FullyBakedTx,
         tx_hash: TxHash,
         original_tx_queue_id: u64,
-        ip_and_credential: IpAndCredentialId<S::Address>,
+        ip_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         reason: &'static str,
     ) -> Result<
         Result<oneshot::Receiver<AcceptedTx<Confirmation<S, Rt>>>, AcceptTxError<S>>,

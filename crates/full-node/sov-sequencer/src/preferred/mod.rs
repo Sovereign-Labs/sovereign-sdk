@@ -420,7 +420,7 @@ where
             .to_provable_reader();
 
         let (ip_and_addr, uniqueness, delay_ms) = {
-            let (_, auth_data, call) =
+            let (auth_tx, auth_data, call) =
                 <Rt as Runtime<S>>::Auth::authenticate(&baked_tx, &mut state).map_err(|e| {
                     tracing::debug!(%tx_hash, discriminant = "unknown", "Executing accept_tx");
 
@@ -436,6 +436,11 @@ where
                     address: auth_data.default_address,
                     ip_addr,
                     credential_id: auth_data.credential_id,
+                    declared_gas: auth_tx
+                        .authenticated_tx
+                        .0
+                        .gas_limit
+                        .unwrap_or_else(<S::Gas as Gas>::max),
                 },
                 uniqueness,
                 delay_ms,

@@ -1146,7 +1146,7 @@ where
         baked_tx: FullyBakedTx,
         tx_hash: TxHash,
         original_tx_queue_id: u64,
-        ip_and_credential: IpAndCredentialId<S::Address>,
+        ip_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         reason: &'static str,
     ) -> Result<oneshot::Receiver<AcceptedTx<Confirmation<S, Rt>>>, AcceptTxError<S>> {
         let load_based_accept_probability = if self.use_pi_rate_limiter {
@@ -1198,6 +1198,14 @@ where
             .rate_limiter
             .allow(ip_and_credential.ip_addr, ip_and_credential.address)
             .map_err(|err| AcceptTxError::RateLimiter(err))?;
+        inner
+            .rate_limiter
+            .check_declared_gas(
+                &token,
+                ip_and_credential.ip_addr,
+                ip_and_credential.declared_gas,
+            )
+            .map_err(AcceptTxError::RateLimiter)?;
 
         // Shape probabilistic load shedding into a smooth accept stream. Independent random draws
         // create accepted-transaction clusters, which is especially noisy when accepted txs are

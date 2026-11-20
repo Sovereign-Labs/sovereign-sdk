@@ -82,7 +82,7 @@ pub(super) enum Message<S: Spec, Rt: Runtime<S>> {
         baked_tx: FullyBakedTx,
         tx_hash: TxHash,
         original_tx_queue_id: u64,
-        ip_and_credential: IpAndCredentialId<S::Address>,
+        ip_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         reason: &'static str,
     },
 

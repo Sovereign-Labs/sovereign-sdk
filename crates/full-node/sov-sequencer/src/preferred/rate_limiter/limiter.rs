@@ -1,9 +1,11 @@
 use crate::preferred::rate_limiter::resource::LimitExceeded;
 use crate::preferred::rate_limiter::resource::Resource;
+use crate::preferred::rate_limiter::{DEBT_TTL_MULTIPLIER, TTL_MULTIPLIER};
 use mini_moka::sync::Cache;
 use mini_moka::sync::ConcurrentCacheExt;
 use sov_metrics::RateLimiterMetrics;
 use sov_modules_api::Gas;
+use sov_modules_api::GasArray;
 use sov_modules_api::Spec;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -235,12 +237,15 @@ pub(crate) struct RateLimiter<K, S: Spec> {
     /// by up to `special_configs.len()` entries.
     max_nb_of_concurrent_users: u64,
     data: Cache<K, Throttler<S::Gas>>,
+    /// Keys whose execution-time use is at or above the limit. Kept longer than `data`, so the
+    /// debt of a slow transaction is not forgotten when the `data` entry expires.
+    exec_debt: Cache<K, Throttler<S::Gas>>,
     default_config: RateLimiterConfig<S>,
     special_configs: HashMap<K, RateLimiterConfig<S>>,
     metric_counter: u64,
 }
 
-impl<K: Hash + Eq + Debug + Send + Sync + 'static, S: Spec> RateLimiter<K, S> {
+impl<K: Hash + Eq + Clone + Debug + Send + Sync + 'static, S: Spec> RateLimiter<K, S> {
     pub(crate) fn new(
         limiter_type: &'static str,
         max_nb_of_concurrent_users: u64,
@@ -250,11 +255,19 @@ impl<K: Hash + Eq + Debug + Send + Sync + 'static, S: Spec> RateLimiter<K, S> {
     ) -> Self {
         let data: Cache<K, Throttler<<S as Spec>::Gas>> =
             Cache::builder().time_to_live(ttl).build();
+        let debt_ttl = ttl
+            .checked_mul(DEBT_TTL_MULTIPLIER / TTL_MULTIPLIER)
+            .expect("Rate limiter TTL overflow when debt TTL multiplier applied");
+        let exec_debt = Cache::builder()
+            .time_to_live(debt_ttl)
+            .max_capacity(max_nb_of_concurrent_users)
+            .build();
 
         Self {
             limiter_type,
             max_nb_of_concurrent_users,
             data,
+            exec_debt,
             default_config,
             special_configs,
             metric_counter: 0,
@@ -282,7 +295,7 @@ impl<K: Hash + Eq + Debug + Send + Sync + 'static, S: Spec> RateLimiter<K, S> {
 
         self.metric_counter += 1;
 
-        let existing = self.data.get(key);
+        let existing = self.data.get(key).or_else(|| self.exec_debt.get(key));
 
         // The cap only limits how many new users can enter the cache. Users already in the
         // cache and keys with a special config are never rejected by it; otherwise anyone
@@ -326,8 +339,41 @@ impl<K: Hash + Eq + Debug + Send + Sync + 'static, S: Spec> RateLimiter<K, S> {
         resource_used: ResourceUsed<S::Gas>,
     ) -> Throttler<S::Gas> {
         let throttler = throttler.throttle(resource_used, &key);
+        let max_execution_time = self
+            .get_config(&key)
+            .max_allowed_resources
+            .inner
+            .execution_time_micros;
+        if throttler.total_resource_used.inner.execution_time_micros >= max_execution_time {
+            self.exec_debt.insert(key.clone(), throttler);
+        } else {
+            self.exec_debt.invalidate(&key);
+        }
         self.data.insert(key, throttler);
         throttler
+    }
+
+    /// Checks that `declared_gas` fits in the gas bucket of `key`, on top of the gas that
+    /// `throttler` (returned by [`Self::allow`]) already uses. Nothing is charged.
+    pub(crate) fn check_declared_gas(
+        &self,
+        key: &K,
+        throttler: &Throttler<S::Gas>,
+        declared_gas: S::Gas,
+    ) -> Result<(), LimitExceeded<S::Gas>> {
+        let max_allowed = self.get_config(key).max_allowed_resources.inner.gas_used;
+        let total = throttler
+            .total_resource_used
+            .inner
+            .gas_used
+            .checked_combine(declared_gas);
+        match total {
+            Some(total) if total.dim_is_less_or_eq(max_allowed) => Ok(()),
+            _ => Err(LimitExceeded::Gas {
+                total_accumulated: total.unwrap_or_else(S::Gas::max),
+                max_allowed,
+            }),
+        }
     }
 
     fn get_config(&self, k: &K) -> &RateLimiterConfig<S> {
@@ -721,6 +767,202 @@ mod tests {
         simulator
             .run_and_assert_limits(now, &special_addr, simulator.resource_used_per_run)
             .unwrap();
+    }
+
+    const GAS_BUCKET: u64 = 0x1234_5678;
+
+    /// A limiter for one address with a gas bucket of `GAS_BUCKET` in each dimension.
+    fn gas_limiter(
+        refill_rate: RefillRatePerMillis<Gas>,
+    ) -> RateLimiter<<TestSpec as Spec>::Address, TestSpec> {
+        let config = RateLimiterConfig::<TestSpec> {
+            max_allowed_resources: TotalResources {
+                inner: Resource {
+                    gas_used: Gas::from([GAS_BUCKET, GAS_BUCKET]),
+                    ..max_allowed_resources().inner
+                },
+            },
+            refill_rate,
+        };
+        RateLimiter::new(
+            "by_addr",
+            MAX_NB_OF_CONCURRENT_USERS,
+            TTL,
+            config,
+            Default::default(),
+        )
+    }
+
+    fn gas_used(gas: [u64; 2]) -> ResourceUsed<Gas> {
+        ResourceUsed {
+            inner: Resource {
+                gas_used: Gas::from(gas),
+                ..Resource::zero()
+            },
+        }
+    }
+
+    fn execution_time_used(execution_time_micros: u64) -> ResourceUsed<Gas> {
+        ResourceUsed {
+            inner: Resource {
+                execution_time_micros,
+                ..Resource::zero()
+            },
+        }
+    }
+
+    /// Returns the result of `check_declared_gas` for an address that already used `used` gas.
+    fn check_declared_gas_after_use(
+        used: [u64; 2],
+        declared: [u64; 2],
+    ) -> Result<(), LimitExceeded<Gas>> {
+        let mut limiter = gas_limiter(RefillRatePerMillis::zero());
+        let addr = <TestSpec as Spec>::Address::from([1; 28]);
+        let now = Instant::now();
+
+        let throttler = limiter.allow(now, &addr).unwrap();
+        limiter.update(addr, throttler, gas_used(used));
+
+        let throttler = limiter.allow(now, &addr).unwrap();
+        limiter.check_declared_gas(&addr, &throttler, Gas::from(declared))
+    }
+
+    #[test]
+    fn declared_gas_above_bucket_is_refused_for_new_key() {
+        let mut limiter = gas_limiter(RefillRatePerMillis::zero());
+        let addr = <TestSpec as Spec>::Address::from([1; 28]);
+        let throttler = limiter.allow(Instant::now(), &addr).unwrap();
+
+        let declared = Gas::from([GAS_BUCKET + 1, GAS_BUCKET + 1]);
+        assert_eq!(
+            limiter.check_declared_gas(&addr, &throttler, declared),
+            Err(LimitExceeded::Gas {
+                total_accumulated: declared,
+                max_allowed: Gas::from([GAS_BUCKET, GAS_BUCKET]),
+            })
+        );
+    }
+
+    #[test]
+    fn declared_gas_is_added_to_gas_already_used() {
+        assert_eq!(
+            check_declared_gas_after_use([0x1000_0000; 2], [0x0300_0000; 2]),
+            Err(LimitExceeded::Gas {
+                total_accumulated: Gas::from([0x1300_0000; 2]),
+                max_allowed: Gas::from([GAS_BUCKET, GAS_BUCKET]),
+            }),
+            "The declared gas must be checked on top of the gas the key already used"
+        );
+    }
+
+    #[test]
+    fn declared_gas_equal_to_remaining_bucket_is_admitted() {
+        assert_eq!(
+            check_declared_gas_after_use([0x1000_0000; 2], [0x0234_5678; 2]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn declared_gas_overflow_is_refused() {
+        assert_eq!(
+            check_declared_gas_after_use([0x1000; 2], [u64::MAX; 2]),
+            Err(LimitExceeded::Gas {
+                total_accumulated: Gas::from([u64::MAX; 2]),
+                max_allowed: Gas::from([GAS_BUCKET, GAS_BUCKET]),
+            })
+        );
+    }
+
+    #[test]
+    fn declared_gas_above_bucket_in_one_dimension_is_refused() {
+        assert_eq!(
+            check_declared_gas_after_use([0; 2], [0x0000_0400, GAS_BUCKET + 1]),
+            Err(LimitExceeded::Gas {
+                total_accumulated: Gas::from([0x0000_0400, GAS_BUCKET + 1]),
+                max_allowed: Gas::from([GAS_BUCKET, GAS_BUCKET]),
+            })
+        );
+    }
+
+    #[test]
+    fn execution_time_debt_survives_data_cache_expiry() {
+        let mut limiter = gas_limiter(RefillRatePerMillis::zero());
+        let addr = <TestSpec as Spec>::Address::from([1; 28]);
+        let now = Instant::now();
+
+        let throttler = limiter.allow(now, &addr).unwrap();
+        limiter.update(
+            addr,
+            throttler,
+            execution_time_used(3 * MAX_EXECUTION_TIME_MICROS),
+        );
+        // Simulates the expiry of the short-TTL entry.
+        limiter.data.invalidate(&addr);
+
+        assert_eq!(
+            limiter.allow(now, &addr).unwrap_err(),
+            LimitExceeded::ExecutionTime {
+                total_accumulated: 3 * MAX_EXECUTION_TIME_MICROS,
+                max_allowed: MAX_EXECUTION_TIME_MICROS,
+            },
+            "Execution-time debt must remain after the short-TTL entry is gone"
+        );
+    }
+
+    #[test]
+    fn key_without_execution_time_debt_is_not_kept_after_expiry() {
+        let mut simulator = Simulator::new(
+            MAX_NB_OF_CONCURRENT_USERS,
+            TTL,
+            RateLimiterConfig::<TestSpec> {
+                max_allowed_resources: max_allowed_resources(),
+                refill_rate: RefillRatePerMillis::zero(),
+            },
+            small_resource_used_per_run(),
+            Default::default(),
+        );
+        let addr = <TestSpec as Spec>::Address::from([1; 28]);
+        let now = Instant::now();
+
+        simulator
+            .run_and_assert_limits(now, &addr, simulator.resource_used_per_run)
+            .unwrap();
+        // Simulates the expiry of the short-TTL entry.
+        simulator.rate_limiter.data.invalidate(&addr);
+
+        // The usage of the first run is forgotten.
+        simulator
+            .run_and_assert_limits(now, &addr, simulator.resource_used_per_run)
+            .unwrap();
+    }
+
+    #[test]
+    fn exec_debt_entry_is_removed_when_debt_is_cleared() {
+        let mut limiter = gas_limiter(refill_rate());
+        let addr = <TestSpec as Spec>::Address::from([1; 28]);
+        let now = Instant::now();
+
+        let throttler = limiter.allow(now, &addr).unwrap();
+        limiter.update(
+            addr,
+            throttler,
+            execution_time_used(3 * MAX_EXECUTION_TIME_MICROS),
+        );
+
+        // After 6000 ms, 2_400_000 micros are refilled: the key is under the limit again.
+        let later = now.checked_add(Duration::from_millis(6000)).unwrap();
+        let throttler = limiter.allow(later, &addr).unwrap();
+        limiter.update(addr, throttler, small_resource_used_per_run());
+        // Simulates the expiry of the short-TTL entry.
+        limiter.data.invalidate(&addr);
+
+        let throttler = limiter.allow(later, &addr).unwrap();
+        assert_eq!(
+            throttler.total_resource_used.inner,
+            Resource::zero(),
+            "A cleared debt must not come back from the debt cache"
+        );
     }
 
     struct Simulator {

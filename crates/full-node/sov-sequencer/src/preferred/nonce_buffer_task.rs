@@ -92,7 +92,7 @@ struct TimeoutRequest {
 struct QueuedTx<S: Spec, Rt: Runtime<S>> {
     pub baked_tx: FullyBakedTx,
     pub tx_hash: TxHash,
-    pub ip_addr_and_credential: IpAndCredentialId<S::Address>,
+    pub ip_addr_and_credential: IpAndCredentialId<S::Address, S::Gas>,
     pub original_tx_queue_id: u64,
     pub nonce_when_queued: u64,
     pub queued_at: Instant,
@@ -228,7 +228,7 @@ enum NonceBufferInput<S: Spec, Rt: Runtime<S>> {
     NewTx {
         baked_tx: FullyBakedTx,
         tx_hash: TxHash,
-        ip_addr_and_credential: IpAndCredentialId<S::Address>,
+        ip_addr_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         tx_nonce: u64,
         original_tx_queue_id: u64,
         result_sender: oneshot::Sender<TransactionReceiverResult<S, Rt>>,
@@ -322,7 +322,7 @@ pub trait TxExecutionBackend<S: Spec, Rt: Runtime<S>>: Clone {
         &self,
         baked_tx: &FullyBakedTx,
         tx_hash: TxHash,
-        ip_addr_and_credential: IpAndCredentialId<S::Address>,
+        ip_addr_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         original_tx_queue_id: u64,
         reason: &'static str,
     ) -> TransactionReceiverResult<S, Rt>;
@@ -365,7 +365,7 @@ impl<S: Spec, Rt: Runtime<S>> TxExecutionBackend<S, Rt> for SequencerTxExecution
         &self,
         baked_tx: &FullyBakedTx,
         tx_hash: TxHash,
-        ip_addr_and_credential: IpAndCredentialId<S::Address>,
+        ip_addr_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         original_tx_queue_id: u64,
         reason: &'static str,
     ) -> TransactionReceiverResult<S, Rt> {
@@ -907,7 +907,7 @@ impl<E: TxExecutionBackend<S, Rt> + Send + 'static, S: Spec, Rt: Runtime<S>>
         baked_tx: FullyBakedTx,
         tx_hash: TxHash,
         tx_nonce: u64,
-        ip_addr_and_credential: IpAndCredentialId<S::Address>,
+        ip_addr_and_credential: IpAndCredentialId<S::Address, S::Gas>,
         original_tx_queue_id: u64,
     ) -> TransactionReceiverResult<S, Rt> {
         let (queue_sender, queue_receiver) = oneshot::channel();
@@ -1084,6 +1084,7 @@ mod tests {
                 address: <TestSpec as Spec>::Address::from([1; 28]),
                 credential_id: CredentialId::from([1u8; 32]),
                 ip_addr: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                declared_gas: <TestSpec as Spec>::Gas::zero(),
             },
             nonce_when_queued: 0,
             queued_at: Instant::now(),
@@ -1302,7 +1303,10 @@ mod tests {
             &self,
             baked_tx: &FullyBakedTx,
             tx_hash: TxHash,
-            _ip_addr_and_credential: IpAndCredentialId<<TestSpec as Spec>::Address>,
+            _ip_addr_and_credential: IpAndCredentialId<
+                <TestSpec as Spec>::Address,
+                <TestSpec as Spec>::Gas,
+            >,
             _original_tx_queue_id: u64,
             _reason: &'static str,
         ) -> TransactionReceiverResult<TestSpec, TestRuntime> {
@@ -1553,6 +1557,7 @@ mod tests {
                         address: <TestSpec as Spec>::Address::from([1; 28]),
                         credential_id: CredentialId::from([1u8; 32]),
                         ip_addr: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        declared_gas: <TestSpec as Spec>::Gas::zero(),
                     },
                     to_queue.original_tx_queue_id,
                 )

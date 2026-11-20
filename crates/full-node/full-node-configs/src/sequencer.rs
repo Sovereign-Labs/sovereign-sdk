@@ -356,6 +356,14 @@ pub struct SovRateLimiterConfig<Address: Copy> {
     #[serde(deserialize_with = "deserialize_ip_custom_limits")]
     #[schemars(with = "Vec<(IpAddrOrNet, Limits)>")]
     pub ip_custom_limits: Vec<(ipnet::IpNet, Limits)>,
+    /// Gas admission. `None` (default) disables it.
+    /// Declared-gas capacity of one full batch, applied to every gas dimension, in the units of
+    /// the authenticated gas limit (for EVM: signed gas x fee multiplier).
+    /// Each key gets `resources_per_bucket / 1000` of it. A transaction is refused before
+    /// execution when its gas limit plus the key's recent gas use is above that bucket.
+    /// Transactions with no gas limit are refused. Off-chain only; safe to change at any time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_gas_per_batch: Option<u64>,
 }
 
 /// Schema-only mirror of the wire form accepted by [`deserialize_ip_custom_limits`]: a bare IP

@@ -118,6 +118,7 @@ async fn test_rate_limiting() {
         max_requests_per_second: 1_000_000,
         address_custom_limits: Vec::default(),
         ip_custom_limits: Vec::default(),
+        declared_gas_per_batch: None,
     };
 
     let (test_rollup, admin) = create_test_rollup(genesis, sov_config).await;
@@ -170,6 +171,7 @@ async fn test_zero_limit_address() {
     let sov_config = SovRateLimiterConfig {
         max_nb_of_concurrent_users_in_rate_limiter: 1000,
         max_requests_per_second: 1_000_000,
+        declared_gas_per_batch: None,
         default_limits: Limits {
             resources_per_bucket: 5,
             refill_rate: 100,
@@ -212,6 +214,7 @@ async fn test_correct_ip() {
             resources_per_bucket: 5,
             refill_rate: 0,
         },
+        declared_gas_per_batch: None,
         address_custom_limits: Vec::default(),
         ip_custom_limits: Vec::default(),
     };
@@ -277,6 +280,7 @@ async fn test_zero_limit_ip() {
 
     let genesis = Genesis::new();
     let sov_config = SovRateLimiterConfig {
+        declared_gas_per_batch: None,
         max_requests_per_second: 1000,
         max_nb_of_concurrent_users_in_rate_limiter: 1000,
         default_limits: Limits {
@@ -328,6 +332,44 @@ async fn test_zero_limit_ip() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_without_gas_limit_is_refused_when_gas_admission_is_on() {
+    let genesis = Genesis::new();
+    let sov_config = SovRateLimiterConfig {
+        max_nb_of_concurrent_users_in_rate_limiter: 1000,
+        max_requests_per_second: 1_000_000,
+        default_limits: Limits {
+            resources_per_bucket: 1000,
+            refill_rate: 1,
+        },
+        declared_gas_per_batch: Some(0x1234_5678),
+        address_custom_limits: Vec::default(),
+        ip_custom_limits: Vec::default(),
+    };
+
+    let (test_rollup, admin) = create_test_rollup(genesis, sov_config).await;
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let client = test_rollup.api_client().clone();
+
+    // The test transaction has no gas limit.
+    let tx = tx_set_value_and_sleep(&admin.private_key, 0, 99, 0);
+    let err = client
+        .accept_tx(&api_types::AcceptTxBody {
+            body: BASE64_STANDARD.encode(&tx),
+        })
+        .await
+        .unwrap_err();
+
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("The sender was rate-limited by the sequencer:")
+            && err_str.contains("Gas {"),
+        "The tx must be refused by the gas dimension before execution, got: {err_str}"
+    );
+}
+
 /// Two different IPs inside the same configured subnet share one rate-limit
 /// bucket: once the first exhausts the subnet budget, a request from a second
 /// IP in that subnet (different sender) is rejected by the IP limiter.
@@ -340,6 +382,7 @@ async fn assert_subnet_bucket_is_shared(subnet: &str, ip_a: &str, ip_b: &str) {
             resources_per_bucket: 5,
             refill_rate: 0,
         },
+        declared_gas_per_batch: None,
         address_custom_limits: Vec::default(),
         ip_custom_limits: vec![(
             subnet.parse().unwrap(),

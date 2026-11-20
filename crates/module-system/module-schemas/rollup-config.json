@@ -1328,6 +1328,15 @@
             ]
           }
         },
+        "declared_gas_per_batch": {
+          "description": "Gas admission. `None` (default) disables it.\nDeclared-gas capacity of one full batch, applied to every gas dimension, in the units of\nthe authenticated gas limit (for EVM: signed gas x fee multiplier).\nEach key gets `resources_per_bucket / 1000` of it. A transaction is refused before\nexecution when its gas limit plus the key's recent gas use is above that bucket.\nTransactions with no gas limit are refused. Off-chain only; safe to change at any time.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "default_limits": {
           "description": "Default limits.",
           "$ref": "#/$defs/Limits"
