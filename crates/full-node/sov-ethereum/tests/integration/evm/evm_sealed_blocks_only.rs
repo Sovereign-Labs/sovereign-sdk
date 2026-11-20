@@ -291,3 +291,62 @@ async fn new_heads_subscription_only_notifies_sealed_blocks() -> anyhow::Result<
     );
     Ok(())
 }
+
+/// Subscribes to sealed-only new heads. Returns `None` if the server rejects the subscription
+/// because the connection has too many subscriptions.
+async fn try_subscribe_sealed_new_heads(
+    ws_client: &WsClient,
+) -> anyhow::Result<Option<Subscription<Header>>> {
+    match ws_client
+        .subscribe("eth_subscribe", rpc_params!["newHeads"], "eth_unsubscribe")
+        .await
+    {
+        Ok(subscription) => Ok(Some(subscription)),
+        Err(jsonrpsee::core::ClientError::Call(err))
+            if err.code() == jsonrpsee::types::error::TOO_MANY_SUBSCRIPTIONS_CODE =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+// A sealed-only new heads subscription must end when the client unsubscribes, even if no block is
+// sealed in the meantime, so that its slot on the connection becomes free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubscribed_new_heads_subscriptions_release_their_slots() -> anyhow::Result<()> {
+    /// The WebSocket server accepts at most this many live subscriptions on one connection.
+    const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
+
+    // Batch production is paused, so these subscriptions never send a notification.
+    let paused = setup_paused_rollup().await?;
+    let ws_client = WsClientBuilder::default()
+        .set_headers(sealed_only_headers())
+        .build(format!("ws://{}/rpc", paused.rollup.http_addr))
+        .await?;
+
+    let mut subscriptions = Vec::new();
+    for _ in 0..MAX_SUBSCRIPTIONS_PER_CONNECTION {
+        let subscription = try_subscribe_sealed_new_heads(&ws_client)
+            .await?
+            .expect("subscription below the connection limit should be accepted");
+        subscriptions.push(subscription);
+    }
+    assert!(
+        try_subscribe_sealed_new_heads(&ws_client).await?.is_none(),
+        "subscription above the connection limit should be rejected"
+    );
+
+    for subscription in subscriptions {
+        subscription.unsubscribe().await?;
+    }
+
+    poll_until(
+        || try_subscribe_sealed_new_heads(&ws_client),
+        Option::is_some,
+        "unsubscribed new heads subscriptions did not release their slots on the connection",
+    )
+    .await?;
+
+    Ok(())
+}

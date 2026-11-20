@@ -208,6 +208,7 @@ where
                         self.send_matching_logs(&receipt, &block, &filter, time).await?;
                     }
                 }
+                _ = self.sink.closed() => break,
                 _ = primary_shutdown.wait_for_shutdown() => {
                     tracing::info!("Shutdown signal received, terminating logs subscription gracefully");
                     break;
@@ -316,6 +317,7 @@ where
                         }
                     }
                 }
+                _ = self.sink.closed() => break,
                 _ = primary_shutdown.wait_for_shutdown() => {
                     tracing::info!("Shutdown signal received, terminating blocks subscription gracefully");
                     break;
@@ -348,6 +350,7 @@ where
                         self.send_sealed_header(block_number, &mut state).await?;
                     }
                 }
+                _ = self.sink.closed() => break,
                 _ = primary_shutdown.wait_for_shutdown() => {
                     tracing::info!("Shutdown signal received, terminating blocks subscription gracefully");
                     break;

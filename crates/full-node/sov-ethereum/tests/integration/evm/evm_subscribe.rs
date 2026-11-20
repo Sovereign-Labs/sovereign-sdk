@@ -9,13 +9,18 @@ use alloy_primitives::U256;
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_rpc_types_eth::Filter;
+use jsonrpsee::core::client::{Subscription, SubscriptionClientT};
+use jsonrpsee::rpc_params;
+use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use sov_eth_client::SimpleStorageClient;
 use sov_test_utils::test_rollup::TestRollup;
 use tokio::sync::broadcast;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 
-use crate::common::{alloy_ws_client, setup_test_rollup, setup_with_simple_storage, EVM_EXTENSION};
+use crate::common::{
+    alloy_ws_client, poll_until, setup_test_rollup, setup_with_simple_storage, EVM_EXTENSION,
+};
 
 // The basic subscription test.
 #[tokio::test(flavor = "multi_thread")]
@@ -181,6 +186,72 @@ async fn evm_test_log_subscription_with_pending_block_range_is_alllowed() {
     for log in logs_from_subscription {
         assert_eq!(log.block_number.unwrap(), block_nr);
     }
+}
+
+/// The WebSocket server accepts at most this many live subscriptions on one connection.
+const MAX_SUBSCRIPTIONS_PER_CONNECTION: u8 = 100;
+
+/// Subscribes to logs from `address`. Returns `None` if the server rejects the subscription
+/// because the connection has too many subscriptions.
+async fn try_subscribe_logs(
+    ws_client: &WsClient,
+    address: Address,
+) -> anyhow::Result<Option<Subscription<alloy_rpc_types_eth::Log>>> {
+    let filter = Filter::new().address(address);
+    match ws_client
+        .subscribe(
+            "eth_subscribe",
+            rpc_params!["logs", filter],
+            "eth_unsubscribe",
+        )
+        .await
+    {
+        Ok(subscription) => Ok(Some(subscription)),
+        Err(jsonrpsee::core::ClientError::Call(err))
+            if err.code() == jsonrpsee::types::error::TOO_MANY_SUBSCRIPTIONS_CODE =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+// A logs subscription that never sends a notification must still end when the client unsubscribes,
+// so that its slot on the connection becomes free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubscribed_log_subscriptions_release_their_slots() -> anyhow::Result<()> {
+    let rollup = setup_test_rollup(0, EVM_EXTENSION).await;
+    let ws_client = WsClientBuilder::default()
+        .build(format!("ws://{}/rpc", rollup.http_addr))
+        .await?;
+
+    // No contract emits logs from these addresses, so these subscriptions never send a notification.
+    let mut subscriptions = Vec::new();
+    for i in 0..MAX_SUBSCRIPTIONS_PER_CONNECTION {
+        let subscription = try_subscribe_logs(&ws_client, Address::with_last_byte(i))
+            .await?
+            .expect("subscription below the connection limit should be accepted");
+        subscriptions.push(subscription);
+    }
+    assert!(
+        try_subscribe_logs(&ws_client, Address::with_last_byte(0xfe))
+            .await?
+            .is_none(),
+        "subscription above the connection limit should be rejected"
+    );
+
+    for subscription in subscriptions {
+        subscription.unsubscribe().await?;
+    }
+
+    poll_until(
+        || try_subscribe_logs(&ws_client, Address::with_last_byte(0xff)),
+        Option::is_some,
+        "unsubscribed logs subscriptions did not release their slots on the connection",
+    )
+    .await?;
+
+    Ok(())
 }
 
 // Subscription test with filtering.
