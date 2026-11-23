@@ -76,6 +76,8 @@ bind_port = 12346
 # cors = "permissive" # CORS configuration: "permissive" or "restrictive"
 # max_rpc_response_body_size = 10485760 # Max size of a single JSON-RPC response in bytes (default: 10 MiB)
 # request_timeout_secs = 30 # Max time to serve one REST request, JSON-RPC call or JSON-RPC batch (default: 30)
+# max_ws_subscriptions = 256 # Max concurrent REST WebSocket subscriptions on this node (default: 256)
+# max_ws_backfill_subscriptions = 8 # Max concurrent `/sequencer/txs/ws` subscriptions with `start_from` (default: 8)
 
 [monitoring]
 telegraf_address = "udp://127.0.0.1:8094"

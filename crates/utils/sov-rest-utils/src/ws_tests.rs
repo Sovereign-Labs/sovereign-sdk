@@ -29,7 +29,7 @@ mod tests {
     use crate::errors::ReportableWsError;
     use crate::{
         serve_generic_ws_subscription, serve_generic_ws_subscription_with_config,
-        WsSubscriptionConfig,
+        WsSubscriptionConfig, WsSubscriptionLimiter,
     };
 
     /// Error type matching the real SubscriptionStreamError pattern.
@@ -87,15 +87,21 @@ mod tests {
         messages_produced: Arc<AtomicUsize>,
         /// Tracks how many messages the stream attempted to yield.
         messages_yielded: Arc<AtomicUsize>,
+        ws_limiter: WsSubscriptionLimiter,
     }
 
     impl TestState {
         fn new() -> Self {
+            Self::with_limiter(WsSubscriptionLimiter::default())
+        }
+
+        fn with_limiter(ws_limiter: WsSubscriptionLimiter) -> Self {
             let primary_shutdown = PrimaryShutdownController::new();
             Self {
                 primary_shutdown,
                 messages_produced: Arc::new(AtomicUsize::new(0)),
                 messages_yielded: Arc::new(AtomicUsize::new(0)),
+                ws_limiter,
             }
         }
     }
@@ -163,7 +169,13 @@ mod tests {
                 }
             });
 
-            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
             producer.abort();
         })
     }
@@ -187,7 +199,13 @@ mod tests {
                 }
             });
 
-            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
             producer.abort();
         })
     }
@@ -200,7 +218,13 @@ mod tests {
         ws.on_upgrade(move |socket| async move {
             // Create a stream that never yields any items (just stays pending)
             let stream = futures::stream::pending::<Result<String, TestSubscriptionError>>();
-            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -227,11 +251,57 @@ mod tests {
                 socket,
                 stream,
                 state.primary_shutdown.clone(),
-                WsSubscriptionConfig { compress: true },
+                WsSubscriptionConfig {
+                    compress: true,
+                    ..Default::default()
+                },
+                &state.ws_limiter,
             )
             .await;
             producer.abort();
         })
+    }
+
+    /// Serves one `"held"` message and then stays open, so the subscription keeps its slot
+    /// until the client closes it.
+    async fn serve_hold(
+        ws: WebSocketUpgrade,
+        state: TestState,
+        config: WsSubscriptionConfig,
+    ) -> axum::response::Response {
+        ws.on_upgrade(move |socket| async move {
+            let stream =
+                futures::stream::once(futures::future::ready(Ok::<_, TestSubscriptionError>(
+                    "held".to_string(),
+                )))
+                .chain(futures::stream::pending());
+            serve_generic_ws_subscription_with_config(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                config,
+                &state.ws_limiter,
+            )
+            .await;
+        })
+    }
+
+    async fn hold_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<TestState>,
+    ) -> impl IntoResponse {
+        serve_hold(ws, state, WsSubscriptionConfig::default()).await
+    }
+
+    async fn hold_backfill_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<TestState>,
+    ) -> impl IntoResponse {
+        let config = WsSubscriptionConfig {
+            backfill: true,
+            ..Default::default()
+        };
+        serve_hold(ws, state, config).await
     }
 
     /// Starts a test server with all handlers and returns the address.
@@ -241,6 +311,8 @@ mod tests {
             .route("/slow", get(slow_broadcast_handler))
             .route("/idle", get(idle_handler))
             .route("/compressed", get(compressed_handler))
+            .route("/hold", get(hold_handler))
+            .route("/hold-backfill", get(hold_backfill_handler))
             .with_state(state);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -672,5 +744,225 @@ mod tests {
         let parsed: Vec<String> = serde_json::from_slice(&decompressed).unwrap();
 
         assert_eq!(parsed, original);
+    }
+
+    // =========================================================================
+    // Subscription Limit Tests
+    // =========================================================================
+
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    fn status(
+        result: Result<crate::WsSubscriptionPermit, crate::ErrorObject>,
+    ) -> Result<(), axum::http::StatusCode> {
+        result.map(|_| ()).map_err(|error| error.status)
+    }
+
+    async fn connect(addr: SocketAddr, path: &str) -> WsClient {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{path}"))
+            .await
+            .unwrap();
+        ws
+    }
+
+    /// Returns the next frame that is not a ping or pong frame.
+    async fn next_frame(ws: &mut WsClient) -> Option<tungstenite::Message> {
+        loop {
+            match ws.next().await? {
+                Ok(tungstenite::Message::Ping(_)) | Ok(tungstenite::Message::Pong(_)) => continue,
+                Ok(msg) => return Some(msg),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Returns the first text frame, under a timeout.
+    async fn first_text(ws: &mut WsClient) -> String {
+        let msg = timeout(Duration::from_secs(5), next_frame(ws))
+            .await
+            .expect("no frame within the timeout")
+            .expect("connection closed before the first frame");
+        match msg {
+            tungstenite::Message::Text(text) => text.to_string(),
+            other => panic!("Expected a text frame, got {other:?}"),
+        }
+    }
+
+    /// Connects to `path` and waits for the `"held"` frame, which proves that the
+    /// subscription holds its slot.
+    async fn hold_slot(addr: SocketAddr, path: &str) -> WsClient {
+        let mut ws = connect(addr, path).await;
+        assert_eq!(first_text(&mut ws).await, "\"held\"");
+        ws
+    }
+
+    #[test]
+    fn test_limiter_rejects_subscription_over_total_cap() {
+        let limiter = WsSubscriptionLimiter::new(2, 2);
+        let _first = limiter.try_acquire(false).unwrap();
+        let _second = limiter.try_acquire(false).unwrap();
+
+        assert_eq!(
+            status(limiter.try_acquire(false)),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn test_limiter_releases_slot_when_permit_is_dropped() {
+        let limiter = WsSubscriptionLimiter::new(1, 1);
+        drop(limiter.try_acquire(false).unwrap());
+
+        assert_eq!(status(limiter.try_acquire(false)), Ok(()));
+    }
+
+    #[test]
+    fn test_limiter_rejects_backfill_over_backfill_cap() {
+        let limiter = WsSubscriptionLimiter::new(4, 1);
+        let _backfill = limiter.try_acquire(true).unwrap();
+
+        assert_eq!(
+            status(limiter.try_acquire(true)),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn test_limiter_accepts_live_subscription_when_backfill_cap_is_full() {
+        let limiter = WsSubscriptionLimiter::new(4, 1);
+        let _backfill = limiter.try_acquire(true).unwrap();
+
+        assert_eq!(status(limiter.try_acquire(false)), Ok(()));
+    }
+
+    #[test]
+    fn test_limiter_rejected_backfill_does_not_use_a_total_slot() {
+        let limiter = WsSubscriptionLimiter::new(1, 0);
+        assert_eq!(
+            status(limiter.try_acquire(true)),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        );
+
+        assert_eq!(status(limiter.try_acquire(false)), Ok(()));
+    }
+
+    #[test]
+    fn test_limiter_clones_share_one_budget() {
+        let limiter = WsSubscriptionLimiter::new(1, 1);
+        let _held = limiter.clone().try_acquire(false).unwrap();
+
+        assert_eq!(
+            status(limiter.try_acquire(false)),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_subscription_over_cap_receives_503_error_object() {
+        let state = TestState::with_limiter(WsSubscriptionLimiter::new(1, 1));
+        let addr = start_test_server(state.clone()).await;
+        let _a = hold_slot(addr, "/hold").await;
+
+        let mut b = connect(addr, "/hold").await;
+        let error: crate::ErrorObject = serde_json::from_str(&first_text(&mut b).await)
+            .expect("the first frame must be an error object");
+
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        state.primary_shutdown.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_subscription_over_cap_is_closed_with_code_1013() {
+        let state = TestState::with_limiter(WsSubscriptionLimiter::new(1, 1));
+        let addr = start_test_server(state.clone()).await;
+        let _a = hold_slot(addr, "/hold").await;
+
+        let mut b = connect(addr, "/hold").await;
+        let close_code = timeout(Duration::from_secs(5), async {
+            while let Some(msg) = next_frame(&mut b).await {
+                if let tungstenite::Message::Close(frame) = msg {
+                    return frame.map(|frame| frame.code);
+                }
+            }
+            None
+        })
+        .await;
+
+        assert_eq!(
+            close_code,
+            Ok(Some(tungstenite::protocol::frame::coding::CloseCode::Again))
+        );
+        state.primary_shutdown.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_compressed_subscription_over_cap_receives_gzip_error_object() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let state = TestState::with_limiter(WsSubscriptionLimiter::new(1, 1));
+        let addr = start_test_server(state.clone()).await;
+        let _a = hold_slot(addr, "/hold").await;
+
+        let mut b = connect(addr, "/compressed").await;
+        let msg = timeout(Duration::from_secs(5), next_frame(&mut b))
+            .await
+            .expect("no frame within the timeout")
+            .expect("connection closed before the first frame");
+        let tungstenite::Message::Binary(data) = msg else {
+            panic!("Expected a binary frame, got {msg:?}");
+        };
+        let mut decompressed = String::new();
+        GzDecoder::new(&data[..])
+            .read_to_string(&mut decompressed)
+            .unwrap();
+        let error: crate::ErrorObject =
+            serde_json::from_str(&decompressed).expect("the first frame must be an error object");
+
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        state.primary_shutdown.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_slot_is_released_when_client_disconnects() {
+        let state = TestState::with_limiter(WsSubscriptionLimiter::new(1, 1));
+        let addr = start_test_server(state.clone()).await;
+        let mut a = hold_slot(addr, "/hold").await;
+        a.close(None).await.ok();
+        drop(a);
+
+        // The server releases the slot after it handles the Close frame, so retry
+        // until a new subscription is accepted.
+        let result = timeout(Duration::from_secs(5), async {
+            loop {
+                let mut c = connect(addr, "/hold").await;
+                if first_text(&mut c).await == "\"held\"" {
+                    return;
+                }
+            }
+        })
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "a new subscription must be accepted after the first client disconnects"
+        );
+        state.primary_shutdown.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_backfill_subscription_over_backfill_cap_is_rejected_on_the_wire() {
+        let state = TestState::with_limiter(WsSubscriptionLimiter::new(4, 1));
+        let addr = start_test_server(state.clone()).await;
+        let _a = hold_slot(addr, "/hold-backfill").await;
+
+        let mut b = connect(addr, "/hold-backfill").await;
+        let error: crate::ErrorObject = serde_json::from_str(&first_text(&mut b).await)
+            .expect("the first frame must be an error object");
+
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        state.primary_shutdown.shutdown();
     }
 }

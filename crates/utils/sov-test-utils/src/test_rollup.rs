@@ -646,7 +646,11 @@ where
             )
             .await?;
 
-        let router = SequencerApis::rest_api_server(sequencer.clone(), primary_shutdown.clone());
+        let router = SequencerApis::rest_api_server(
+            sequencer.clone(),
+            primary_shutdown.clone(),
+            Default::default(),
+        );
 
         let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         let listener = tokio::net::TcpListener::bind(addr).await?;

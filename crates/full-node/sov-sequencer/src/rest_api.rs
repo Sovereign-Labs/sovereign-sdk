@@ -23,7 +23,7 @@ use sov_rest_utils::handle_bad_ws_request;
 use sov_rest_utils::{
     errors, preconfigured_router_layers, serve_generic_ws_subscription,
     serve_generic_ws_subscription_with_config, ApiResult, FilterQuery, PageSelection,
-    PaginatedResponse, Pagination, Path, Query, WsSubscriptionConfig,
+    PaginatedResponse, Pagination, Path, Query, WsSubscriptionConfig, WsSubscriptionLimiter,
 };
 use sov_rest_utils::{get_client_ip, WsMessage};
 use sov_rollup_interface::da::{DaBlobHash, DaSpec};
@@ -131,6 +131,7 @@ impl CompressionQuery {
     pub fn to_config(&self) -> WsSubscriptionConfig {
         WsSubscriptionConfig {
             compress: self.compression == CompressionMode::Gzip,
+            backfill: false,
         }
     }
 }
@@ -141,17 +142,21 @@ impl CompressionQuery {
 pub struct SequencerApis<Seq: Sequencer> {
     sequencer: Seq,
     primary_shutdown: PrimaryShutdownController,
+    ws_limiter: WsSubscriptionLimiter,
 }
 
 impl<Seq: Sequencer> SequencerApis<Seq> {
-    /// Creates a new Axum router for this sequencer.
+    /// Creates a new Axum router for this sequencer. `ws_limiter` limits its concurrent
+    /// WebSocket subscriptions.
     pub fn rest_api_server(
         sequencer: Seq,
         primary_shutdown: PrimaryShutdownController,
+        ws_limiter: WsSubscriptionLimiter,
     ) -> axum::Router<()> {
         let state = Self {
             sequencer,
             primary_shutdown,
+            ws_limiter,
         };
 
         let router = axum::Router::new()
@@ -468,8 +473,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                 .await
                 .ok();
 
-            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
-                .await;
+            serve_generic_ws_subscription(
+                socket,
+                subscription,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -576,6 +586,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                 stream,
                 state.primary_shutdown.clone(),
                 config,
+                &state.ws_limiter,
             )
             .await;
         })
@@ -588,7 +599,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
         ws: WebSocketUpgrade,
     ) -> impl IntoResponse {
         let start_from = start_from.map(|start_from| start_from.0.start_from);
-        let config = compression.map(|q| q.0.to_config()).unwrap_or_default();
+        let config = tx_subscription_config(start_from, compression.map(|q| q.0));
         ws.on_upgrade(move |socket| async move {
             let stream =
                 Self::subscribe_txs_starting_from(start_from, state.sequencer.clone()).await;
@@ -597,6 +608,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                 stream,
                 state.primary_shutdown.clone(),
                 config,
+                &state.ws_limiter,
             )
             .await;
         })
@@ -630,7 +642,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             let stream = broadcast_to_subscription_stream(
                 state.sequencer.subscribe_blobs_from_blob_sender().await,
             );
-            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -657,7 +675,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             let stream = broadcast_to_subscription_stream(
                 state.sequencer.subscribe_state_updates_unstable().await,
             );
-            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -670,7 +694,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             let stream = broadcast_to_subscription_stream(
                 state.sequencer.subscribe_forced_tx_batches_unstable().await,
             );
-            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                stream,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -798,6 +828,17 @@ impl<C> ApiAcceptedTx<C> {
     }
 }
 
+/// A subscription with `start_from` replays history, so it takes a backfill slot.
+fn tx_subscription_config(
+    start_from: Option<u64>,
+    compression: Option<CompressionQuery>,
+) -> WsSubscriptionConfig {
+    WsSubscriptionConfig {
+        backfill: start_from.is_some(),
+        ..compression.map(|q| q.to_config()).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::to_bytes;
@@ -816,5 +857,15 @@ mod tests {
             body["details"]["error"],
             "Invalid event range 2..1: range start must not be greater than range end"
         );
+    }
+
+    #[test]
+    fn test_tx_subscription_with_start_from_is_backfill() {
+        assert!(tx_subscription_config(Some(0x1234), None).backfill);
+    }
+
+    #[test]
+    fn test_tx_subscription_without_start_from_is_not_backfill() {
+        assert!(!tx_subscription_config(None, None).backfill);
     }
 }

@@ -97,6 +97,7 @@ impl<S: Spec> ChainState<S> {
                 socket,
                 stream,
                 state.primary_shutdown(),
+                state.ws_limiter(),
             )
             .await;
         })

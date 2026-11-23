@@ -24,7 +24,7 @@ use sov_rest_utils::errors::{
 };
 use sov_rest_utils::{
     json_obj, preconfigured_router_layers, serve_generic_ws_subscription, ApiResult, ErrorObject,
-    PageSelection, PaginatedResponse, Pagination, Path, Query,
+    PageSelection, PaginatedResponse, Pagination, Path, Query, WsSubscriptionLimiter,
 };
 use sov_rollup_interface::common::{HexHash, HexString, SlotNumber};
 use sov_rollup_interface::node::ledger_api::{
@@ -117,6 +117,7 @@ pub struct LedgerRoutes<T, B, Tx, E> {
 pub struct LedgerState<T: LedgerStateProvider + Clone + Send + Sync + 'static> {
     pub ledger: T,
     pub primary_shutdown: PrimaryShutdownController,
+    pub ws_limiter: WsSubscriptionLimiter,
 }
 
 impl<T, B, TxReceipt, E> LedgerRoutes<T, B, TxReceipt, E>
@@ -138,10 +139,12 @@ where
     pub fn axum_router(
         ledger: T,
         primary_shutdown: PrimaryShutdownController,
+        ws_limiter: WsSubscriptionLimiter,
     ) -> axum::Router<LedgerState<T>> {
         let state = LedgerState {
             ledger,
             primary_shutdown,
+            ws_limiter,
         };
         let routes = axum::Router::<LedgerState<T>>::new()
             .route(
@@ -968,8 +971,13 @@ where
                 })
                 .boxed();
 
-            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
-                .await;
+            serve_generic_ws_subscription(
+                socket,
+                subscription,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -987,8 +995,13 @@ where
                     WsLedgerError::AggregatedProofConvertFailed
                 })
             });
-            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
-                .await;
+            serve_generic_ws_subscription(
+                socket,
+                subscription,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -1027,8 +1040,13 @@ where
                 })
                 .boxed();
 
-            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
-                .await;
+            serve_generic_ws_subscription(
+                socket,
+                subscription,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 
@@ -1130,7 +1148,13 @@ where
                 .flatten()
                 .boxed();
 
-            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone()).await;
+            serve_generic_ws_subscription(
+                socket,
+                subscription,
+                state.primary_shutdown.clone(),
+                &state.ws_limiter,
+            )
+            .await;
         })
     }
 }
@@ -1438,6 +1462,7 @@ mod tests {
         let state = LedgerState {
             ledger,
             primary_shutdown: PrimaryShutdownController::new(),
+            ws_limiter: WsSubscriptionLimiter::default(),
         };
         (state, head)
     }

@@ -69,6 +69,19 @@ pub struct HttpServerConfig {
     /// Defaults to 30 seconds.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: NonZero<u64>,
+    /// Maximum number of concurrent WebSocket subscriptions on the REST API of this node
+    /// (sequencer, ledger and module subscription routes together). A subscription over the
+    /// limit receives a JSON error object with status 503 and is then closed with WebSocket
+    /// close code 1013. The JSON-RPC WebSocket at `/rpc` and `/sequencer/txs/submit/ws` are
+    /// not counted. `0` refuses all subscriptions. Defaults to 256.
+    #[serde(default = "default_max_ws_subscriptions")]
+    pub max_ws_subscriptions: u32,
+    /// Maximum number of concurrent WebSocket subscriptions that replay history
+    /// (`/sequencer/txs/ws` with `start_from`). Each one also counts against
+    /// `max_ws_subscriptions`, and keeps its slot until the connection closes. `0` refuses
+    /// all subscriptions with `start_from`. Defaults to 8.
+    #[serde(default = "default_max_ws_backfill_subscriptions")]
+    pub max_ws_backfill_subscriptions: u32,
 }
 
 fn default_max_rpc_response_body_size() -> u32 {
@@ -77,6 +90,14 @@ fn default_max_rpc_response_body_size() -> u32 {
 
 fn default_request_timeout_secs() -> NonZero<u64> {
     NonZero::new(30).unwrap()
+}
+
+fn default_max_ws_subscriptions() -> u32 {
+    256
+}
+
+fn default_max_ws_backfill_subscriptions() -> u32 {
+    8
 }
 
 /// See [`HttpServerConfig::cors`].
@@ -116,6 +137,8 @@ impl HttpServerConfig {
             cors: CorsConfiguration::Permissive,
             max_rpc_response_body_size: default_max_rpc_response_body_size(),
             request_timeout_secs: default_request_timeout_secs(),
+            max_ws_subscriptions: default_max_ws_subscriptions(),
+            max_ws_backfill_subscriptions: default_max_ws_backfill_subscriptions(),
         }
     }
 
@@ -129,6 +152,8 @@ impl HttpServerConfig {
             cors: CorsConfiguration::Permissive,
             max_rpc_response_body_size: default_max_rpc_response_body_size(),
             request_timeout_secs: default_request_timeout_secs(),
+            max_ws_subscriptions: default_max_ws_subscriptions(),
+            max_ws_backfill_subscriptions: default_max_ws_backfill_subscriptions(),
         }
     }
 
@@ -579,6 +604,46 @@ mod tests {
         assert!(
             zero_batch.is_err(),
             "max_batch_size = 0 must be rejected by NonZeroUsize, got {zero_batch:?}",
+        );
+    }
+
+    #[test]
+    fn test_http_config_ws_limits_default_when_omitted() {
+        let config: super::HttpServerConfig = toml::from_str(
+            r#"
+            bind_host = "127.0.0.1"
+            bind_port = 12346
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (
+                config.max_ws_subscriptions,
+                config.max_ws_backfill_subscriptions
+            ),
+            (256, 8)
+        );
+    }
+
+    #[test]
+    fn test_http_config_ws_limits_are_read_from_toml() {
+        let config: super::HttpServerConfig = toml::from_str(
+            r#"
+            bind_host = "127.0.0.1"
+            bind_port = 12346
+            max_ws_subscriptions = 0x1234
+            max_ws_backfill_subscriptions = 0x0123
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (
+                config.max_ws_subscriptions,
+                config.max_ws_backfill_subscriptions
+            ),
+            (0x1234, 0x0123)
         );
     }
 }

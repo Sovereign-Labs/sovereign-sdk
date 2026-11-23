@@ -302,6 +302,79 @@ const MAX_BATCH_SIZE: usize = 128;
 pub struct WsSubscriptionConfig {
     /// When true, messages are batched into arrays and gzip-compressed before sending.
     pub compress: bool,
+    /// When true, the subscription replays history. It also takes a slot from the
+    /// backfill budget of the [`WsSubscriptionLimiter`].
+    pub backfill: bool,
+}
+
+/// Default for [`WsSubscriptionLimiter`]. Keep in sync with `HttpServerConfig::max_ws_subscriptions`.
+pub const DEFAULT_MAX_WS_SUBSCRIPTIONS: u32 = 256;
+/// Default for [`WsSubscriptionLimiter`]. Keep in sync with `HttpServerConfig::max_ws_backfill_subscriptions`.
+pub const DEFAULT_MAX_WS_BACKFILL_SUBSCRIPTIONS: u32 = 8;
+
+/// Limits the number of concurrent WebSocket subscriptions. Clones share the same budget.
+#[derive(Debug, Clone)]
+pub struct WsSubscriptionLimiter {
+    total: std::sync::Arc<tokio::sync::Semaphore>,
+    backfill: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+/// Held for the life of one subscription. Dropping it releases the slot(s).
+#[derive(Debug)]
+pub struct WsSubscriptionPermit {
+    _total: tokio::sync::OwnedSemaphorePermit,
+    _backfill: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl WsSubscriptionLimiter {
+    /// Creates a limiter that allows `max_subscriptions` concurrent subscriptions, of which at
+    /// most `max_backfill_subscriptions` replay history. `0` refuses all of them.
+    pub fn new(max_subscriptions: u32, max_backfill_subscriptions: u32) -> Self {
+        let semaphore = |max: u32| {
+            let permits = usize::try_from(max)
+                .unwrap_or(usize::MAX)
+                .min(tokio::sync::Semaphore::MAX_PERMITS);
+            std::sync::Arc::new(tokio::sync::Semaphore::new(permits))
+        };
+        Self {
+            total: semaphore(max_subscriptions),
+            backfill: semaphore(max_backfill_subscriptions),
+        }
+    }
+
+    /// Takes a slot for one subscription, and also a backfill slot if `backfill` is true.
+    /// Returns an error object with status 503 if no slot is free.
+    pub fn try_acquire(&self, backfill: bool) -> Result<WsSubscriptionPermit, ErrorObject> {
+        let unavailable = |message: &str| ErrorObject {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.to_string(),
+            details: JsonObject::new(),
+        };
+        let total = self.total.clone().try_acquire_owned().map_err(|_| {
+            unavailable("Too many WebSocket subscriptions on this node; try again later")
+        })?;
+        // If this fails, `total` is dropped on return and its slot is released.
+        let backfill = if backfill {
+            Some(self.backfill.clone().try_acquire_owned().map_err(|_| {
+                unavailable("Too many WebSocket subscriptions that replay history on this node; try again later or subscribe without start_from")
+            })?)
+        } else {
+            None
+        };
+        Ok(WsSubscriptionPermit {
+            _total: total,
+            _backfill: backfill,
+        })
+    }
+}
+
+impl Default for WsSubscriptionLimiter {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_WS_SUBSCRIPTIONS,
+            DEFAULT_MAX_WS_BACKFILL_SUBSCRIPTIONS,
+        )
+    }
 }
 
 /// Interval between ping frames sent to the client for keepalive.
@@ -322,6 +395,7 @@ pub async fn serve_generic_ws_subscription<S, M, E>(
     socket: WebSocket,
     subscription: S,
     primary_shutdown: PrimaryShutdownController,
+    limiter: &WsSubscriptionLimiter,
 ) where
     S: futures::Stream<Item = Result<M, E>> + Unpin,
     E: ReportableWsError,
@@ -332,6 +406,7 @@ pub async fn serve_generic_ws_subscription<S, M, E>(
         subscription,
         primary_shutdown,
         WsSubscriptionConfig::default(),
+        limiter,
     )
     .await
 }
@@ -345,6 +420,8 @@ pub async fn serve_generic_ws_subscription<S, M, E>(
 /// - Graceful shutdown on server shutdown signal
 /// - Proper handling of client disconnection and half-closed connections
 /// - Optional gzip compression of batched messages (when `config.compress` is true)
+/// - A limit on concurrent subscriptions: when `limiter` has no free slot, the client gets
+///   one error object with status 503 and then a Close frame with code 1013
 ///
 /// When compression is enabled:
 /// - Data messages are batched into JSON arrays, gzip-compressed, and sent as binary frames
@@ -355,6 +432,7 @@ pub async fn serve_generic_ws_subscription_with_config<S, M, E>(
     subscription: S,
     primary_shutdown: PrimaryShutdownController,
     config: WsSubscriptionConfig,
+    limiter: &WsSubscriptionLimiter,
 ) where
     S: futures::Stream<Item = Result<M, E>> + Unpin,
     E: ReportableWsError,
@@ -362,6 +440,30 @@ pub async fn serve_generic_ws_subscription_with_config<S, M, E>(
 {
     use axum::extract::ws::Message;
     use std::time::Instant;
+
+    // Held until this function returns, so every exit path releases the slot.
+    let _permit = match limiter.try_acquire(config.backfill) {
+        Ok(permit) => permit,
+        Err(error) => {
+            tracing::debug!(message = %error.message, "Rejecting WebSocket subscription");
+            // Send errors are ignored: the client may already be gone.
+            if config.compress {
+                let json = serde_json::to_string(&error)
+                    .expect("Failed to serialize error as JSON. This is a bug, please report it");
+                feed_compressed_bytes(&mut socket, json.as_bytes())
+                    .await
+                    .ok();
+            } else {
+                send_json(&mut socket, &error).await.ok();
+            }
+            let close = axum::extract::ws::CloseFrame {
+                code: axum::extract::ws::close_code::AGAIN,
+                reason: "subscription limit reached".into(),
+            };
+            socket.send(Message::Close(Some(close))).await.ok();
+            return;
+        }
+    };
 
     // Use ready_chunks to automatically batch items that are immediately available
     let mut chunked_subscription = subscription.ready_chunks(MAX_BATCH_SIZE);

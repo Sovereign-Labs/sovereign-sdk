@@ -264,6 +264,13 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
             .as_ref()
             .map(|p| p.max_concurrent_proof_blobs)
             .unwrap_or(0);
+        let ws_limiter = sov_modules_api::rest::utils::WsSubscriptionLimiter::new(
+            rollup_config.runner.http_config.max_ws_subscriptions,
+            rollup_config
+                .runner
+                .http_config
+                .max_ws_backfill_subscriptions,
+        );
 
         match &rollup_config.sequencer.sequencer_kind_config {
             SequencerKindConfig::Standard(seq_config) => {
@@ -292,12 +299,15 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
                         da_address,
                     )
                     .await?;
-                endpoints.axum_router = endpoints.axum_router.merge(
-                    SequencerApis::rest_api_server(sequencer.clone(), primary_shutdown),
-                );
+                endpoints.axum_router =
+                    endpoints.axum_router.merge(SequencerApis::rest_api_server(
+                        sequencer.clone(),
+                        primary_shutdown,
+                        ws_limiter.clone(),
+                    ));
 
                 Ok(SequencerCreationReceipt {
-                    api_state: sequencer.api_state(),
+                    api_state: sequencer.api_state().with_ws_limiter(ws_limiter),
                     endpoints,
                     background_handles,
                     proof_sender: Arc::new(sequencer),
@@ -337,12 +347,15 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
                         da_address,
                     )
                     .await?;
-                endpoints.axum_router = endpoints.axum_router.merge(
-                    SequencerApis::rest_api_server(sequencer.clone(), primary_shutdown),
-                );
+                endpoints.axum_router =
+                    endpoints.axum_router.merge(SequencerApis::rest_api_server(
+                        sequencer.clone(),
+                        primary_shutdown,
+                        ws_limiter.clone(),
+                    ));
 
                 Ok(SequencerCreationReceipt {
-                    api_state: sequencer.api_state(),
+                    api_state: sequencer.api_state().with_ws_limiter(ws_limiter),
                     endpoints,
                     background_handles,
                     proof_sender: Arc::new(sequencer),

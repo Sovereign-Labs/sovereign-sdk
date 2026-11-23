@@ -298,6 +298,20 @@
           "default": 10485760,
           "minimum": 0
         },
+        "max_ws_backfill_subscriptions": {
+          "description": "Maximum number of concurrent WebSocket subscriptions that replay history\n(`/sequencer/txs/ws` with `start_from`). Each one also counts against\n`max_ws_subscriptions`, and keeps its slot until the connection closes. `0` refuses\nall subscriptions with `start_from`. Defaults to 8.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 8,
+          "minimum": 0
+        },
+        "max_ws_subscriptions": {
+          "description": "Maximum number of concurrent WebSocket subscriptions on the REST API of this node\n(sequencer, ledger and module subscription routes together). A subscription over the\nlimit receives a JSON error object with status 503 and is then closed with WebSocket\nclose code 1013. The JSON-RPC WebSocket at `/rpc` and `/sequencer/txs/submit/ws` are\nnot counted. `0` refuses all subscriptions. Defaults to 256.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 256,
+          "minimum": 0
+        },
         "public_address": {
           "description": "The fully qualified public name of the server, in case the rollup node is running behind a proxy.\nFor instance:\n```toml\npublic_address = \"https://rollup.example.com\"\n```",
           "type": [

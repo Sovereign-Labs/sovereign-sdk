@@ -180,6 +180,8 @@ pub struct ApiState<S: Spec, T = ()> {
     /// Signals node shutdown so long-lived handlers (e.g. WebSocket subscriptions)
     /// can terminate gracefully.
     primary_shutdown: PrimaryShutdownController,
+    /// Limits concurrent WebSocket subscriptions. Shared by all routers of one node.
+    ws_limiter: utils::WsSubscriptionLimiter,
 }
 
 impl<S: Spec, T> ApiState<S, T> {
@@ -198,6 +200,7 @@ impl<S: Spec, T> ApiState<S, T> {
             kernel,
             requested_height,
             primary_shutdown,
+            ws_limiter: utils::WsSubscriptionLimiter::default(),
         }
     }
 
@@ -209,7 +212,15 @@ impl<S: Spec, T> ApiState<S, T> {
             kernel: self.kernel,
             requested_height: self.requested_height,
             primary_shutdown: self.primary_shutdown,
+            ws_limiter: self.ws_limiter,
         }
+    }
+
+    /// Replaces the WebSocket subscription limiter. Pass one limiter (or its clones) to all
+    /// routers of a node, so that they share one budget.
+    pub fn with_ws_limiter(mut self, ws_limiter: utils::WsSubscriptionLimiter) -> Self {
+        self.ws_limiter = ws_limiter;
+        self
     }
 
     /// Returns an [`ApiStateAccessor`] that you can use to read state from within REST API. This accessor
@@ -310,6 +321,12 @@ impl<S: Spec, T> ApiState<S, T> {
     /// subscriptions) should select on it to terminate gracefully on node shutdown.
     pub fn primary_shutdown(&self) -> PrimaryShutdownController {
         self.primary_shutdown.clone()
+    }
+
+    /// Returns the WebSocket subscription limiter. Pass it to
+    /// [`utils::serve_generic_ws_subscription`].
+    pub fn ws_limiter(&self) -> &utils::WsSubscriptionLimiter {
+        &self.ws_limiter
     }
 }
 

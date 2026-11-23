@@ -395,9 +395,11 @@ impl LedgerTestService {
         let shutdown = primary_shutdown.clone();
         tokio::spawn(async move {
             let addr = SocketAddr::from_str("127.0.0.1:0").unwrap();
+            let ws_limiter = sov_modules_api::rest::utils::WsSubscriptionLimiter::default();
             let state = LedgerState {
                 ledger: ledger_db1.clone(),
                 primary_shutdown: primary_shutdown.clone(),
+                ws_limiter: ws_limiter.clone(),
             };
             axum_server::Server::bind(addr)
                 .handle(axum_handle1)
@@ -405,6 +407,7 @@ impl LedgerTestService {
                     LedgerRoutes::<LedgerDb, u32, TestTxReceiptContents, TestEvent>::axum_router(
                         ledger_db1.clone(),
                         primary_shutdown,
+                        ws_limiter,
                     )
                     .with_state::<()>(state)
                     .into_make_service(),

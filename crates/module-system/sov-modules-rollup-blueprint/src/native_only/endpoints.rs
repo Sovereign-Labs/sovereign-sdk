@@ -56,10 +56,15 @@ where
             BatchSequencerReceipt<B::Spec>,
             TxReceiptContents<B::Spec>,
             <B::Runtime as RuntimeEventProcessor>::RuntimeEvent,
-        >::axum_router(ledger_db.clone(), primary_shutdown.clone());
+        >::axum_router(
+            ledger_db.clone(),
+            primary_shutdown.clone(),
+            sequencer.api_state.ws_limiter().clone(),
+        );
         let ledger_state = LedgerState {
             ledger: ledger_db.clone(),
             primary_shutdown,
+            ws_limiter: sequencer.api_state.ws_limiter().clone(),
         };
         endpoints.axum_router = endpoints
             .axum_router
@@ -403,6 +408,8 @@ mod tests {
                 cors: sov_stf_runner::CorsConfiguration::Permissive,
                 max_rpc_response_body_size: 10 * 1024 * 1024,
                 request_timeout_secs: NonZero::new(30).unwrap(),
+                max_ws_subscriptions: 256,
+                max_ws_backfill_subscriptions: 8,
             },
             save_tx_bodies: false,
             concurrent_sync_tasks: 1,

@@ -4753,3 +4753,99 @@ async fn standard_sequencer_state_reads_report_the_nodes_last_event() {
          have to resynchronise over an epoch change"
     );
 }
+
+/// The default of `runner.http_config.max_ws_backfill_subscriptions`.
+const DEFAULT_BACKFILL_SLOTS: usize = 8;
+
+/// Opens `count` transaction subscriptions with `start_from=0` and reads the first transaction
+/// on each, which proves that each subscription holds its slot.
+async fn hold_backfill_tx_subscriptions(
+    test_rollup: &TestRollup<TestBlueprint>,
+    count: usize,
+) -> Vec<futures::stream::BoxStream<'static, anyhow::Result<types::ApiAcceptedTx>>> {
+    let mut subscriptions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut subscription = test_rollup
+            .api_client()
+            .subscribe_to_txs(Some(0))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        subscriptions.push(subscription);
+    }
+    subscriptions
+}
+
+/// Starts a rollup with the default WebSocket limits and submits one transaction.
+async fn rollup_with_one_tx() -> (TestRollup<TestBlueprint>, TestUser<TestSpec>) {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        1000,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+    let tx = tx_set_value(&admin.private_key, 0, 0);
+    test_rollup
+        .api_client()
+        .send_raw_tx_to_sequencer_with_retry(&tx)
+        .await
+        .unwrap();
+    (test_rollup, admin)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tx_ws_backfill_subscription_over_default_cap_is_rejected() {
+    let (test_rollup, _admin) = rollup_with_one_tx().await;
+    let _held = hold_backfill_tx_subscriptions(&test_rollup, DEFAULT_BACKFILL_SLOTS).await;
+
+    let mut rejected = test_rollup
+        .api_client()
+        .subscribe_to_ws::<serde_json::Value>("/sequencer/txs/ws?start_from=0")
+        .await
+        .unwrap();
+    let first_frame = tokio::time::timeout(Duration::from_secs(5), rejected.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        first_frame["status"], 503,
+        "A backfill subscription over the cap must receive an error object, got {first_frame}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tx_ws_live_subscription_is_accepted_when_backfill_cap_is_full() {
+    let (test_rollup, admin) = rollup_with_one_tx().await;
+    let _held = hold_backfill_tx_subscriptions(&test_rollup, DEFAULT_BACKFILL_SLOTS).await;
+
+    let mut live_tx_ws = test_rollup
+        .api_client()
+        .subscribe_to_txs(None)
+        .await
+        .unwrap();
+    let tx = tx_set_value(&admin.private_key, 1, 1);
+    let submitted = test_rollup
+        .api_client()
+        .send_raw_tx_to_sequencer_with_retry(&tx)
+        .await
+        .unwrap()
+        .into_inner();
+    let received = tokio::time::timeout(Duration::from_secs(5), live_tx_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(received.id.to_string(), submitted.id.to_string());
+}
