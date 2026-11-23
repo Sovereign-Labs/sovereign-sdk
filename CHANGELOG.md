@@ -1,3 +1,6 @@
+# 2026-11-23
+- #PR_NUMBER **Breaking Change** Ledger API: `children=1` on slots and batches (`/ledger/slots/...`, `/ledger/batches/...` and the `/ledger/slots/latest/ws` and `/ledger/slots/finalized/ws` subscriptions) is now limited to items with at most 5,000 transactions and 20,000 events. A larger item gets HTTP 400 on REST, and on WebSocket an error frame `{"error": "PAYLOAD_TOO_LARGE", ...}` that names the slot; the subscription continues with the next slot. Request such items without `children`. At most 4 `children=1` slot or batch reads run at one time in a node. A REST request when all are in use gets HTTP 503; a WebSocket subscription waits. Requests without `children` are not affected. Not state- or chain-hash-breaking.
+
 # 2026-11-20
 - #PR_NUMBER **Breaking Change** API: a `GET /ledger/events` request with `prefix` now returns 400 when the number of event keys that match the prefix, multiplied by `page[cursor] + page[size]`, is more than 500. Example: with one matching key and `page[size]=100`, `page[cursor]` can be at most 400; at `page[cursor]=0` and `page[size]=100`, the prefix can match at most 5 keys. The existing limit of 10000 on `page[cursor]` for prefix queries stays. Results of accepted requests do not change. Not state- or chain-hash-breaking.
 

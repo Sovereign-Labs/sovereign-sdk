@@ -49,6 +49,28 @@ const PREFIX_MAX_START: u64 = 10_000;
 /// Requests with a larger cost are rejected with 400.
 const PREFIX_MAX_EVENT_READS: u64 = 500;
 
+/// Maximum number of transactions in a slot or batch returned with `children=1`.
+/// Larger items are refused, so that the size of one response stays bounded.
+const MAX_CHILDREN_TXS: u64 = 5_000;
+/// Maximum number of events in a slot or batch returned with `children=1`.
+const MAX_CHILDREN_EVENTS: u64 = 20_000;
+/// Limits the `children=1` slot and batch reads that run at one time. Shared by
+/// the REST routes and the slot WebSocket routes.
+static CHILDREN_EXPANSION_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The number of transactions and events in a slot or batch.
+#[derive(Debug, Clone, Copy)]
+struct ChildrenCount {
+    txs: u64,
+    events: u64,
+}
+
+impl ChildrenCount {
+    fn exceeds_limits(&self) -> bool {
+        self.txs > MAX_CHILDREN_TXS || self.events > MAX_CHILDREN_EVENTS
+    }
+}
+
 /// Error to be returned when our bespoke path captures parser fails.
 fn bad_path_error(key: &str) -> Response {
     ErrorObject {
@@ -247,12 +269,16 @@ where
         include_children_opt: Option<Query<IncludeChildren>>,
         Extension(slot_number): Extension<SlotNumber>,
     ) -> ApiResult<Slot<B, TxReceipt, E>> {
+        let query_mode: QueryMode = include_children_opt.map(|q| q.0).unwrap_or_default().into();
+        let _permit = if query_mode == QueryMode::Full {
+            let count = Self::count_slot_children(&state.ledger, slot_number).await;
+            Some(Self::rest_children_guard(count, "Slot", slot_number)?)
+        } else {
+            None
+        };
         match state
             .ledger
-            .get_slot_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(
-                slot_number,
-                include_children_opt.map(|q| q.0).unwrap_or_default().into(),
-            )
+            .get_slot_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(slot_number, query_mode)
             .await
         {
             Ok(Some(slot_response)) => Ok(Slot::new(slot_response).into()),
@@ -284,18 +310,143 @@ where
         include_children_opt: Option<Query<IncludeChildren>>,
         Extension(BatchNumber(batch_number)): Extension<BatchNumber>,
     ) -> ApiResult<Batch<B, TxReceipt, E>> {
+        let query_mode: QueryMode = include_children_opt.map(|q| q.0).unwrap_or_default().into();
+        let _permit = if query_mode == QueryMode::Full {
+            let count =
+                Self::count_batch_range_children(&state.ledger, batch_number, batch_number).await;
+            Some(Self::rest_children_guard(count, "Batch", batch_number)?)
+        } else {
+            None
+        };
         match state
             .ledger
-            .get_batch_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(
-                batch_number,
-                include_children_opt.map(|q| q.0).unwrap_or_default().into(),
-            )
+            .get_batch_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(batch_number, query_mode)
             .await
         {
             Ok(Some(batch_response)) => Ok(Batch::new(batch_response, batch_number).into()),
             Ok(None) => Err(errors::not_found_404("Batch", batch_number)),
             Err(err) => Err(errors::database_error_response_500(err)),
         }
+    }
+
+    /// Counts the transactions and events in batches `first..=last` with a fixed
+    /// number of `Compact` reads. This works because transaction and event numbers
+    /// are contiguous across the ledger. Returns `None` if an item is not found.
+    async fn count_batch_range_children(
+        ledger: &T,
+        first: u64,
+        last: u64,
+    ) -> Result<Option<ChildrenCount>, T::Error> {
+        let ids = [
+            BatchIdentifier::Number(first),
+            BatchIdentifier::Number(last),
+        ];
+        let batches = ledger
+            .get_batches::<B, TxReceipt, RuntimeEventResponse<E>>(&ids, QueryMode::Compact)
+            .await?;
+        let [Some(first), Some(last)] = batches.as_slice() else {
+            return Ok(None);
+        };
+        let txs = last.tx_range.end.saturating_sub(first.tx_range.start);
+        if txs == 0 {
+            return Ok(Some(ChildrenCount { txs, events: 0 }));
+        }
+        let ids = [
+            TxIdentifier::Number(first.tx_range.start),
+            TxIdentifier::Number(last.tx_range.end - 1),
+        ];
+        let txs_list = ledger
+            .get_transactions::<TxReceipt, RuntimeEventResponse<E>>(&ids, QueryMode::Compact)
+            .await?;
+        let [Some(first_tx), Some(last_tx)] = txs_list.as_slice() else {
+            return Ok(None);
+        };
+        let events = last_tx
+            .event_range
+            .end
+            .saturating_sub(first_tx.event_range.start);
+        Ok(Some(ChildrenCount { txs, events }))
+    }
+
+    /// Counts the transactions and events in a slot. Returns `None` if an item is not found.
+    async fn count_slot_children(
+        ledger: &T,
+        slot_number: SlotNumber,
+    ) -> Result<Option<ChildrenCount>, T::Error> {
+        let Some(slot) = ledger
+            .get_slot_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(
+                slot_number,
+                QueryMode::Compact,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if slot.batch_range.is_empty() {
+            return Ok(Some(ChildrenCount { txs: 0, events: 0 }));
+        }
+        let range = slot.batch_range;
+        Self::count_batch_range_children(ledger, range.start, range.end - 1).await
+    }
+
+    /// Refuses a `children=1` read of a slot or batch that is over the limits, or
+    /// when all permits are in use. Otherwise returns a permit for the read.
+    #[allow(clippy::result_large_err)]
+    fn rest_children_guard(
+        count: Result<Option<ChildrenCount>, T::Error>,
+        resource: &str,
+        id: impl std::fmt::Display,
+    ) -> Result<tokio::sync::SemaphorePermit<'static>, Response> {
+        let count = match count {
+            Ok(Some(count)) => count,
+            Ok(None) => return Err(not_found_404(resource, id)),
+            Err(err) => return Err(database_error_response_500(err)),
+        };
+        if count.exceeds_limits() {
+            return Err(errors::bad_request_400(
+                "children=1 is not available for this item because it is too large. Request it without `children`.",
+                format!(
+                    "{resource} {id} has {} transactions and {} events; the limits are {MAX_CHILDREN_TXS} transactions and {MAX_CHILDREN_EVENTS} events",
+                    count.txs, count.events
+                ),
+            ));
+        }
+        // The semaphore is never closed, so the only error is "no permit available".
+        CHILDREN_EXPANSION_PERMITS.try_acquire().map_err(|_| {
+            ErrorObject {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "Too many children=1 requests are in progress. Try again, or request without `children`.".to_string(),
+                details: json_obj!({}),
+            }
+            .into_response()
+        })
+    }
+
+    /// Applies the `children=1` limits to one slot of a WebSocket subscription.
+    /// Waits for a permit, because there is no request to refuse.
+    async fn ws_children_guard(
+        ledger: &T,
+        slot_number: SlotNumber,
+        query_mode: QueryMode,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, WsLedgerError> {
+        if query_mode != QueryMode::Full {
+            return Ok(None);
+        }
+        let slot = slot_number.get();
+        let count = match Self::count_slot_children(ledger, slot_number).await {
+            Ok(Some(count)) => count,
+            Ok(None) => return Err(WsLedgerError::SlotNotFound { slot }),
+            Err(err) => {
+                tracing::error!(error = %err, "Database error while counting slot children");
+                return Err(WsLedgerError::SlotFetchFailed { slot });
+            }
+        };
+        if count.exceeds_limits() {
+            let (txs, events) = (count.txs, count.events);
+            return Err(WsLedgerError::ChildrenLimitExceeded { slot, txs, events });
+        }
+        // The semaphore is never closed, so `acquire` does not fail and `ok()` drops no error.
+        Ok(CHILDREN_EXPANSION_PERMITS.acquire().await.ok())
     }
 
     async fn get_tx(
@@ -859,6 +1010,8 @@ where
                 .then(|slot_num| {
                     let ledger = ledger.clone();
                     async move {
+                        let _permit =
+                            Self::ws_children_guard(&ledger, slot_num, query_mode).await?;
                         let Ok(Some(slot)) = ledger
                             .get_slot_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(
                                 slot_num, query_mode,
@@ -932,6 +1085,12 @@ where
                                     .then(move |slot_number| {
                                         let ledger = ledger.clone();
                                         async move {
+                                            let _permit = Self::ws_children_guard(
+                                                &ledger,
+                                                slot_number,
+                                                query_mode,
+                                            )
+                                            .await?;
                                             let slot_result = match ledger
                                                 .get_slot_by_number::<
                                                     B,
@@ -981,6 +1140,7 @@ enum WsLedgerError {
     SlotFetchFailed { slot: u64 },
     AggregatedProofConvertFailed,
     SlotNotFound { slot: u64 },
+    ChildrenLimitExceeded { slot: u64, txs: u64, events: u64 },
 }
 
 impl ReportableWsError for WsLedgerError {
@@ -1005,10 +1165,26 @@ impl ReportableWsError for WsLedgerError {
                     "slot_number": *slot,
                 },
             }),
+            WsLedgerError::ChildrenLimitExceeded { slot, txs, events } => json_obj!({
+                "error": "PAYLOAD_TOO_LARGE",
+                "description": format!("Slot {slot} is too large to send with children=1. Request it without `children`."),
+                "details": {
+                    "slot_number": *slot,
+                    "txs": *txs,
+                    "events": *events,
+                    "max_txs": MAX_CHILDREN_TXS,
+                    "max_events": MAX_CHILDREN_EVENTS,
+                },
+            }),
         })
         .expect(
             "Failed to serialize WsLedgerError literal to JSON. This is a bug, please report it.",
         )
+    }
+
+    /// The subscription continues after a slot that is over the `children=1` limits.
+    fn is_recoverable(&self) -> bool {
+        matches!(self, WsLedgerError::ChildrenLimitExceeded { .. })
     }
 }
 
@@ -1234,6 +1410,89 @@ mod tests {
         assert_eq!(
             NumberOrHash::Hash(HexHash::new([0; 32])).to_string(),
             "0x0000000000000000000000000000000000000000000000000000000000000000",
+        );
+    }
+
+    type TestRoutes = LedgerRoutes<
+        sov_db::ledger_db::LedgerDb,
+        i32,
+        sov_test_utils::TestTxReceiptContents,
+        sov_test_utils::runtime::TestOptimisticRuntimeEvent<sov_test_utils::TestSpec>,
+    >;
+
+    /// Builds a ledger with the simple test data. The routes are called directly, because
+    /// these tests use the permits of this build of the crate.
+    async fn simple_ledger_state(
+        dir: &tempfile::TempDir,
+    ) -> (LedgerState<sov_db::ledger_db::LedgerDb>, SlotNumber) {
+        let mut storage_manager =
+            sov_test_utils::storage::SimpleLedgerStorageManager::new(dir.path());
+        let reader = storage_manager.create_ledger_storage();
+        let ledger = sov_db::ledger_db::LedgerDb::with_reader(reader).unwrap();
+        let data = sov_test_utils::ledger_db::materialize_simple_ledger_db_data(&ledger)
+            .await
+            .unwrap();
+        ledger.send_notifications();
+        storage_manager.commit(&data);
+        let head = ledger.get_head_slot_number().await.unwrap();
+        let state = LedgerState {
+            ledger,
+            primary_shutdown: PrimaryShutdownController::new(),
+        };
+        (state, head)
+    }
+
+    fn children() -> Option<Query<IncludeChildren>> {
+        Some(Query(IncludeChildren::new(true)))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_slot_with_children_returns_503_when_no_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, head) = simple_ledger_state(&dir).await;
+        let _all_permits = CHILDREN_EXPANSION_PERMITS.acquire_many(4).await.unwrap();
+
+        let result = TestRoutes::get_slot(State(state), children(), Extension(head)).await;
+        assert_eq!(
+            result.err().map(|response| response.status()),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_slot_without_children_needs_no_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, head) = simple_ledger_state(&dir).await;
+        let _all_permits = CHILDREN_EXPANSION_PERMITS.acquire_many(4).await.unwrap();
+
+        let result = TestRoutes::get_slot(State(state), None, Extension(head)).await;
+        assert_eq!(result.err().map(|response| response.status()), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_slot_with_children_releases_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, head) = simple_ledger_state(&dir).await;
+
+        let result = TestRoutes::get_slot(State(state), children(), Extension(head)).await;
+        assert_eq!(result.err().map(|response| response.status()), None);
+        assert_eq!(
+            CHILDREN_EXPANSION_PERMITS.available_permits(),
+            4,
+            "The permit should be released when the request ends"
+        );
+    }
+
+    #[test]
+    fn children_limit_ws_error_is_recoverable() {
+        let error = WsLedgerError::ChildrenLimitExceeded {
+            slot: 1,
+            txs: 5_001,
+            events: 0,
+        };
+        assert!(
+            error.is_recoverable(),
+            "The subscription should continue after a slot that is over the limits"
         );
     }
 }

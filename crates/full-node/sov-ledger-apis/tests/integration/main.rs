@@ -5,6 +5,7 @@ use std::future::Future;
 use std::str::FromStr;
 
 use assert_json_diff::assert_json_eq;
+use futures::StreamExt;
 use sov_api_spec::types;
 use sov_api_spec::types::IntOrHash;
 use sov_test_utils::ledger_db::{LedgerTestService, LedgerTestServiceData};
@@ -540,6 +541,104 @@ async fn list_events_prefix_accepts_cursor_at_read_budget() {
     .await
     .unwrap();
     assert_eq!(response.status(), 200);
+}
+
+/// Starts a ledger service with one slot of one batch and returns its `/ledger` URL.
+async fn single_batch_service(txs: u64, events_per_tx: u64) -> (LedgerTestService, String) {
+    let service = LedgerTestService::new(LedgerTestServiceData::SingleBatch { txs, events_per_tx })
+        .await
+        .unwrap();
+    let addr = service.axum_handle.listening().await.unwrap();
+    (service, format!("http://{addr}/ledger"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_slot_with_children_rejects_too_many_txs() {
+    let (_service, url) = single_batch_service(5_001, 0).await;
+
+    let response = reqwest::get(format!("{url}/slots/latest?children=1"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_batch_with_children_rejects_too_many_txs() {
+    let (_service, url) = single_batch_service(5_001, 0).await;
+
+    let response = reqwest::get(format!("{url}/batches/0?children=1"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_slot_with_children_rejects_too_many_events() {
+    let (_service, url) = single_batch_service(2, 10_001).await;
+
+    let response = reqwest::get(format!("{url}/slots/latest?children=1"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_slot_with_children_error_names_the_limit() {
+    let (_service, url) = single_batch_service(5_001, 0).await;
+
+    let body: serde_json::Value = reqwest::get(format!("{url}/slots/latest?children=1"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body["details"]["error"],
+        "Slot 0 has 5001 transactions and 0 events; the limits are 5000 transactions and 20000 events"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_slot_without_children_ignores_limit() {
+    let (_service, url) = single_batch_service(5_001, 0).await;
+
+    let response = reqwest::get(format!("{url}/slots/latest")).await.unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_slot_with_children_allows_exact_tx_limit() {
+    let (_service, url) = single_batch_service(5_000, 0).await;
+
+    let body: serde_json::Value = reqwest::get(format!("{url}/slots/latest?children=1"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body["batches"][0]["txs"].as_array().map(Vec::len),
+        Some(5_000),
+        "A slot with exactly the maximum number of transactions should be returned in full"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finalized_ws_with_children_reports_too_large_slot() {
+    let (service, _url) = single_batch_service(5_001, 0).await;
+
+    let (_sink, mut stream) = service
+        .axum_client
+        .connect_to_ws::<serde_json::Value>("/ledger/slots/finalized/ws?children=1")
+        .await
+        .unwrap();
+    // The finalized slot subscription sends the current finalized slot (slot 0) on connect.
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+        .await
+        .expect("No frame received for the current finalized slot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame["error"], "PAYLOAD_TOO_LARGE");
 }
 
 #[tokio::test(flavor = "multi_thread")]

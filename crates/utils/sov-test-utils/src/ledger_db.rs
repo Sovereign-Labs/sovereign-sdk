@@ -262,6 +262,32 @@ fn batch3_tx_receipts() -> Vec<TransactionReceipt<TestTxReceiptContents>> {
         .collect()
 }
 
+/// Materializes one slot with one batch of `txs` transactions, each with `events_per_tx` events.
+fn materialize_single_batch(
+    ledger_db: &LedgerDb,
+    txs: u64,
+    events_per_tx: u64,
+) -> anyhow::Result<SchemaBatch> {
+    let event = events(0).remove(0);
+    let tx_receipts = (0..txs)
+        .map(|i| TransactionReceipt::<TestTxReceiptContents> {
+            tx_hash: sha2::Sha256::digest(i.to_le_bytes()).into(),
+            body_to_save: Some(FullyBakedTx::new(b"tx-body".to_vec())),
+            events: vec![event.clone(); events_per_tx as usize],
+            receipt: TxEffect::Successful(0),
+        })
+        .collect();
+    let mut slot: SlotCommit<MockBlock, u32, TestTxReceiptContents> =
+        SlotCommit::new(MockBlock::default(), Vec::default());
+    slot.add_batch(BatchReceipt {
+        batch_hash: [10; 32],
+        tx_receipts,
+        ignored_tx_receipts: vec![],
+        inner: 0,
+    });
+    ledger_db.materialize_slot(slot, b"state-root")
+}
+
 /// Number of events stored under the same key by
 /// [`LedgerTestServiceData::RepeatedEventKey`].
 pub const REPEATED_EVENT_COUNT: u64 = 25;
@@ -281,6 +307,13 @@ pub enum LedgerTestServiceData {
     /// Many events sharing a single key, spread over several transactions, for
     /// exercising per-key cursor pagination.
     RepeatedEventKey,
+    /// One slot with one batch of `txs` transactions, each with `events_per_tx` events.
+    SingleBatch {
+        /// The number of transactions in the batch.
+        txs: u64,
+        /// The number of events in each transaction.
+        events_per_tx: u64,
+    },
 }
 
 /// Persist [`REPEATED_EVENT_COUNT`] events that all share
@@ -344,6 +377,9 @@ impl LedgerTestService {
             LedgerTestServiceData::Complex => {
                 materialize_and_commit_complex_ledger_db_data(&ledger_db, &mut storage_manager)?;
                 None
+            }
+            LedgerTestServiceData::SingleBatch { txs, events_per_tx } => {
+                Some(materialize_single_batch(&ledger_db, txs, events_per_tx)?)
             }
         };
         if let Some(ledger_data) = uncommitted {

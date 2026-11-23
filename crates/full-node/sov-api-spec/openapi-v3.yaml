@@ -618,6 +618,9 @@ components:
         `Full` mode returns the parent struct and all its children, recursively fetching its children.
         For example, a `Full` "get_batch" response would include the `Full` details of all the
         transactions in the batch, and those would in turn return the event bodies which had occurred in those transactions.
+
+        On slots and batches, `Full` mode is limited to 5,000 transactions and 20,000 events per item, and to a
+        small number of concurrent requests. Larger items return 400, and 503 is returned when the node is busy.
       required: false
       schema:
         type: string
