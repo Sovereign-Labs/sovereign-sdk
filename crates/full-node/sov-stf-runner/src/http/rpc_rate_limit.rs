@@ -3,6 +3,11 @@
 //! have enough tokens, the call gets a "limit exceeded" error, and a batch gets one such error
 //! for each call. A rejected call or batch takes no tokens.
 //!
+//! Unsubscription calls take no tokens and are never rejected, also in a rejected batch.
+//! Otherwise a client over the limit could not close its subscriptions, which would keep
+//! sending it notifications. jsonrpsee exempts unsubscription from its own limits for the same
+//! reason. An unsubscription costs the server about as much as rejecting a call.
+//!
 //! jsonrpsee creates the middleware once for each WebSocket connection, so each connection has
 //! its own bucket. Over HTTP, jsonrpsee creates it once for each request, so this middleware has
 //! no effect there.
@@ -12,13 +17,13 @@
 //! server sends.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jsonrpsee::server::middleware::rpc::{
     Batch, BatchEntry, MethodResponse, Notification, Request, RpcServiceT,
 };
-use jsonrpsee::server::BatchResponseBuilder;
-use jsonrpsee::types::{ErrorObject, Id};
+use jsonrpsee::server::{BatchResponseBuilder, MethodCallback, Methods};
+use jsonrpsee::types::ErrorObject;
 
 /// Error code for a call or batch that exceeds the rate limit. EIP-1474 "Limit exceeded".
 pub(crate) const RATE_LIMIT_CODE: i32 = -32005;
@@ -54,14 +59,19 @@ impl TokenBucket {
     /// Takes `tokens` tokens and returns `true` if the bucket has that many. Otherwise, takes
     /// nothing and returns `false`.
     fn try_take(&mut self, tokens: u64, now: Instant) -> bool {
-        let elapsed_micros = now.saturating_duration_since(self.last_refill).as_micros();
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        let elapsed_micros = elapsed.as_micros();
         let refill_units =
             u64::try_from(elapsed_micros.saturating_mul(u128::from(self.rate))).unwrap_or(u64::MAX);
         self.units = self
             .units
             .saturating_add(refill_units)
             .min(self.capacity_units);
-        self.last_refill = now;
+        // The refill counts whole microseconds only. The rest of `elapsed` stays before
+        // `last_refill`, so that the next refill counts it. Otherwise, calls that come less than
+        // a microsecond apart would never refill the bucket.
+        let uncounted = Duration::from_nanos(u64::from(elapsed.subsec_nanos() % 1_000));
+        self.last_refill = now.checked_sub(uncounted).unwrap_or(now);
 
         let cost_units = tokens.saturating_mul(UNITS_PER_TOKEN);
         if self.units >= cost_units {
@@ -73,32 +83,50 @@ impl TokenBucket {
     }
 }
 
-/// Returns the ids of the calls in `batch`. Notifications get no response. Malformed entries are
-/// left out, because their ids cannot be read without consuming them.
-fn batch_call_ids(batch: &Batch<'_>) -> Vec<Id<'static>> {
-    batch
-        .iter()
-        .filter_map(|entry| match entry {
-            Ok(BatchEntry::Call(request)) => Some(request.id.clone().into_owned()),
-            Ok(BatchEntry::Notification(_)) | Err(_) => None,
-        })
-        .collect()
+/// Whether `method_name` is an unsubscription method, which is not rate-limited; see the
+/// [module documentation](self).
+fn is_unsubscription(methods: &Methods, method_name: &str) -> bool {
+    matches!(
+        methods.method(method_name),
+        Some(MethodCallback::Unsubscription(_))
+    )
 }
 
-/// Builds the response for a batch that failed as a whole: one `error` for each call, so that
-/// clients that expect an array of responses get one.
-fn error_batch_response(
-    call_ids: Vec<Id<'static>>,
+/// Builds the response for a batch that is over the rate limit. Each call gets `error`, so that
+/// clients that expect an array of responses get one. The exceptions are unsubscription calls,
+/// which run, and malformed entries, which get their own error as in a batch that is not
+/// rejected. Notifications get no response.
+async fn reject_batch<S>(
+    inner: &S,
+    methods: &Methods,
+    batch: Batch<'_>,
     error: ErrorObject<'static>,
     max_response_body_size: usize,
-) -> MethodResponse {
-    let mut builder = BatchResponseBuilder::new_with_limit(max_response_body_size);
-    for id in call_ids {
-        if let Err(response) = builder.append(MethodResponse::error(id, error.clone())) {
-            return response;
+) -> MethodResponse
+where
+    S: RpcServiceT<MethodResponse = MethodResponse>,
+{
+    let mut responses = BatchResponseBuilder::new_with_limit(max_response_body_size);
+    for entry in batch {
+        let response = match entry {
+            Ok(BatchEntry::Call(request)) if is_unsubscription(methods, request.method_name()) => {
+                inner.call(request).await
+            }
+            Ok(BatchEntry::Call(request)) => {
+                MethodResponse::error(request.id.clone().into_owned(), error.clone())
+            }
+            Ok(BatchEntry::Notification(_)) => continue,
+            Err(entry_error) => {
+                let (entry_error, id) = entry_error.into_parts();
+                MethodResponse::error(id, entry_error)
+            }
+        };
+        if let Err(too_big) = responses.append(response) {
+            return too_big;
         }
     }
-    MethodResponse::from_batch(builder.finish())
+    // A rejected batch has at least one rate-limited call, so `responses` is not empty.
+    MethodResponse::from_batch(responses.finish())
 }
 
 /// A [`tower_layer::Layer`] producing [`RpcRateLimitService`], for use with
@@ -107,15 +135,23 @@ fn error_batch_response(
 pub(crate) struct RpcRateLimitLayer {
     calls_per_second: u64,
     burst: u64,
+    /// Used to find unsubscription methods, which are not rate-limited.
+    methods: Methods,
     /// Size limit for the response to a batch that was rejected.
     max_response_body_size: usize,
 }
 
 impl RpcRateLimitLayer {
-    pub(crate) fn new(calls_per_second: u64, burst: u64, max_response_body_size: u32) -> Self {
+    pub(crate) fn new(
+        calls_per_second: u64,
+        burst: u64,
+        methods: Methods,
+        max_response_body_size: u32,
+    ) -> Self {
         Self {
             calls_per_second,
             burst,
+            methods,
             max_response_body_size: max_response_body_size as usize,
         }
     }
@@ -133,6 +169,7 @@ impl<S> tower_layer::Layer<S> for RpcRateLimitLayer {
                 self.burst,
                 Instant::now(),
             ))),
+            methods: self.methods.clone(),
             max_response_body_size: self.max_response_body_size,
         }
     }
@@ -145,6 +182,7 @@ pub(crate) struct RpcRateLimitService<S> {
     calls_per_second: u64,
     /// Shared by the clones of this service, which all belong to one connection.
     bucket: Arc<Mutex<TokenBucket>>,
+    methods: Methods,
     max_response_body_size: usize,
 }
 
@@ -191,7 +229,8 @@ where
         request: Request<'a>,
     ) -> impl std::future::Future<Output = Self::MethodResponse> + Send + 'a {
         let inner = self.inner.clone();
-        let rejection = (!self.try_take(1)).then(|| {
+        let limited = !is_unsubscription(&self.methods, request.method_name());
+        let rejection = (limited && !self.try_take(1)).then(|| {
             tracing::debug!(method = %request.method_name(), "Rejected a WebSocket call over the rate limit");
             MethodResponse::error(request.id.clone().into_owned(), self.rate_limit_error())
         });
@@ -209,23 +248,28 @@ where
         batch: Batch<'a>,
     ) -> impl std::future::Future<Output = Self::BatchResponse> + Send + 'a {
         let inner = self.inner.clone();
+        let methods = self.methods.clone();
+        let max_response_body_size = self.max_response_body_size;
         let calls = batch
             .iter()
-            .filter(|entry| matches!(entry, Ok(BatchEntry::Call(_))))
+            .filter(|entry| match entry {
+                Ok(BatchEntry::Call(request)) => {
+                    !is_unsubscription(&methods, request.method_name())
+                }
+                Ok(BatchEntry::Notification(_)) | Err(_) => false,
+            })
             .count();
         let calls = u64::try_from(calls).unwrap_or(u64::MAX);
         let rejection = (!self.try_take(calls)).then(|| {
             tracing::debug!(calls, "Rejected a WebSocket batch over the rate limit");
-            error_batch_response(
-                batch_call_ids(&batch),
-                self.rate_limit_error(),
-                self.max_response_body_size,
-            )
+            self.rate_limit_error()
         });
 
         async move {
             match rejection {
-                Some(response) => response,
+                Some(error) => {
+                    reject_batch(&inner, &methods, batch, error, max_response_body_size).await
+                }
                 None => inner.batch(batch).await,
             }
         }
@@ -243,8 +287,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     const RATE: u64 = 100;
@@ -300,6 +342,24 @@ mod tests {
         assert!(
             !bucket.try_take(1, one_token),
             "Only one token should have refilled"
+        );
+    }
+
+    #[test]
+    fn refill_keeps_time_under_one_microsecond() {
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(RATE, BURST, start);
+        assert!(bucket.try_take(BURST, start));
+
+        // At 100 tokens per second, one token takes 10 ms. This take is 500 ns too early.
+        let almost_one_token = start + Duration::from_nanos(9_999_500);
+        assert!(
+            !bucket.try_take(1, almost_one_token),
+            "Less than one token should have refilled"
+        );
+        assert!(
+            bucket.try_take(1, start + Duration::from_millis(10)),
+            "The 500 ns before the rejected take should count toward the refill"
         );
     }
 

@@ -306,8 +306,12 @@ fn ws_service(
     timeout: RpcTimeoutLayer,
     max_response_body_size: u32,
 ) -> TowerService<WsRpcMiddleware, Identity> {
-    let rate_limit =
-        RpcRateLimitLayer::new(WS_CALLS_PER_SECOND, WS_CALL_BURST, max_response_body_size);
+    let rate_limit = RpcRateLimitLayer::new(
+        WS_CALLS_PER_SECOND,
+        WS_CALL_BURST,
+        methods.clone(),
+        max_response_body_size,
+    );
     // TODO: Into config.toml
     let config = ServerConfig::builder()
         .set_id_provider(HexIdProvider::default())
@@ -1250,6 +1254,119 @@ mod tests {
             batch_error_codes(&second),
             vec![Some(i64::from(rpc_rate_limit::RATE_LIMIT_CODE)); burst],
             "Each call of a batch over the rate limit should get the rate-limit error"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_single_calls_over_rate_limit_are_rejected() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let calls = 200;
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        ws_request(&mut ws_stream, read_batch(WS_CALL_BURST as usize)).await?;
+        // One call refills every 10 ms, so the first of these calls can pass. We send them all
+        // before we read a response, so all of them pass only if the server takes 2 s for them.
+        for id in 0..calls {
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","method":"{RPC_READ_METHOD}","params":[],"id":{id}}}"#
+            );
+            ws_stream
+                .send(TungsteniteMessage::Text(call.into()))
+                .await?;
+        }
+        let mut codes = Vec::with_capacity(calls);
+        for _ in 0..calls {
+            let response = ws_stream.next().await.expect("No response")?;
+            let response: serde_json::Value = serde_json::from_str(response.to_text()?)?;
+            codes.push(response["error"]["code"].as_i64());
+        }
+
+        assert!(
+            codes.contains(&Some(i64::from(rpc_rate_limit::RATE_LIMIT_CODE))),
+            "Single calls after the burst is spent should get the rate-limit error, got: {codes:?}"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_notifications_are_not_rate_limited() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let burst = WS_CALL_BURST as usize;
+        let notification =
+            format!(r#"{{"jsonrpc":"2.0","method":"{RPC_READ_METHOD}","params":[]}}"#);
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        // A batch of only notifications gets no response.
+        ws_stream
+            .send(TungsteniteMessage::Text(
+                format!("[{}]", vec![notification; burst].join(",")).into(),
+            ))
+            .await?;
+        let response = ws_request(&mut ws_stream, read_batch(burst)).await?;
+
+        assert_eq!(
+            batch_error_codes(&response),
+            vec![None; burst],
+            "Notifications should leave the whole burst for the calls after them"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_unsubscription_in_rate_limited_batch_runs() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let burst = WS_CALL_BURST as usize;
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        let subscribe = format!(
+            r#"{{"jsonrpc":"2.0","method":"{RPC_SLOW_ACCEPT_SUBSCRIBE_METHOD}","params":[],"id":"subscribe"}}"#
+        );
+        let subscription_id = ws_request(&mut ws_stream, subscribe).await?["result"].clone();
+        // The subscription sends one notification.
+        ws_stream.next().await.expect("No notification")?;
+        ws_request(&mut ws_stream, read_batch(burst)).await?;
+
+        // Refilling the calls of this batch takes almost 10 s, which is much longer than this
+        // test.
+        let unsubscribe = format!(
+            r#"{{"jsonrpc":"2.0","method":"{RPC_SLOW_ACCEPT_UNSUBSCRIBE_METHOD}","params":[{subscription_id}],"id":"unsubscribe"}}"#
+        );
+        let batch = read_batch(burst - 1).replacen('[', &format!("[{unsubscribe},"), 1);
+        let response = ws_request(&mut ws_stream, batch).await?;
+
+        let mut expected = vec![Some(i64::from(rpc_rate_limit::RATE_LIMIT_CODE)); burst];
+        expected[0] = None;
+        assert_eq!(
+            batch_error_codes(&response),
+            expected,
+            "The unsubscription should run in a batch whose other calls are over the rate limit"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ws_rate_limited_batch_reports_malformed_entry() -> anyhow::Result<()> {
+        let (addr, shutdown) = build_and_start_test_server().await;
+        let burst = WS_CALL_BURST as usize;
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/rpc")).await?;
+        ws_request(&mut ws_stream, read_batch(burst)).await?;
+        // Refilling the calls of this batch takes almost 10 s, which is much longer than this
+        // test.
+        let batch = read_batch(burst - 1).replacen('[', r#"[{"foo":1},"#, 1);
+        let response = ws_request(&mut ws_stream, batch).await?;
+
+        let mut expected = vec![Some(i64::from(rpc_rate_limit::RATE_LIMIT_CODE)); burst];
+        expected[0] = Some(i64::from(jsonrpsee::types::error::INVALID_REQUEST_CODE));
+        assert_eq!(
+            batch_error_codes(&response),
+            expected,
+            "A malformed entry should get an Invalid Request error in a batch over the rate limit"
         );
         shutdown.shutdown();
         Ok(())
