@@ -2,7 +2,7 @@ use crate::http::id_provider::HexIdProvider;
 use crate::CorsConfiguration;
 use axum::body::HttpBody;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, FromRequest, MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use tower::BoxError;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::NormalizePathLayer;
-use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutBody};
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_layer::{Identity, Layer, Stack};
 mod id_provider;
 mod rpc_metrics;
@@ -350,8 +350,8 @@ const TX_SUBMISSION_PATH: &str = "/sequencer/txs";
 /// Transaction submissions are not timed out. The sequencer finishes accepting a transaction on
 /// its own task even if the handler is dropped, so a 504 would report a failure for a
 /// transaction that can still be included. Submission load is limited by the sequencer instead.
-/// Only the wait for the handler is exempt: `timeout` still limits the time between two received
-/// chunks of the request body, so a stalled upload fails in the handler's body extractor.
+/// Only the wait for the handler is exempt: the whole request body of a submission must arrive
+/// within `timeout`, before the handler starts.
 async fn rest_timeout(
     State(timeout): State<Duration>,
     matched_path: Option<MatchedPath>,
@@ -361,20 +361,54 @@ async fn rest_timeout(
     let is_tx_submission = req.method() == Method::POST
         && matched_path.is_some_and(|path| path.as_str() == TX_SUBMISSION_PATH);
     if is_tx_submission {
-        let req = req.map(|body| axum::body::Body::new(TimeoutBody::new(timeout, body)));
-        return next.run(req).await;
+        // The `Bytes` extractor applies the same size limit as the handler's `Json` extractor:
+        // the `DefaultBodyLimit` in the request extensions, or 2 MB if there is none. A
+        // `DefaultBodyLimit` layer added to the router before this middleware is not visible
+        // here, because it runs inside this middleware.
+        let (parts, body) = req.into_parts();
+        let body = axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), &());
+        let bytes = match tokio::time::timeout(timeout, body).await {
+            Ok(Ok(bytes)) => bytes,
+            // HTTP 413 if the body is over the size limit, HTTP 400 for other read errors.
+            Ok(Err(rejection)) => {
+                return sov_rest_utils::ErrorObject {
+                    status: rejection.status(),
+                    message: rejection.body_text(),
+                    details: sov_rest_utils::JsonObject::new(),
+                }
+                .into_response();
+            }
+            // HTTP 408, not 504: the body did not arrive, so the transaction was not submitted.
+            // A 504 would tell the client that the status of the transaction is unknown. Some
+            // clients, such as browsers, send the request again after a 408, which is safe here.
+            Err(_) => {
+                return timeout_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Timed out waiting for the request body",
+                    timeout,
+                );
+            }
+        };
+        return next
+            .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+            .await;
     }
     match tokio::time::timeout(timeout, next.run(req)).await {
         Ok(response) => response,
-        Err(_) => sov_rest_utils::ErrorObject {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            message: "Request timed out".to_string(),
-            details: sov_rest_utils::json_obj!({
-                "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
-            }),
-        }
-        .into_response(),
+        Err(_) => timeout_error(StatusCode::GATEWAY_TIMEOUT, "Request timed out", timeout),
     }
+}
+
+/// A REST timeout error, with the same JSON body as other REST errors.
+fn timeout_error(status: StatusCode, message: &str, timeout: Duration) -> axum::response::Response {
+    sov_rest_utils::ErrorObject {
+        status,
+        message: message.to_string(),
+        details: sov_rest_utils::json_obj!({
+            "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+        }),
+    }
+    .into_response()
 }
 
 async fn measure_time(
@@ -975,8 +1009,100 @@ mod tests {
 
         let status_line = response.lines().next().unwrap_or_default();
         assert_eq!(
-            status_line, "HTTP/1.1 400 Bad Request",
+            status_line, "HTTP/1.1 408 Request Timeout",
             "A transaction submission whose body stalls past the request timeout should fail"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_slow_rest_tx_submission_body_times_out() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shutdown) = start_test_server_with_timeout(Duration::from_millis(100)).await;
+
+        // Announce a large body and send it one byte at a time, more often than the request
+        // timeout. The body never stalls for the timeout, but it cannot finish before the test
+        // timeout.
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        let (mut reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!("POST {TX_SUBMISSION_PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{{")
+                    .as_bytes(),
+            )
+            .await?;
+        let trickle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                interval.tick().await;
+                // The server closes the connection after it responds, so a write can fail.
+                if writer.write_all(b" ").await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Read until the server closes the connection. A write after the close can reset the
+        // connection, so keep the bytes received before a read error.
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut buf = [0u8; 1024];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => response.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .expect("The server should answer a slow body before the test timeout");
+        trickle.abort();
+
+        let response = String::from_utf8(response)?;
+        let status_line = response.lines().next().unwrap_or_default();
+        assert_eq!(
+            status_line, "HTTP/1.1 408 Request Timeout",
+            "A transaction submission whose body takes longer than the request timeout to arrive should fail with 408"
+        );
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body)?,
+            serde_json::json!({ "status": 408, "message": "Timed out waiting for the request body", "details": { "timeout_ms": 100 } }),
+            "A body timeout should use the same JSON error body as other REST errors"
+        );
+        shutdown.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rest_tx_submission_body_over_size_limit_fails() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// The default body size limit of axum extractors.
+        const AXUM_DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+        let (addr, shutdown) = build_and_start_test_server().await;
+
+        // Send the whole body, so the server reads all of it before it responds.
+        let body = vec![b' '; AXUM_DEFAULT_BODY_LIMIT + 1];
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("POST {TX_SUBMISSION_PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                    .as_bytes(),
+            )
+            .await?;
+        stream.write_all(&body).await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .expect("The server should answer an oversized body before the test timeout")?;
+
+        let status_line = response.lines().next().unwrap_or_default();
+        assert_eq!(
+            status_line, "HTTP/1.1 413 Payload Too Large",
+            "A transaction submission whose body is over the body size limit should fail with 413"
         );
         shutdown.shutdown();
         Ok(())

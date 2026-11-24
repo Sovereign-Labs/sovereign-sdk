@@ -373,6 +373,8 @@ paths:
           "$ref": "#/components/responses/ApiErrorResponse"
         "403":
           "$ref": "#/components/responses/ApiErrorResponse"
+        "408":
+          $ref: "#/components/responses/RequestBodyTimeoutResponse"
         "500":
           "$ref": "#/components/responses/ApiErrorResponse"
         "503":
@@ -819,6 +821,14 @@ components:
       description: >-
         The node took longer than its request timeout (`runner.http_config.request_timeout_secs`)
         to answer the request.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    RequestBodyTimeoutResponse:
+      description: >-
+        The request body did not arrive in full within the node's request timeout
+        (`runner.http_config.request_timeout_secs`). The request was not processed.
       content:
         application/json:
           schema:
