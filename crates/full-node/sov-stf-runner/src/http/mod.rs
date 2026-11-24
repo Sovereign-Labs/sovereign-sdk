@@ -40,15 +40,18 @@ use sov_rest_utils::SealedBlocksOnly;
 /// Maximum number of calls in one JSON-RPC batch, for HTTP and WebSocket. Same as geth's
 /// default `BatchRequestLimit`. jsonrpsee rejects a larger batch with one error.
 const MAX_BATCH_LEN: u32 = 1000;
-/// Maximum size in bytes of one WebSocket message.
-const MAX_WS_MESSAGE_SIZE: u32 = 1024 * 1024;
+/// Maximum size in bytes of one WebSocket message. A transaction of `MAX_TX_SIZE` (1 MiB by
+/// default) is 2 MiB when hex-encoded, so this leaves room for it and the JSON-RPC envelope.
+const MAX_WS_MESSAGE_SIZE: u32 = 3 * 1024 * 1024;
 /// Number of WebSocket messages (single calls or batches) that one connection can have in
 /// flight. jsonrpsee also uses it as the size of the connection's outgoing message buffer, which
 /// subscription notifications share. While all of them are in flight, the server stops reading
 /// from the connection. This occurs when the calls are slow, or when the client does not read
-/// its responses. Thus a connection that does not read holds at most about
-/// `2 * WS_MESSAGE_BUFFER_CAPACITY * max_response_body_size` bytes of responses.
-const WS_MESSAGE_BUFFER_CAPACITY: u32 = 8;
+/// its responses. While the server does not read, it also does not answer the client's WebSocket
+/// pings. Thus a connection that does not read holds at most about
+/// `2 * WS_MESSAGE_BUFFER_CAPACITY * max_response_body_size` bytes of responses: 640 MiB with
+/// the default `max_response_body_size` of 10 MiB.
+const WS_MESSAGE_BUFFER_CAPACITY: u32 = 32;
 /// Sustained number of JSON-RPC calls per second on one WebSocket connection. Each batch entry
 /// counts as one call.
 const WS_CALLS_PER_SECOND: u64 = 100;
