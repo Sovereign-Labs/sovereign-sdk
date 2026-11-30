@@ -191,6 +191,28 @@ impl Metric for PreferredSequencerExecutorEventMetrics {
     }
 }
 
+/// Soak instrumentation: number of closed-but-unprocessed batch change sets the sequencer walks
+/// on every read that misses the in-progress batch, sampled at each batch close.
+#[derive(Debug)]
+pub struct PreferredSequencerUncommittedChangesMetrics {
+    pub change_sets: usize,
+}
+
+impl Metric for PreferredSequencerUncommittedChangesMetrics {
+    fn measurement_name(&self) -> &'static str {
+        "sov_rollup_preferred_sequencer_uncommitted_changes"
+    }
+
+    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+        write!(
+            buffer,
+            "{} change_sets={}",
+            self.measurement_name(),
+            self.change_sets,
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct PreferredSequencerFetchBatchesToReplayMetrics {
     pub duration: std::time::Duration,

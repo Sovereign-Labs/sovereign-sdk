@@ -45,7 +45,7 @@ sov-modules-api = { workspace = true, features = ["native"] }
 sov-modules-stf-blueprint = { workspace = true, features = ["native"] }
 sov-state = { workspace = true }
 sov-uniqueness = { workspace = true }
-sov-db = { workspace = true }
+sov-db = { workspace = true, features = ["cache-stats"] } # soak: DbCache hit/miss counters
 strum = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }

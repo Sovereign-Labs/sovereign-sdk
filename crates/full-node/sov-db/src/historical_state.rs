@@ -16,6 +16,36 @@ use crate::schema::types::StateRootHashId;
 
 pub(crate) const STATE_ROOT_HASH_SINGLETON: StateRootHashId = StateRootHashId(0);
 
+/// Soak instrumentation: classifies `get_latest_borrowed` reads by whether the reader's version is
+/// older than the last flat-state commit. Stale readers fall back to the archival seek for keys not
+/// found in their snapshots.
+pub(crate) mod read_path_stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Last committed flat-state version, `u64::MAX` until the first commit.
+    pub(crate) static COMMITTED_VERSION: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub(crate) static FRESH_READS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FRESH_NANOS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static STALE_READS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static STALE_NANOS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn timed<T>(reader_version: Option<u64>, read: impl FnOnce() -> T) -> T {
+        let committed = COMMITTED_VERSION.load(Ordering::Relaxed);
+        let stale = committed != u64::MAX && reader_version.is_some_and(|v| committed > v);
+        let start = std::time::Instant::now();
+        let result = read();
+        let nanos = start.elapsed().as_nanos() as u64;
+        let (reads, total) = if stale {
+            (&STALE_READS, &STALE_NANOS)
+        } else {
+            (&FRESH_READS, &FRESH_NANOS)
+        };
+        reads.fetch_add(1, Ordering::Relaxed);
+        total.fetch_add(nanos, Ordering::Relaxed);
+        result
+    }
+}
+
 type KvPair = (SlotKey, Option<SlotValue>);
 
 /// A typed wrapper around the [`DeltaReader`] for reading materializing historical rollup state.
@@ -141,7 +171,9 @@ impl HistoricalStateReader {
 
     /// Get an optional value from the database, given a version and a key hash.
     pub fn get_user_value_option_by_key(&self, key: &SlotKey) -> anyhow::Result<Option<SlotValue>> {
-        self.user.get_latest_borrowed(key)
+        read_path_stats::timed(self.user.latest_version(), || {
+            self.user.get_latest_borrowed(key)
+        })
     }
 
     /// Get the very latest version of the given key from the database.
@@ -214,7 +246,9 @@ impl HistoricalStateReader {
         &self,
         key: &SlotKey,
     ) -> anyhow::Result<Option<SlotValue>> {
-        self.kernel.get_latest_borrowed(key)
+        read_path_stats::timed(self.kernel.latest_version(), || {
+            self.kernel.get_latest_borrowed(key)
+        })
     }
 
     /// Get a value from the historical state, given a version and a key hash.

@@ -868,6 +868,16 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
 
         // Add the changes to the executor's local uncommitted changes and set up a fresh checkpoint that points at the latest uncommitted change.
         self.uncommitted_changes.push_front(changes);
+        let change_sets = self
+            .uncommitted_changes
+            .changes
+            .as_ref()
+            .map_or(0, |changes| changes.len());
+        sov_metrics::track_metrics(|tracker| {
+            tracker.submit(crate::metrics::PreferredSequencerUncommittedChangesMetrics {
+                change_sets,
+            });
+        });
         self.checkpoint = StateCheckpoint::new_with_uncommitted_changes(
             self.checkpoint.storage().clone(),
             &Rt::default().kernel(),

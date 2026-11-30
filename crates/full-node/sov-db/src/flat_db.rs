@@ -68,7 +68,7 @@ pub struct FlatStateDb {
     /// the statistics object with the open DB.
     live_db_statistics: Option<rocksdb::Options>,
     /// Values of [`Self::read_counters`] at the previous commit, for [`FlatStateReadsMetric`] deltas.
-    previous_read_counters: parking_lot::Mutex<Vec<u64>>,
+    previous_read_counters: Arc<parking_lot::Mutex<Vec<u64>>>,
 }
 
 impl FlatStateDb {
@@ -253,6 +253,15 @@ impl FlatStateDb {
                 self.db_cache.kernel_bypasses.load(Ordering::Relaxed),
             ),
         ];
+        {
+            use crate::historical_state::read_path_stats as rp;
+            counters.extend([
+                ("fresh_reads", rp::FRESH_READS.load(Ordering::Relaxed)),
+                ("fresh_read_ns", rp::FRESH_NANOS.load(Ordering::Relaxed)),
+                ("stale_reads", rp::STALE_READS.load(Ordering::Relaxed)),
+                ("stale_read_ns", rp::STALE_NANOS.load(Ordering::Relaxed)),
+            ]);
+        }
         #[cfg(feature = "cache-stats")]
         {
             let inner = self.db_cache.inner.read();
@@ -532,6 +541,8 @@ impl FlatStateDb {
         // rockbound requirement:  `store_committed_archival_version` has to be called before before writing `live_db_batch`.
         self.kernel.store_committed_archival_version(version);
         self.user.store_committed_archival_version(version);
+        crate::historical_state::read_path_stats::COMMITTED_VERSION
+            .store(version, Ordering::Relaxed);
 
         // Write live db batch.
         if is_commit {
