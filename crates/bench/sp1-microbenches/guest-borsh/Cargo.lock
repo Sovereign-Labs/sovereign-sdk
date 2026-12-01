@@ -603,7 +603,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2",
+ "sha2 0.10.9",
  "subtle",
  "zeroize",
 ]
@@ -1179,7 +1179,7 @@ dependencies = [
  "borsh",
  "bytes",
  "serde",
- "sha2",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1821,6 +1821,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.11.0"
+source = "git+https://github.com/sp1-patches/RustCrypto-hashes?tag=patch-sha2-0.11.0-sp1-6.2.0#8993e08b9f7c47cd4a056decbf85d2d7ab3fe77c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha3"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1941,7 +1951,7 @@ version = "0.3.0"
 dependencies = [
  "borsh",
  "derivative",
- "digest 0.10.7",
+ "digest 0.11.3",
  "hex",
  "serde",
  "serde_with",
@@ -1981,7 +1991,7 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "sov-rollup-interface",
  "sov-universal-wallet",
  "tracing",
@@ -1999,7 +2009,7 @@ dependencies = [
  "hex",
  "schemars 1.2.1",
  "serde",
- "sha2",
+ "sha2 0.11.0",
  "sov-rollup-interface",
  "sov-universal-wallet",
  "thiserror",
@@ -2015,13 +2025,13 @@ dependencies = [
  "bs58",
  "derivative",
  "derive_more",
- "digest 0.10.7",
+ "digest 0.11.3",
  "hex",
  "nearly-linear",
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "sov-metrics",
  "sov-modules-macros",
  "sov-rollup-interface",
@@ -2064,7 +2074,7 @@ dependencies = [
  "borsh",
  "bytes",
  "derive_more",
- "digest 0.10.7",
+ "digest 0.11.3",
  "hex",
  "schemars 1.2.1",
  "serde",
@@ -2108,7 +2118,7 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "sov-universal-wallet-macros",
  "thiserror",
 ]
@@ -2161,7 +2171,7 @@ dependencies = [
  "lazy_static",
  "num-bigint 0.4.6",
  "serde",
- "sha2",
+ "sha2 0.10.9",
  "slop-algebra",
  "slop-bn254",
  "slop-challenger",
@@ -2185,7 +2195,7 @@ dependencies = [
  "lazy_static",
  "libm",
  "rand 0.8.6",
- "sha2",
+ "sha2 0.10.9",
  "sp1-lib",
  "sp1-primitives",
 ]
