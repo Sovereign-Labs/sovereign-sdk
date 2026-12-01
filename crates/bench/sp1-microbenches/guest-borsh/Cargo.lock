@@ -1185,7 +1185,7 @@ dependencies = [
 [[package]]
 name = "nomt-core"
 version = "1.0.5"
-source = "git+https://github.com/thrumdev/nomt.git?rev=0224973ee7579da410fe73169d3cf00ea422909c#0224973ee7579da410fe73169d3cf00ea422909c"
+source = "git+https://github.com/thrumdev/nomt.git?rev=2684b482f1d90d271fbd5dbb078bcb0f927a4435#2684b482e7579da410fe73169d3cf00ea422909c"
 dependencies = [
  "arrayvec",
  "bitvec",
