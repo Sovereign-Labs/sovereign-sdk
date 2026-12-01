@@ -22,8 +22,6 @@ use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_rollup_interface::stf::BlobSenderStatus;
 use sov_shutdown::PrimaryShutdownController;
 use sov_state::Storage;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
@@ -33,7 +31,6 @@ where
     S: Spec,
     Rt: Runtime<S>,
 {
-    pub(crate) channel_size: Arc<AtomicU32>,
     pub(crate) message_sender: mpsc::Sender<Message<S, Rt>>,
     pub(crate) primary_shutdown: PrimaryShutdownController,
 }
@@ -280,7 +277,6 @@ where
     }
 
     async fn send(&self, message: Message<S, Rt>) -> Result<(), SequencerStateUpdatorError> {
-        self.channel_size.fetch_add(1, Ordering::Relaxed);
         if self.message_sender.send(message).await.is_err() {
             if self.primary_shutdown.is_triggered() {
                 info!("SynchronizedSequencerState(send) task exited, this is ok since the sequencer is shutting down.");
