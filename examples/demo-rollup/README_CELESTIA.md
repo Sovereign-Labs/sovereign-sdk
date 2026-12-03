@@ -299,7 +299,7 @@ Adding the following transaction to batch:
     "max_priority_fee_bips": 0,
     "max_fee": "100000000",
     "gas_limit": null,
-    "chain_hash_fragment": "5736730048957844729"
+    "chain_hash_fragment": "13681040833160101775"
   }
 }
 ```

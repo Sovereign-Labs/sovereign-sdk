@@ -39,7 +39,7 @@ describe("Schema", () => {
   describe("metadataHash", () => {
     it("should restore the metadata hash successfully", () => {
       const expected =
-        "0c01975266d56793a65d6482701109c352bd481f550169039016ad9b0c0a6d7b";
+        "44cf679c5a4512b2dbc71528a05344310260e09447e49f7522dfb9d08cf25199";
       const actual = bytesToHex(schema.metadataHash);
 
       expect(actual).toEqual(expected);
