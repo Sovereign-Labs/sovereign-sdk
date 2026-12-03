@@ -6,6 +6,9 @@
 //! General utilities used throughout the codebase are available inside the `common` module.
 
 #![deny(missing_docs)]
+// `deny` rather than `forbid`, so that the few modules which need `unsafe` can opt back in with
+// an explicit, documented `#[allow(unsafe_code)]`.
+#![deny(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
 mod batch;
