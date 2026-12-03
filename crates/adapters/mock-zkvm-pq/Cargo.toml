@@ -1,0 +1,47 @@
+[package]
+name = "sov-mock-zkvm-pq"
+description = "Mock zkVM implementation with ML-DSA (post-quantum) signatures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+borsh = { workspace = true }
+bincode = { workspace = true }
+serde = { workspace = true }
+sov-rollup-interface = { workspace = true }
+sov-universal-wallet = { workspace = true }
+
+hex = { workspace = true }
+ml-dsa = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+schemars = { workspace = true }
+arbitrary = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+sov-mock-zkvm-pq = { path = ".", features = ["native", "arbitrary"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default = []
+native = [
+    "rand",
+    "sov-mock-zkvm-pq/native",
+    "sov-rollup-interface/native",
+]
+arbitrary = [
+    "dep:arbitrary",
+    "sov-mock-zkvm-pq/arbitrary",
+    "sov-rollup-interface/arbitrary",
+]

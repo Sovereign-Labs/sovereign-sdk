@@ -38,6 +38,10 @@ mod mock_rollup;
 #[cfg(feature = "mock_da")]
 pub use mock_rollup::*;
 #[cfg(feature = "mock_da")]
+mod mock_pq_rollup;
+#[cfg(feature = "mock_da")]
+pub use mock_pq_rollup::*;
+#[cfg(feature = "mock_da")]
 mod mock_sp1_rollup;
 #[cfg(feature = "mock_da")]
 mod sp1_helper;
@@ -67,6 +71,9 @@ pub enum SupportedZkVm {
     Mock,
     /// The SP1 zkVM.
     Sp1,
+    /// The mock zkVM from `sov-mock-zkvm-pq`, with ML-DSA-65 (post-quantum) transaction
+    /// signatures. Only available with the mock DA layer.
+    MockPq,
 }
 
 /// The rollup stores its data in the namespace b"sov-test" on Celestia

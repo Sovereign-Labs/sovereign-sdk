@@ -13,6 +13,7 @@
 //! light client with `cargo run --bin light-client -- --zk-vm sp1`.
 
 mod mock;
+mod mock_pq;
 mod sp1;
 
 use std::path::PathBuf;
@@ -55,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
         }
         SupportedZkVm::Mock => mock::verify_latest_aggregated_proof(node_url).await?,
+        SupportedZkVm::MockPq => mock_pq::verify_latest_aggregated_proof(node_url).await?,
     }
 
     Ok(())

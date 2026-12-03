@@ -6,6 +6,7 @@
 - sov-universal-wallet-macro-helpers
 - sov-mock-da
 - sov-mock-zkvm
+- sov-mock-zkvm-pq
 - sov-rest-utils
 - sov-db
 - sov-rollup-full-node-interface
@@ -61,3 +62,4 @@
 - sov-celestia-adapter
 - sov-mock-da
 - sov-mock-zkvm
+- sov-mock-zkvm-pq
