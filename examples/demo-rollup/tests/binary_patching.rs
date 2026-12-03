@@ -8,12 +8,19 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context};
 use serde_json::{json, Value};
 use sov_chain_config_patcher::{build_bundle, PatchOptions};
+use sov_demo_rollup::MockSp1RollupSpec;
+use sov_modules_api::execution_mode::Native;
+use sov_modules_api::{Spec, Storage};
+use sov_node_client::NodeClient;
+use sov_rollup_interface::zk::ZkLightClient;
+use sov_sp1_adapter::light_client::Sp1LightClient;
 use tokio::process::{Child, Command};
 use tokio::time::{timeout, Instant};
 
 const PATCHED_CHAIN_ID: u64 = 4_321_001;
 const PATCHED_CHAIN_NAME: &str = "PatchedDemoChain";
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(90);
+const PROOF_TIMEOUT: Duration = Duration::from_secs(180);
 const SP1_ENABLED: bool = cfg!(all(not(skip_guest_build), debug_assertions));
 const TEST_SP1_INNER_ELF_ENV: &str = "SOV_TEST_SP1_GUEST_MOCK_ELF";
 const TEST_SP1_OUTER_ELF_ENV: &str = "SOV_TEST_SP1_GUEST_AGGREGATION_MOCK_ELF";
@@ -194,6 +201,7 @@ async fn patched_node_and_cli_use_the_new_chain_identity() -> anyhow::Result<()>
             &patch_manifest,
             temp.path(),
             &manifest_dir,
+            workspace_dir,
             &genesis_dir,
         )
         .await?;
@@ -233,8 +241,13 @@ async fn verify_sp1_bundle(
     patch_manifest: &sov_chain_config_patcher::PatchManifest,
     temp: &Path,
     manifest_dir: &Path,
+    workspace_dir: &Path,
     genesis_dir: &Path,
 ) -> anyhow::Result<()> {
+    // The SP1 verifier only accepts mock proofs when the prover backend is `mock`. Nextest runs
+    // each test in its own process, so this cannot leak into other tests.
+    std::env::set_var("SP1_PROVER", "mock");
+
     let sp1_temp = temp.join("sp1-node");
     fs::create_dir(&sp1_temp)?;
     let config_path = sp1_temp.join("rollup.toml");
@@ -318,7 +331,41 @@ async fn verify_sp1_bundle(
             "SP1 outer commitment override disagrees with patch manifest"
         );
         ensure!(!sp1.outer_patched, "SP1 outer ELF should not be patched");
-        Ok(())
+
+        // Everything above only inspects artifacts. Prove a slot containing a transaction signed
+        // for the patched identity: the native node and the patched guest must agree on it, or
+        // no proof covering that slot can be produced.
+        submit_transaction_with_patched_cli(
+            &bundle_dir.join("native/sov-cli"),
+            &base_url,
+            &sp1_temp,
+            workspace_dir,
+        )
+        .await?;
+        let tx = wait_for_json(
+            &client,
+            &format!("{base_url}/ledger/txs/0"),
+            &mut child,
+            |_| true,
+        )
+        .await?;
+        let batch_number = tx["batch_number"]
+            .as_u64()
+            .context("ledger transaction has no batch number")?;
+        let batch = wait_for_json(
+            &client,
+            &format!("{base_url}/ledger/batches/{batch_number}"),
+            &mut child,
+            |_| true,
+        )
+        .await?;
+        let tx_slot = batch["slot_number"]
+            .as_u64()
+            .context("ledger batch has no slot number")?;
+        wait_for_verified_proof_covering(
+            &client, &base_url, &inner_elf, &outer_elf, tx_slot, &mut child,
+        )
+        .await
     }
     .await;
 
@@ -328,6 +375,62 @@ async fn verify_sp1_bundle(
         return Err(error.context(format!("patched SP1 rollup log:\n{logs}")));
     }
     Ok(())
+}
+
+/// Waits until the node serves an aggregated proof that verifies against the bundle's guests and
+/// covers `slot`, a slot number as reported by the ledger API.
+async fn wait_for_verified_proof_covering(
+    client: &reqwest::Client,
+    base_url: &str,
+    inner_elf: &Path,
+    outer_elf: &Path,
+    slot: u64,
+    child: &mut Child,
+) -> anyhow::Result<()> {
+    type RollupSpec = MockSp1RollupSpec<Native>;
+    type Address = <RollupSpec as Spec>::Address;
+    type Da = <RollupSpec as Spec>::Da;
+    type Root = <<RollupSpec as Spec>::Storage as Storage>::Root;
+
+    // The light client trusts the commitments of the *patched* guests, so a proof it accepts
+    // was produced by executing them.
+    let light_client = Sp1LightClient::new(inner_elf, outer_elf).await?;
+    let node = NodeClient::new_unchecked(base_url);
+    let deadline = Instant::now() + PROOF_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("patched SP1 demo-rollup exited before proving slot {slot}: {status}");
+        }
+        // The node has no aggregated proof until the prover has worked through the first slots,
+        // so a failed fetch only means "not yet"; keep it for the timeout diagnostic.
+        let status = match node.fetch_latest_aggregated_proof().await {
+            Ok(proof) => {
+                let public_data =
+                    light_client.verify_aggregated_proof::<Address, Da, Root>(proof)?;
+                // The proof's own slot numbers are not in the ledger API's numbering, so resolve
+                // its final slot through the ledger by hash.
+                let proven_slot = wait_for_json(
+                    client,
+                    &format!("{base_url}/ledger/slots/{}", public_data.final_slot_hash),
+                    child,
+                    |_| true,
+                )
+                .await?;
+                let proven_slot = proven_slot["number"]
+                    .as_u64()
+                    .context("ledger slot has no number")?;
+                if proven_slot >= slot {
+                    return Ok(());
+                }
+                format!("latest aggregated proof only covers up to slot {proven_slot}")
+            }
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for an aggregated proof covering slot {slot}: {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn strip_debug_info(source: &Path, destination: &Path) -> anyhow::Result<()> {
@@ -474,9 +577,12 @@ fn spawn_rollup(
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true);
     if let Some((inner, outer)) = sp1_elfs {
+        // The SP1 node proves with its guests; the mock backend still executes them.
         command
             .env(TEST_SP1_INNER_ELF_ENV, inner)
-            .env(TEST_SP1_OUTER_ELF_ENV, outer);
+            .env(TEST_SP1_OUTER_ELF_ENV, outer)
+            .env("SOV_PROVER_MODE", "prove")
+            .env("SP1_PROVER", "mock");
     }
     if override_code_commitments {
         command.arg("--override-code-commitments");
