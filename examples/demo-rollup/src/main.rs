@@ -152,6 +152,21 @@ async fn run() -> anyhow::Result<()> {
             rollup.run().await
         }
         #[cfg(feature = "mock_da")]
+        (SupportedDaLayer::Mock, SupportedZkVm::MockPq) => {
+            let rollup = new_rollup_with_mock_pq_da(
+                &GenesisPaths::from_dir(&args.genesis_config_dir),
+                rollup_config_path,
+                prover_config,
+                start_at_rollup_height,
+                stop_at_rollup_height,
+                args.override_code_commitments,
+                args.start_fresh_outer_proof_on_resync,
+            )
+            .await
+            .context("Failed to initialize MockPq MockDa rollup")?;
+            rollup.run().await
+        }
+        #[cfg(feature = "mock_da")]
         (SupportedDaLayer::ExternalMock, SupportedZkVm::Mock) => {
             let rollup = new_rollup_with_external_mock_da(
                 &GenesisPaths::from_dir(&args.genesis_config_dir),
@@ -199,8 +214,9 @@ async fn run() -> anyhow::Result<()> {
         (da, zk) => {
             anyhow::bail!(
                 "da_layer={da:?} + zk_vm={zk:?} is not available in this build. \
-                 Celestia runs only with `--zk-vm mock`; mock / external-mock need the \
-                 `mock_da` feature, and celestia needs the `celestia_da` feature.",
+                 Celestia runs only with `--zk-vm mock`; `--zk-vm mock-pq` runs only with \
+                 `--da-layer mock`; mock / external-mock need the `mock_da` feature, and \
+                 celestia needs the `celestia_da` feature.",
             );
         }
     }
@@ -374,6 +390,48 @@ async fn new_rollup_with_mock_da(
     })?;
 
     let mock_rollup = sov_demo_rollup::MockDemoRollup::<Native>::default();
+    mock_rollup
+        .create_new_rollup(
+            rt_genesis_paths,
+            rollup_config,
+            prover_config,
+            start_at_rollup_height,
+            stop_at_rollup_height,
+            None,
+            start_fresh_outer_proof_on_resync,
+        )
+        .await
+}
+
+#[cfg(feature = "mock_da")]
+async fn new_rollup_with_mock_pq_da(
+    rt_genesis_paths: &GenesisPaths,
+    rollup_config_path: &str,
+    prover_config: RollupProverConfig,
+    start_at_rollup_height: Option<RollupHeight>,
+    stop_at_rollup_height: Option<RollupHeight>,
+    override_code_commitments: bool,
+    start_fresh_outer_proof_on_resync: bool,
+) -> anyhow::Result<Rollup<sov_demo_rollup::MockPqDemoRollup<Native>, Native>> {
+    debug!(
+        config_path = rollup_config_path,
+        "Starting post-quantum rollup on mock DA"
+    );
+
+    apply_code_commitments_override::<sov_demo_rollup::MockPqDemoRollup<Native>>(
+        rt_genesis_paths,
+        override_code_commitments,
+    )
+    .await?;
+
+    let rollup_config: RollupConfig<
+        MultiAddressEvmSolana,
+        sov_mock_da::storable::StorableMockDaService,
+    > = from_toml_path(rollup_config_path).with_context(|| {
+        format!("Failed to read rollup configuration from {rollup_config_path}")
+    })?;
+
+    let mock_rollup = sov_demo_rollup::MockPqDemoRollup::<Native>::default();
     mock_rollup
         .create_new_rollup(
             rt_genesis_paths,
