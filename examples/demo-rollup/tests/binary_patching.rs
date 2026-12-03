@@ -294,6 +294,19 @@ async fn verify_sp1_bundle(
             inner_artifact.sha256_before != inner_artifact.sha256_after,
             "SP1 inner ELF hash did not change"
         );
+        // A changed ELF hash alone would not catch the record ending up outside the segments the
+        // SP1 verifying key commits to, so compare the commitments themselves.
+        let original_inner_elf = fs::read(&inner_artifact.input)?;
+        // SP1 setup starts its own Tokio runtime, so it cannot run on an async worker thread.
+        let original_inner_commitment = tokio::task::spawn_blocking(move || {
+            sov_sp1_adapter::host::code_commitment_from_elf(&original_inner_elf)
+        })
+        .await
+        .context("SP1 commitment task panicked")??;
+        ensure!(
+            original_inner_commitment.0 != sp1.inner_code_commitment.words,
+            "patching the chain config did not change the SP1 inner code commitment"
+        );
         let chain_state: Value =
             serde_json::from_slice(&fs::read(genesis_dir.join("chain_state.json"))?)?;
         ensure!(

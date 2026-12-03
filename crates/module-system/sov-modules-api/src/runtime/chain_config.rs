@@ -1,4 +1,13 @@
 //! Lazily loaded chain configuration embedded in native and SP1 guest binaries.
+//!
+//! This module is exempt from the crate-wide `unsafe_code` denial for two reasons, both inherent
+//! to making the record patchable after linking (see `sov-chain-config-patcher`):
+//! - the record is placed in a dedicated binary section (`link_section`) so the patcher can
+//!   locate it, and
+//! - it is loaded with a volatile read, so the compiler cannot fold the build-time bytes into
+//!   the code.
+
+#![allow(unsafe_code)]
 
 use std::sync::{LazyLock, OnceLock};
 
@@ -97,9 +106,9 @@ pub fn chain_hash_overrides() -> &'static [ChainHashOverride] {
 /// Constructs the current chain hash from an immutable Borsh-encoded runtime template and the
 /// dynamically embedded chain data.
 ///
-/// This recomputes the hash on every call; runtimes should cache the result through
-/// [`LazyChainHash`] rather than calling this from a hot path such as `Runtime::chain_hash()`.
-pub fn construct_chain_hash(template_borsh: &[u8]) -> [u8; 32] {
+/// This recomputes the hash on every call, so it is only reachable through the memoizing
+/// [`LazyChainHash`]. Panics if the template is not valid Borsh or the hash cannot be derived.
+fn construct_chain_hash(template_borsh: &[u8]) -> [u8; 32] {
     let template = ChainHashTemplate::from_borsh_bytes(template_borsh)
         .expect("invalid generated chain-hash template");
     template
@@ -136,6 +145,12 @@ impl LazyChainHash {
     }
 
     /// Returns the chain hash, constructing it on first use.
+    ///
+    /// # Panics
+    ///
+    /// Panics on first use if the template is not a valid Borsh-encoded chain-hash template, or
+    /// if the embedded chain configuration record is malformed. Neither can happen with the
+    /// macro-generated template and a record written by the build or by the patcher.
     pub fn get(&self) -> [u8; 32] {
         *self
             .hash
