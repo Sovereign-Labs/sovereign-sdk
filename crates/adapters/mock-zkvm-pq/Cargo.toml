@@ -30,7 +30,7 @@ rand = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-sov-mock-zkvm-pq = { path = ".", features = ["native"] }
+sov-mock-zkvm-pq = { path = ".", features = ["native", "arbitrary"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
