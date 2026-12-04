@@ -1707,6 +1707,7 @@ fn test_reregister_original_da_after_slashing_does_not_receive_retired_refund() 
     runner.__apply_to_state(move |state| {
         TestSequencerRegistry::default().slash_sequencer(&da_c, state);
     });
+    runner.advance_slots(config_value!("DEFERRED_SLOTS_COUNT") + 1);
     runner.execute(register_sequencer(&additional_sequencer, da_a));
 
     runner.__apply_to_state(move |state| {
@@ -1728,6 +1729,56 @@ fn test_reregister_original_da_after_slashing_does_not_receive_retired_refund() 
         };
         assert_eq!(sequencer, da_b);
         assert_eq!(reg.is_sender_known(&da_a, state).unwrap(), before);
+    });
+}
+
+/// Blobs a retired DA address posted before its rotation can still be settled for up to
+/// `DEFERRED_SLOTS_COUNT` slots, and their refunds go to whoever is registered at that address.
+/// So the address cannot be registered again before then, even once its successor is slashed.
+#[test]
+fn test_retired_da_address_is_not_reusable_before_deferred_blobs_settle() {
+    let (
+        TestRoles {
+            additional_sequencer,
+            admin,
+            ..
+        },
+        mut runner,
+    ) = setup();
+
+    let da_a: MockAddress = NON_DEFAULT_SEQUENCER_DA_ADDRESS.into();
+    let da_b: MockAddress = ANOTHER_SEQUENCER_DA_ADDRESS.into();
+
+    runner.execute(register_sequencer(&additional_sequencer, da_a));
+    runner.execute(rotate_da_address(&additional_sequencer, da_a, da_b));
+    runner.__apply_to_state(move |state| {
+        TestSequencerRegistry::default().slash_sequencer(&da_b, state);
+    });
+
+    runner.execute_transaction(TransactionTestCase {
+        input: register_sequencer(&admin, da_a),
+        assert: Box::new(move |result, _state| match &result.tx_receipt {
+            TxEffect::Reverted(reason) => assert!(
+                reason.reason.to_string().contains(&format!(
+                    "Retired DA address {da_a} cannot be registered before visible slot"
+                )),
+                "Unexpected revert reason: {}",
+                reason.reason
+            ),
+            unexpected => panic!("Expected transaction to revert, but got: {unexpected:?}"),
+        }),
+    });
+
+    runner.advance_slots(config_value!("DEFERRED_SLOTS_COUNT") + 1);
+    runner.execute(register_sequencer(&admin, da_a));
+    runner.query_visible_state(|state| {
+        assert_eq!(
+            TestSequencerRegistry::default()
+                .is_sender_known(&da_a, state)
+                .map(|known| known.address),
+            Ok(admin.address()),
+            "The retired address must be registrable once its deferred blobs are settled"
+        );
     });
 }
 

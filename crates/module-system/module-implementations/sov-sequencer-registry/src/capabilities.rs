@@ -22,7 +22,7 @@ impl<S: Spec> SequencerRegistry<S> {
     /// Preferred blobs stored before the rotation were posted by the retired address and must
     /// be dropped by the caller.
     pub fn take_preferred_da_address_rotated<
-        Accessor: StateReader<User, Error = Infallible> + StateWriter<User, Error = Infallible>,
+        Accessor: StateReader<Kernel, Error = Infallible> + StateWriter<Kernel, Error = Infallible>,
     >(
         &mut self,
         state: &mut Accessor,
@@ -225,20 +225,17 @@ impl<S: Spec> SequencerRegistry<S> {
         state: &mut impl StateReader<Kernel, Error = E>,
     ) -> Result<Option<<S::Da as DaSpec>::Address>, E> {
         let Some(current) = self
-            .current_da_address_by_sequencer
-            .get(&retired.sequencer, state)?
+            .current_da_address_by_registration
+            .get(&retired.registration_id, state)?
         else {
             return Ok(None);
         };
-        if current.registration_id != retired.registration_id {
-            return Ok(None);
-        }
 
         Ok(self
             .known_sequencers
-            .get(&current.current_da_address, state)?
+            .get(&current, state)?
             .is_some_and(|known| known.address == retired.sequencer)
-            .then_some(current.current_da_address))
+            .then_some(current))
     }
 }
 

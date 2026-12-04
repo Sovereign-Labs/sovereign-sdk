@@ -58,11 +58,10 @@ fn registration_before_activation_is_tracked_on_first_rotation() {
     runner.query_visible_state(|state| {
         assert_eq!(state.rollup_height_to_access().get(), 2);
         assert_eq!(reg.registration_id_counter.get(state).unwrap(), None);
-        assert!(reg
-            .current_da_address_by_sequencer
-            .get(&user.address(), state)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            reg.registration_id_by_da_address.get(&da, state).unwrap(),
+            None
+        );
     });
 
     assert!(execute(
@@ -78,13 +77,18 @@ fn registration_before_activation_is_tracked_on_first_rotation() {
     runner.query_visible_state(|state| {
         assert_eq!(state.rollup_height_to_access().get(), 3);
         assert_eq!(reg.registration_id_counter.get(state).unwrap(), Some(1));
-        let current = reg
-            .current_da_address_by_sequencer
-            .get(&user.address(), state)
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.registration_id, 1);
-        assert_eq!(current.current_da_address, rotated);
+        assert_eq!(
+            reg.registration_id_by_da_address
+                .get(&rotated, state)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            reg.current_da_address_by_registration
+                .get(&1, state)
+                .unwrap(),
+            Some(rotated)
+        );
         assert_eq!(
             reg.known_sequencers
                 .get(&rotated, state)
@@ -98,6 +102,46 @@ fn registration_before_activation_is_tracked_on_first_rotation() {
                 .unwrap()
                 .map(|retired| retired.registration_id),
             Some(1)
+        );
+    });
+}
+
+/// The registry cannot tell that an owner already has a registration from before activation, so
+/// the owner can register another DA address after activation. Both registrations must stay
+/// rotatable.
+#[test]
+fn registration_before_activation_stays_rotatable_after_owner_registers_again() {
+    let (_, user, mut runner) = setup(3);
+    let legacy = MockAddress::new([11; 32]);
+    let registered_after_activation = MockAddress::new([12; 32]);
+    let rotated = MockAddress::new([13; 32]);
+    register(&mut runner, &user, legacy);
+    runner.advance_slots(1);
+    register(&mut runner, &user, registered_after_activation);
+
+    assert!(execute(
+        &mut runner,
+        &user,
+        Message::UpdateDaAddress {
+            old_da_address: legacy,
+            new_da_address: rotated
+        }
+    )
+    .is_successful());
+
+    runner.query_visible_state(|state| {
+        let reg = SequencerRegistry::<S>::default();
+        let owner_of = |da: &MockAddress, state: &mut _| {
+            reg.known_sequencers
+                .get(da, state)
+                .unwrap()
+                .map(|known| known.address)
+        };
+        assert_eq!(owner_of(&legacy, state), None);
+        assert_eq!(owner_of(&rotated, state), Some(user.address()));
+        assert_eq!(
+            owner_of(&registered_after_activation, state),
+            Some(user.address())
         );
     });
 }
@@ -150,12 +194,10 @@ fn genesis_activation_tracks_initial_sequencer() {
         let reg = SequencerRegistry::<S>::default();
         assert_eq!(reg.registration_id_counter.get(state).unwrap(), Some(1));
         assert_eq!(
-            reg.current_da_address_by_sequencer
-                .get(&preferred.user_info.address(), state)
-                .unwrap()
-                .unwrap()
-                .registration_id,
-            1
+            reg.registration_id_by_da_address
+                .get(&preferred.da_address, state)
+                .unwrap(),
+            Some(1)
         );
     });
 }
@@ -192,11 +234,12 @@ fn exhausted_registration_ids_revert_without_locking_stake() {
                 Some(u64::MAX)
             );
             assert!(reg.known_sequencers.get(&da, state).unwrap().is_none());
-            assert!(reg
-                .current_da_address_by_sequencer
-                .get(&owner, state)
-                .unwrap()
-                .is_none());
+            assert_eq!(
+                reg.registration_count_by_sequencer
+                    .get(&owner, state)
+                    .unwrap(),
+                None
+            );
             assert_eq!(
                 TestRunner::<RT, S>::bank_gas_balance(&owner, state),
                 balance.checked_sub(result.gas_value_used)
@@ -212,11 +255,10 @@ fn registration_id_is_not_reused_after_slashing() {
     register(&mut runner, &user, da);
     let reg = SequencerRegistry::<S>::default();
     let previous_id = runner.query_visible_state(|state| {
-        reg.current_da_address_by_sequencer
-            .get(&user.address(), state)
+        reg.registration_id_by_da_address
+            .get(&da, state)
             .unwrap()
             .unwrap()
-            .registration_id
     });
     runner.__apply_to_state(|state| {
         let mut reg = SequencerRegistry::<S>::default();
@@ -228,12 +270,10 @@ fn registration_id_is_not_reused_after_slashing() {
     });
     register(&mut runner, &user, da);
     runner.query_visible_state(|state| {
-        let current = reg
-            .current_da_address_by_sequencer
-            .get(&user.address(), state)
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.registration_id, previous_id + 1);
+        assert_eq!(
+            reg.registration_id_by_da_address.get(&da, state).unwrap(),
+            Some(previous_id + 1)
+        );
     });
 }
 

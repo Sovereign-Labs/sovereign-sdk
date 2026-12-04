@@ -4,12 +4,13 @@ use sov_modules_api::macros::{config_value, serialize, UniversalWallet};
 use sov_modules_api::registration_lib::RegistrationError;
 use sov_modules_api::{
     Context, DaSpec, EventEmitter, ModuleInfo, Spec, StateReader, StateWriter, TxState,
+    VersionReader,
 };
 use sov_state::{Kernel, User};
 
 use crate::{
-    gas_coins, BalanceState, CurrentDaAddress, CustomError, Event, KnownSequencer,
-    PendingDaAddressUpdate, RetiredDaAddress, SequencerRegistry, SequencerRegistryError,
+    gas_coins, BalanceState, CustomError, Event, KnownSequencer, PendingDaAddressUpdate,
+    RetiredDaAddress, SequencerRegistry, SequencerRegistryError,
 };
 
 /// This enumeration represents the available call messages for interacting with
@@ -98,7 +99,7 @@ impl<S: Spec> SequencerRegistry<S> {
         }
         if Self::rotation_enabled(state) {
             self.ensure_not_pending_da_address(da_address, state)?;
-            self.ensure_sequencer_has_no_current_da_address(&address, state)?;
+            self.ensure_sequencer_has_no_registration(&address, state)?;
             self.ensure_retired_da_address_available(da_address, state)?;
         }
 
@@ -135,15 +136,7 @@ impl<S: Spec> SequencerRegistry<S> {
         self.known_sequencers
             .set(da_address, &new_sequencer, state)?;
         if Self::rotation_enabled(state) {
-            let registration_id = self.next_registration_id(state)?;
-            self.current_da_address_by_sequencer.set(
-                &address,
-                &CurrentDaAddress {
-                    registration_id,
-                    current_da_address: *da_address,
-                },
-                state,
-            )?;
+            self.track_registration(&address, da_address, state)?;
         }
 
         self.emit_event(
@@ -285,7 +278,7 @@ impl<S: Spec> SequencerRegistry<S> {
         }
         self.known_sequencers.delete(da_address, state)?;
         if rotation_enabled {
-            self.clear_current_da_address(&existing_sequencer.address, da_address, state)?;
+            self.untrack_registration(&existing_sequencer.address, da_address, state)?;
         }
         self.bank
             .transfer_from(
@@ -338,17 +331,6 @@ impl<S: Spec> SequencerRegistry<S> {
 
         let existing_sequencer =
             self.get_owned_sequencer(old_da_address, context.sender(), state)?;
-        let current = self
-            .current_da_address_by_sequencer
-            .get(&existing_sequencer.address, state)?;
-        if current
-            .as_ref()
-            .is_some_and(|current| current.current_da_address != *old_da_address)
-        {
-            return Err(RegistrationError::Custom(CustomError::NotCurrentDaAddress(
-                *old_da_address,
-            )));
-        }
 
         if let Some(conflict) = self.known_sequencers.get(new_da_address, state)? {
             return Err(RegistrationError::AlreadyRegistered(conflict.address));
@@ -366,16 +348,12 @@ impl<S: Spec> SequencerRegistry<S> {
 
         // Registrations that predate activation are not tracked yet. Start tracking at the
         // address being rotated so `apply_da_rotation` has a registration ID to carry over.
-        if current.is_none() {
-            let registration_id = self.next_registration_id(state)?;
-            self.current_da_address_by_sequencer.set(
-                &existing_sequencer.address,
-                &CurrentDaAddress {
-                    registration_id,
-                    current_da_address: *old_da_address,
-                },
-                state,
-            )?;
+        if self
+            .registration_id_by_da_address
+            .get(old_da_address, state)?
+            .is_none()
+        {
+            self.track_registration(&existing_sequencer.address, old_da_address, state)?;
         }
 
         // The producing DA's bond is reserved for the whole batch, so the move is deferred to
@@ -418,29 +396,30 @@ impl<S: Spec> SequencerRegistry<S> {
         Accessor: StateReader<Kernel, Error = E>
             + StateWriter<Kernel, Error = E>
             + StateReader<User, Error = E>
-            + StateWriter<User, Error = E>,
+            + StateWriter<User, Error = E>
+            + VersionReader,
     {
         self.known_sequencers.delete(old_da_address, state)?;
         self.known_sequencers
             .set(new_da_address, existing_sequencer, state)?;
         let registration_id = self
-            .current_da_address_by_sequencer
-            .get(&existing_sequencer.address, state)?
-            .expect("Rotating sequencer must have a registration ID")
-            .registration_id;
+            .registration_id_by_da_address
+            .remove(old_da_address, state)?
+            .expect("Rotating sequencer must have a registration ID");
+        self.registration_id_by_da_address
+            .set(new_da_address, &registration_id, state)?;
+        self.current_da_address_by_registration
+            .set(&registration_id, new_da_address, state)?;
+        // Blobs from the old address are settled within `DEFERRED_SLOTS_COUNT` slots, the same
+        // bound `initiate_withdrawal` waits for.
         self.retired_da_addresses.set(
             old_da_address,
             &RetiredDaAddress {
                 sequencer: existing_sequencer.address,
                 registration_id,
-            },
-            state,
-        )?;
-        self.current_da_address_by_sequencer.set(
-            &existing_sequencer.address,
-            &CurrentDaAddress {
-                registration_id,
-                current_da_address: *new_da_address,
+                reusable_at: state
+                    .current_visible_slot_number()
+                    .advance(config_value!("DEFERRED_SLOTS_COUNT") + 1),
             },
             state,
         )?;
@@ -453,8 +432,29 @@ impl<S: Spec> SequencerRegistry<S> {
         Ok(())
     }
 
-    /// Forgets `sequencer`'s tracked DA address if it is `da_address`.
-    pub(crate) fn clear_current_da_address<E, Accessor>(
+    /// Allocates a registration ID for `da_address`, which `sequencer` owns.
+    fn track_registration<ST: TxState<S>>(
+        &mut self,
+        sequencer: &S::Address,
+        da_address: &<S::Da as DaSpec>::Address,
+        state: &mut ST,
+    ) -> Result<(), SequencerRegistryError<S, ST>> {
+        let registration_id = self.next_registration_id(state)?;
+        self.registration_id_by_da_address
+            .set(da_address, &registration_id, state)?;
+        self.current_da_address_by_registration
+            .set(&registration_id, da_address, state)?;
+        let count = self
+            .registration_count_by_sequencer
+            .get(sequencer, state)?
+            .unwrap_or(0);
+        self.registration_count_by_sequencer
+            .set(sequencer, &(count + 1), state)?;
+        Ok(())
+    }
+
+    /// Forgets the registration ID of `da_address`, which `sequencer` owned, if it has one.
+    pub(crate) fn untrack_registration<E, Accessor>(
         &mut self,
         sequencer: &S::Address,
         da_address: &<S::Da as DaSpec>::Address,
@@ -463,13 +463,24 @@ impl<S: Spec> SequencerRegistry<S> {
     where
         Accessor: StateReader<Kernel, Error = E> + StateWriter<Kernel, Error = E>,
     {
-        if self
-            .current_da_address_by_sequencer
+        let Some(registration_id) = self
+            .registration_id_by_da_address
+            .remove(da_address, state)?
+        else {
+            return Ok(());
+        };
+        self.current_da_address_by_registration
+            .delete(&registration_id, state)?;
+        let count = self
+            .registration_count_by_sequencer
             .get(sequencer, state)?
-            .is_some_and(|current| &current.current_da_address == da_address)
-        {
-            self.current_da_address_by_sequencer
+            .expect("A tracked registration is counted for its owner");
+        if count == 1 {
+            self.registration_count_by_sequencer
                 .delete(sequencer, state)?;
+        } else {
+            self.registration_count_by_sequencer
+                .set(sequencer, &(count - 1), state)?;
         }
 
         Ok(())
@@ -484,19 +495,27 @@ impl<S: Spec> SequencerRegistry<S> {
             if self.active_successor(&retired, state)?.is_some() {
                 return Err(RegistrationError::AlreadyRegistered(retired.sequencer));
             }
+            if retired.reusable_at > state.current_visible_slot_number() {
+                return Err(RegistrationError::Custom(
+                    CustomError::RetiredDaAddressNotReusableYet {
+                        da_address: *da_address,
+                        reusable_at: retired.reusable_at,
+                    },
+                ));
+            }
             self.retired_da_addresses.delete(da_address, state)?;
         }
 
         Ok(())
     }
 
-    fn ensure_sequencer_has_no_current_da_address<ST: TxState<S>>(
+    fn ensure_sequencer_has_no_registration<ST: TxState<S>>(
         &self,
         sequencer: &S::Address,
         state: &mut ST,
     ) -> Result<(), SequencerRegistryError<S, ST>> {
         if self
-            .current_da_address_by_sequencer
+            .registration_count_by_sequencer
             .get(sequencer, state)?
             .is_some()
         {

@@ -1120,3 +1120,57 @@ fn preferred_blob_stored_before_da_rotation_is_not_executed_after_it() {
         "A blob stored from the retired DA address must not execute after the rotation"
     );
 }
+
+/// The user state root must change only when a rollup block is created. Dropping the blobs a
+/// rotated-away preferred DA address stored ahead of sequence happens during blob selection, so
+/// it must not touch user state. Otherwise the node's user root changes in a slot with no rollup
+/// block, and the preferred sequencer's user root consistency check against the node fails.
+#[test]
+fn empty_slot_after_preferred_da_rotation_does_not_change_user_state() {
+    use sov_state::{ProvableNamespace, StateRoot};
+
+    let (
+        TestData {
+            preferred_sequencer,
+            ..
+        },
+        mut runner,
+    ) = setup_soft_confirmation_kernel();
+    let old_da = preferred_sequencer.da_address;
+    let new_da = MockAddress::new([0x77; 32]);
+    let mut nonces = HashMap::new();
+
+    let rotation = TestRunner::<SoftConfRT>::soft_confirmation_batches_to_blobs(
+        vec![SoftConfirmationBlobInfo {
+            batch_type: BatchType(vec![preferred_sequencer
+                .create_plain_message::<SoftConfRT, SequencerRegistry<S>>(
+                    sov_sequencer_registry::CallMessage::UpdateDaAddress {
+                        old_da_address: old_da,
+                        new_da_address: new_da,
+                    },
+                )]),
+            sequencer_address: old_da,
+            sequencer_info: SequencerInfo::Preferred {
+                slots_to_advance: 1,
+                sequence_number: 0,
+            },
+        }],
+        &mut nonces,
+    );
+    runner.execute::<RelevantBlobs<MockBlob>>(rotation);
+    assert_eq!(
+        runner.query_state(|state| SequencerRegistry::<S>::default().preferred_sequencer(state)),
+        Some(new_da),
+        "The rotation must have moved the preferred sequencer to the new DA address"
+    );
+    let user_root_before = runner.state_root().namespace_root(ProvableNamespace::User);
+
+    // No preferred batch is in this slot, so no rollup block is created.
+    runner.advance_slots(1);
+
+    assert_eq!(
+        runner.state_root().namespace_root(ProvableNamespace::User),
+        user_root_before,
+        "The user state root must not change in a slot that creates no rollup block"
+    );
+}
