@@ -112,7 +112,8 @@ create-second-celestia-config:
    	sed 's/^\(path = \)"[^"]*"/\1"demo_data_1"/' | \
    	sed 's/^\(celestia_rpc_address = \)"[^"]*"/\1"http:\/\/127.0.0.1:36658"/' | \
    	sed 's/^bind_port = 12345/bind_port = 12355/' |  \
-   	sed 's/^bind_port = 12346/bind_port = 12356/'  \
+   	sed 's/^bind_port = 12346/bind_port = 12356/' | \
+   	sed 's/^rollup_address = "[^"]*"/rollup_address = "sov10d6chuh8vu86ltmt7qq4ec8lt25qyvr0cl3lg4mzs5llcfnx69m"/' \
    	 > demo_rollup_config_1.toml;
 
 clean-second-node:
@@ -180,10 +181,11 @@ test-create-token-second-seq:
 register-second-sequencer: check-sov-cli
 register-second-sequencer:
 	$(SOV_CLI_REL_PATH) node set-url http://127.0.0.1:12356
-	$(SOV_CLI_REL_PATH) keys import --nickname DANGER__DO_NOT_USE_WITH_REAL_MONEY --path ../test-data/keys/token_deployer_private_key.json
+	@# The genesis sequencer's rollup address already owns a registration, and a rollup address can own only one.
+	$(SOV_CLI_REL_PATH) keys import --skip-if-present --nickname SECOND_SEQUENCER__DO_NOT_USE_WITH_REAL_MONEY --path ../test-data/keys/minter_private_key.json
 	$(SOV_CLI_REL_PATH) transactions import from-file sequencer-registry --path ../test-data/requests/register_sequencer.json
 	@echo "Submitting a batch"
-	$(SOV_CLI_REL_PATH) node submit-batch by-nickname DANGER__DO_NOT_USE_WITH_REAL_MONEY
+	$(SOV_CLI_REL_PATH) node submit-batch by-nickname SECOND_SEQUENCER__DO_NOT_USE_WITH_REAL_MONEY
 
 
 remove-insecure-keys: check-sov-cli

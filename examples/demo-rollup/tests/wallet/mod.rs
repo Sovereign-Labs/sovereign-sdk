@@ -149,8 +149,8 @@ fn test_display_signed_tx() {
 #[test]
 fn detect_schema_has_breaking_change() {
     let current_hash: [u8; 32] = [
-        249, 12, 113, 196, 149, 245, 156, 79, 180, 75, 216, 39, 216, 93, 159, 2, 115, 163, 221,
-        163, 222, 247, 82, 34, 215, 56, 219, 104, 81, 251, 173, 113,
+        143, 63, 31, 10, 39, 210, 220, 189, 191, 105, 213, 168, 79, 236, 253, 59, 218, 182, 186,
+        220, 94, 87, 65, 226, 4, 200, 175, 229, 79, 81, 125, 21,
     ];
     assert_eq!(CHAIN_HASH, current_hash, "The chain hash changed. Update the \"current_hash\" value in this test but be aware: this is a breaking change for any production rollups.");
 }
