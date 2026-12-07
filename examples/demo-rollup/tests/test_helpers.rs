@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use demo_stf::genesis_config::GenesisPaths;
+use demo_stf::runtime::DemoCryptoSpec;
 use demo_stf::runtime::Runtime;
 use demo_stf::runtime::RuntimeCall;
 pub use demo_stf::runtime::CHAIN_HASH;
@@ -26,6 +27,7 @@ pub type DemoRollupSpec = <MockDemoRollup<Native> as RollupBlueprint<Native>>::S
 pub fn test_genesis_source<S: Spec>(operating_mode: OperatingMode) -> GenesisSource<S, Runtime<S>>
 where
     S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
+    S::CryptoSpec: DemoCryptoSpec,
 {
     GenesisSource::Paths(test_genesis_paths(operating_mode))
 }
@@ -55,6 +57,7 @@ where
     S: Spec,
     <S as Spec>::Address:
         FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
+    S::CryptoSpec: DemoCryptoSpec,
 {
     let msg = RuntimeCall::<S>::Bank(sov_bank::CallMessage::<S>::Transfer {
         to: recipient,
@@ -67,7 +70,8 @@ where
         key,
         &msg,
         uniqueness_data,
-        &CHAIN_HASH,
+        // The chain hash of the runtime with `S`'s crypto spec.
+        &<S::CryptoSpec as DemoCryptoSpec>::CHAIN_HASH,
         default_test_tx_details(),
     )
 }
@@ -83,6 +87,7 @@ where
     S: Spec,
     <S as Spec>::Address:
         FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
+    S::CryptoSpec: DemoCryptoSpec,
 {
     build_transfer_token_tx_uniqueness_data(
         key,
@@ -104,6 +109,7 @@ where
     S: Spec,
     <S as Spec>::Address:
         FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
+    S::CryptoSpec: DemoCryptoSpec,
 {
     build_transfer_token_tx_uniqueness_data(
         key,

@@ -163,8 +163,8 @@ default = ["mock_da"]
 # select at runtime. When both DA features are enabled, mock_da is the default DA
 # (the `--da-layer` default is `mock`), so `--all-features` runs normally without
 # extra flags. A combo whose feature isn't compiled in bails at startup.
-mock_da = ["dep:sov-mock-da", "dep:sov-mock-zkvm-pq", "dep:sov-sp1-adapter", "dep:sp1"]
-celestia_da = ["dep:sov-celestia-adapter", "dep:sov-risc0-adapter", "dep:risc0"]
+mock_da = ["dep:sov-mock-da", "dep:sov-mock-zkvm-pq", "dep:sov-sp1-adapter", "dep:sp1", "demo-stf/sp1"]
+celestia_da = ["dep:sov-celestia-adapter", "dep:sov-risc0-adapter", "dep:risc0", "demo-stf/risc0"]
 
 da-migration-script = [
     # The migration binary bridges both DAs (references MockDemoRollup + CelestiaDemoRollup).

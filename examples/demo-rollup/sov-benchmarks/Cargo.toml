@@ -33,7 +33,7 @@ sov-mock-da = { workspace = true, features = ["arbitrary", "native"] }
 sov-mock-zkvm = { workspace = true, features = ["native"] }
 sov-stf-runner = { workspace = true }
 
-demo-stf = { workspace = true, features = ["test-utils", "arbitrary"] }
+demo-stf = { workspace = true, features = ["test-utils", "arbitrary", "risc0", "sp1"] }
 reqwest = { workspace = true, features = ["stream"] }
 
 sov-risc0-adapter = { workspace = true, features = ["arbitrary", "bench", "native"] }

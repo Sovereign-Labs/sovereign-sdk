@@ -9,7 +9,7 @@ resolver = "2"
 
 [dependencies]
 risc0-zkvm = { version = "3.0", default-features = false, features = ["std"] }
-demo-stf = { path = "../../../stf" }
+demo-stf = { path = "../../../stf", features = ["risc0"] }
 sov-risc0-adapter = { path = "../../../../../crates/adapters/risc0" }
 sov-rollup-interface = { path = "../../../../../crates/rollup-interface" }
 sov-mock-zkvm = { path = "../../../../../crates/adapters/mock-zkvm" }

@@ -220,6 +220,7 @@ pub fn setup_with_runner<S, Vm, Sm>(
     inner_code_commitment: <Vm::Verifier as ZkVerifier>::CodeCommitment,
 ) -> (TestRunner<RT<S>, S, Sm>, Roles<S>)
 where
+    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Vm: Zkvm,
     S: Spec<
         InnerZkvm = Vm,
@@ -247,6 +248,7 @@ pub fn setup_with_runner_and_spec<Vm, Sm, S>(
     inner_code_commitment: <Vm::Verifier as ZkVerifier>::CodeCommitment,
 ) -> (TestRunner<RT<S>, S, Sm>, Roles<S>)
 where
+    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Vm: Zkvm,
     <Vm::Verifier as ZkVerifier>::CryptoSpec: CryptoSpecExt,
     Sm: ForklessStorageManager,

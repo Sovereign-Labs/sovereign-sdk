@@ -101,6 +101,7 @@ impl BenchParams {
 
 async fn run_with_spec<S, Sm>() -> anyhow::Result<()>
 where
+    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Sm: ForklessStorageManager,
     S: Spec<
         InnerZkvm = MockZkvm,

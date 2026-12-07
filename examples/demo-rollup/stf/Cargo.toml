@@ -41,6 +41,11 @@ sov-kernels = { workspace = true }
 sov-rollup-apis = { workspace = true, optional = true }
 sov-test-modules = { workspace = true }
 sov-test-utils = { workspace = true, optional = true }
+sov-mock-zkvm = { workspace = true }
+sov-mock-zkvm-pq = { workspace = true }
+# Only for their `DemoCryptoSpec` impls; enabled by the `risc0` / `sp1` features.
+sov-risc0-adapter = { workspace = true, optional = true }
+sov-sp1-adapter = { workspace = true, optional = true }
 
 [build-dependencies]
 anyhow = { workspace = true }
@@ -48,6 +53,7 @@ demo-stf-declaration = { workspace = true }
 sov-address = { workspace = true, features = ["evm"] }
 sov-modules-api = { workspace = true }
 sov-mock-zkvm = { workspace = true }
+sov-mock-zkvm-pq = { workspace = true }
 sov-mock-da = { workspace = true }
 sov-build = { workspace = true }
 
@@ -67,6 +73,9 @@ arbitrary = [
 	"sov-test-utils?/arbitrary",
 	"sov-mock-da/arbitrary",
 	"sov-mock-zkvm/arbitrary",
+	"sov-mock-zkvm-pq/arbitrary",
+	"sov-risc0-adapter?/arbitrary",
+	"sov-sp1-adapter?/arbitrary",
 	"sov-hyperlane-integration/arbitrary"
 ]
 native = [
@@ -94,8 +103,15 @@ native = [
 	"sov-test-modules/native",
 	"sov-solana-offchain-auth/native",
 	"sov-mock-da/native",
-	"sov-mock-zkvm/native"
+	"sov-mock-zkvm/native",
+	"sov-mock-zkvm-pq/native",
+	"sov-risc0-adapter?/native",
+	"sov-sp1-adapter?/native"
 ]
+
+# `DemoCryptoSpec` impls for the Risc0 / SP1 crypto specs.
+risc0 = ["dep:sov-risc0-adapter"]
+sp1 = ["dep:sov-sp1-adapter"]
 
 # We only activate test-utils if we also have native since all our test-code use native by default.
 test-utils = [
