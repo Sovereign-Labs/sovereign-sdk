@@ -176,6 +176,8 @@ pub struct SequencerRegistry<S: Spec> {
 
     /// DA addresses retired by rotation. Active retired addresses cannot sequence or be reused, but
     /// escrow refunds already addressed to them are redirected to the sequencer's current DA.
+    /// Entries are intentionally not pruned when their registration ends: a stale entry redirects
+    /// nothing and is deleted when the address is registered again.
     #[state]
     retired_da_addresses: KernelStateMap<<S::Da as DaSpec>::Address, RetiredDaAddress<S>>,
 

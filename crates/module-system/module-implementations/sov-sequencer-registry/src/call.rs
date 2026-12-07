@@ -57,7 +57,8 @@ pub enum CallMessage<S: Spec> {
     UpdateDaAddress {
         /// The sequencer's current DA address (the one being rotated away from).
         old_da_address: <S::Da as DaSpec>::Address,
-        /// The new DA address. Must not already be registered.
+        /// The new DA address. Must not be registered, reserved by a rotation pending in this
+        /// rollup block, or retired by a registration that is still active.
         new_da_address: <S::Da as DaSpec>::Address,
     },
 }

@@ -109,7 +109,7 @@
           "type": "object",
           "properties": {
             "new_da_address": {
-              "description": "The new DA address. Must not already be registered.",
+              "description": "The new DA address. Must not be registered, reserved by a rotation pending in this\nrollup block, or retired by a registration that is still active.",
               "$ref": "#/$defs/MockAddress"
             },
             "old_da_address": {
