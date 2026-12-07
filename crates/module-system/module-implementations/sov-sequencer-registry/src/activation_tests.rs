@@ -7,7 +7,7 @@ use sov_test_utils::runtime::{SequencerRegistry as RuntimeRegistry, TestRunner};
 use sov_test_utils::storage::ForklessStorageManager;
 use sov_test_utils::{
     generate_optimistic_runtime, AsUser, BatchType, TestSequencer, TestSpec, TestStfBlueprint,
-    TestUser, TransactionTestCase,
+    TestUser,
 };
 
 use crate::{PendingDaAddressUpdate, SequencerRegistry};
@@ -203,52 +203,6 @@ fn genesis_activation_tracks_initial_sequencer() {
 }
 
 #[test]
-fn exhausted_registration_ids_revert_without_locking_stake() {
-    let (_, user, mut runner) = setup(0);
-    let da = MockAddress::new([11; 32]);
-    let owner = user.address();
-    let balance = runner
-        .query_visible_state(|state| TestRunner::<RT, S>::bank_gas_balance(&owner, state).unwrap());
-    runner.__apply_to_state(|state| {
-        SequencerRegistry::<S>::default()
-            .registration_id_counter
-            .set(&u64::MAX, state)
-            .unwrap();
-    });
-    runner.execute_transaction(TransactionTestCase {
-        input: user.create_plain_message::<RT, RuntimeRegistry<S>>(Message::Register {
-            da_address: da,
-            amount: BOND,
-        }),
-        assert: Box::new(move |result, state| {
-            let TxEffect::Reverted(reverted) = result.tx_receipt else {
-                panic!("Exhausted registration IDs must revert");
-            };
-            assert!(reverted
-                .reason
-                .to_string()
-                .contains("registration IDs exhausted"));
-            let reg = SequencerRegistry::<S>::default();
-            assert_eq!(
-                reg.registration_id_counter.get(state).unwrap(),
-                Some(u64::MAX)
-            );
-            assert!(reg.known_sequencers.get(&da, state).unwrap().is_none());
-            assert_eq!(
-                reg.registration_count_by_sequencer
-                    .get(&owner, state)
-                    .unwrap(),
-                None
-            );
-            assert_eq!(
-                TestRunner::<RT, S>::bank_gas_balance(&owner, state),
-                balance.checked_sub(result.gas_value_used)
-            );
-        }),
-    });
-}
-
-#[test]
 fn registration_id_is_not_reused_after_slashing() {
     let (_, user, mut runner) = setup(0);
     let da = MockAddress::new([11; 32]);
@@ -318,33 +272,6 @@ fn withdraw_is_refused_while_rotation_away_from_address_is_pending() {
         "{}",
         reverted.reason
     );
-}
-
-#[test]
-fn slashing_drops_pending_rotation_away_from_slashed_address() {
-    let (_, user, mut runner) = setup(0);
-    let da = MockAddress::new([11; 32]);
-    let new_da = MockAddress::new([12; 32]);
-    register(&mut runner, &user, da);
-    let owner = user.address();
-    runner.__apply_to_state(move |state| {
-        let mut reg = SequencerRegistry::<S>::default();
-        reg.pending_da_address_updates
-            .set::<Vec<_>, _>(
-                &vec![PendingDaAddressUpdate {
-                    sequencer: owner,
-                    old_da_address: da,
-                    new_da_address: new_da,
-                }],
-                state,
-            )
-            .unwrap();
-        reg.slash_sequencer(&da, state);
-        assert_eq!(
-            reg.pending_da_address_updates.get(state).unwrap(),
-            Some(vec![])
-        );
-    });
 }
 
 #[test]

@@ -1045,36 +1045,6 @@ fn test_update_da_address_new_already_registered_fails() {
     });
 }
 
-/// A rollup address may only have one active DA address.
-#[test]
-fn test_register_second_da_for_same_rollup_fails() {
-    let (
-        TestRoles {
-            additional_sequencer,
-            ..
-        },
-        mut runner,
-    ) = setup();
-
-    let rollup = additional_sequencer.address();
-    let da_one: MockAddress = NON_DEFAULT_SEQUENCER_DA_ADDRESS.into();
-    let da_two: MockAddress = ANOTHER_SEQUENCER_DA_ADDRESS.into();
-
-    runner.execute(register_sequencer(&additional_sequencer, da_one));
-
-    runner.execute_transaction(TransactionTestCase {
-        input: register_sequencer(&additional_sequencer, da_two),
-        assert: Box::new(move |result, state| {
-            assert_reverted_with(
-                &result,
-                TestSequencerRegistryError::AlreadyRegistered(rollup),
-            );
-            assert_eq!(known_sequencer(&da_one, state).address, rollup);
-            assert_unknown_sequencer(&da_two, state);
-        }),
-    });
-}
-
 /// Rotating a sequencer in `PendingWithdrawal { ready_at }` must preserve
 /// the state exactly, including `ready_at`.
 #[test]

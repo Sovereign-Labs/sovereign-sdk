@@ -234,7 +234,7 @@ impl<S: Spec> SequencerRegistry<S> {
         Ok(self
             .known_sequencers
             .get(&current, state)?
-            .is_some_and(|known| known.address == retired.sequencer)
+            .is_some()
             .then_some(current))
     }
 }

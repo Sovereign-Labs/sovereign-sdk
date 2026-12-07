@@ -377,3 +377,49 @@ async fn preferred_sequencer_soft_confirms_non_preferred_txs() {
         }
     }
 }
+
+/// Once the preferred sequencer's own `UpdateDaAddress` lands, batches signed with its old DA key
+/// are dropped on chain, so the node must stop soft-confirming and exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn preferred_sequencer_exits_after_rotating_its_own_da_address() {
+    let dir = tempdir_inside_codebase_dir();
+    let genesis_config = HighLevelOptimisticGenesisConfig::generate();
+    let sequencer = genesis_config.initial_sequencer.clone();
+    let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
+
+    let preferred = RollupBuilder::<TestBlueprint>::new(
+        GenesisSource::CustomParams(GenesisParams { runtime }),
+        BlockProducingConfig::Manual,
+        TEST_FINALIZATION_BLOCKS,
+    )
+    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
+    .set_da_config(|c| c.sender_address = sequencer.da_address)
+    .start()
+    .await
+    .unwrap();
+    preferred.produce_enough_finalized_slots().await;
+    preferred.wait_for_sequencer_ready().await.unwrap();
+
+    let rotate = |generation| {
+        encode_call::<RT>(
+            &sequencer.user_info.private_key,
+            generation,
+            &TestRuntimeCall::SequencerRegistry(
+                sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
+                    old_da_address: sequencer.da_address,
+                    new_da_address: MockAddress::new([0x7a; 32]),
+                },
+            ),
+        )
+    };
+    accept_tx(preferred.api_client(), &rotate(0)).await;
+    preferred.force_close_batch().await.unwrap();
+
+    // The node's shutdown ends in `std::process::exit`, which would kill this test, so only
+    // the refusal is checked.
+    preferred
+        .api_client()
+        .send_raw_tx_to_sequencer(&rotate(1))
+        .await
+        .expect_err("the node must not soft-confirm after its DA address was rotated away");
+}

@@ -7,9 +7,6 @@ impl<S: Spec> BlockHooks for SequencerRegistry<S> {
     type Spec = S;
 
     fn end_rollup_block_hook(&mut self, state: &mut StateCheckpoint<Self::Spec>) {
-        if !Self::rotation_enabled(state) {
-            return;
-        }
         let Some(pending_updates) = self
             .pending_da_address_updates
             .get(state)
@@ -34,8 +31,9 @@ impl<S: Spec> SequencerRegistry<S> {
     ) {
         // `update_da_address` validated both addresses earlier in this block. The entry at the
         // old address can only disappear through `withdraw` (refused while this update is
-        // pending), `slash_sequencer` (which drops the pending update) or another rotation
-        // (refused while this one is pending), and the new address is reserved against
+        // pending), `slash_sequencer` (only called during blob selection, before any batch of
+        // this block runs) or another rotation (refused while this one is pending), and the
+        // new address is reserved against
         // registration and other rotations. Anything else is a bug, and applying the move
         // anyway would lose or misattribute the sequencer's stake.
         let existing_sequencer = self

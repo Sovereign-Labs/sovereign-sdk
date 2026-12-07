@@ -99,8 +99,7 @@ impl<S: Spec> SequencerRegistry<S> {
         }
         if Self::rotation_enabled(state) {
             self.ensure_not_pending_da_address(da_address, state)?;
-            self.ensure_sequencer_has_no_registration(&address, state)?;
-            self.ensure_retired_da_address_available(da_address, state)?;
+            self.reclaim_retired_da_address(da_address, state)?;
         }
 
         let Some(minimum_bond) = self.minimum_bond.get(state)? else {
@@ -136,7 +135,7 @@ impl<S: Spec> SequencerRegistry<S> {
         self.known_sequencers
             .set(da_address, &new_sequencer, state)?;
         if Self::rotation_enabled(state) {
-            self.track_registration(&address, da_address, state)?;
+            self.track_registration(da_address, state)?;
         }
 
         self.emit_event(
@@ -278,7 +277,7 @@ impl<S: Spec> SequencerRegistry<S> {
         }
         self.known_sequencers.delete(da_address, state)?;
         if rotation_enabled {
-            self.untrack_registration(&existing_sequencer.address, da_address, state)?;
+            self.untrack_registration(da_address, state)?;
         }
         self.bank
             .transfer_from(
@@ -335,7 +334,7 @@ impl<S: Spec> SequencerRegistry<S> {
         if let Some(conflict) = self.known_sequencers.get(new_da_address, state)? {
             return Err(RegistrationError::AlreadyRegistered(conflict.address));
         }
-        self.ensure_retired_da_address_available(new_da_address, state)?;
+        self.reclaim_retired_da_address(new_da_address, state)?;
 
         let mut pending_updates = self
             .pending_da_address_updates
@@ -353,7 +352,7 @@ impl<S: Spec> SequencerRegistry<S> {
             .get(old_da_address, state)?
             .is_none()
         {
-            self.track_registration(&existing_sequencer.address, old_da_address, state)?;
+            self.track_registration(old_da_address, state)?;
         }
 
         // The producing DA's bond is reserved for the whole batch, so the move is deferred to
@@ -432,61 +431,42 @@ impl<S: Spec> SequencerRegistry<S> {
         Ok(())
     }
 
-    /// Allocates a registration ID for `da_address`, which `sequencer` owns.
+    /// Allocates a registration ID for `da_address`.
     fn track_registration<ST: TxState<S>>(
         &mut self,
-        sequencer: &S::Address,
         da_address: &<S::Da as DaSpec>::Address,
         state: &mut ST,
     ) -> Result<(), SequencerRegistryError<S, ST>> {
-        let registration_id = self.next_registration_id(state)?;
+        let registration_id = self.registration_id_counter.get(state)?.unwrap_or(0) + 1;
+        self.registration_id_counter.set(&registration_id, state)?;
         self.registration_id_by_da_address
             .set(da_address, &registration_id, state)?;
         self.current_da_address_by_registration
             .set(&registration_id, da_address, state)?;
-        let count = self
-            .registration_count_by_sequencer
-            .get(sequencer, state)?
-            .unwrap_or(0);
-        self.registration_count_by_sequencer
-            .set(sequencer, &(count + 1), state)?;
         Ok(())
     }
 
-    /// Forgets the registration ID of `da_address`, which `sequencer` owned, if it has one.
+    /// Forgets the registration ID of `da_address`, if it has one.
     pub(crate) fn untrack_registration<E, Accessor>(
         &mut self,
-        sequencer: &S::Address,
         da_address: &<S::Da as DaSpec>::Address,
         state: &mut Accessor,
     ) -> Result<(), E>
     where
         Accessor: StateReader<Kernel, Error = E> + StateWriter<Kernel, Error = E>,
     {
-        let Some(registration_id) = self
+        if let Some(registration_id) = self
             .registration_id_by_da_address
             .remove(da_address, state)?
-        else {
-            return Ok(());
-        };
-        self.current_da_address_by_registration
-            .delete(&registration_id, state)?;
-        let count = self
-            .registration_count_by_sequencer
-            .get(sequencer, state)?
-            .expect("A tracked registration is counted for its owner");
-        if count == 1 {
-            self.registration_count_by_sequencer
-                .delete(sequencer, state)?;
-        } else {
-            self.registration_count_by_sequencer
-                .set(sequencer, &(count - 1), state)?;
+        {
+            self.current_da_address_by_registration
+                .delete(&registration_id, state)?;
         }
-
         Ok(())
     }
 
-    fn ensure_retired_da_address_available<ST: TxState<S>>(
+    /// Frees a retired `da_address` for registration, or fails while it is still reserved.
+    fn reclaim_retired_da_address<ST: TxState<S>>(
         &mut self,
         da_address: &<S::Da as DaSpec>::Address,
         state: &mut ST,
@@ -504,22 +484,6 @@ impl<S: Spec> SequencerRegistry<S> {
                 ));
             }
             self.retired_da_addresses.delete(da_address, state)?;
-        }
-
-        Ok(())
-    }
-
-    fn ensure_sequencer_has_no_registration<ST: TxState<S>>(
-        &self,
-        sequencer: &S::Address,
-        state: &mut ST,
-    ) -> Result<(), SequencerRegistryError<S, ST>> {
-        if self
-            .registration_count_by_sequencer
-            .get(sequencer, state)?
-            .is_some()
-        {
-            return Err(RegistrationError::AlreadyRegistered(*sequencer));
         }
 
         Ok(())
@@ -553,22 +517,6 @@ impl<S: Spec> SequencerRegistry<S> {
             }),
             None => Ok(()),
         }
-    }
-
-    fn next_registration_id<ST: TxState<S>>(
-        &mut self,
-        state: &mut ST,
-    ) -> Result<u64, SequencerRegistryError<S, ST>> {
-        let registration_id = self
-            .registration_id_counter
-            .get(state)?
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(RegistrationError::Custom(
-                CustomError::RegistrationIdsExhausted,
-            ))?;
-        self.registration_id_counter.set(&registration_id, state)?;
-        Ok(registration_id)
     }
 
     /// Checks that `da_address` is registered and owned by `sender`.

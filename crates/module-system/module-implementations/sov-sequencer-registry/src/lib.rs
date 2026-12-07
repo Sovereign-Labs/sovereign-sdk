@@ -188,11 +188,6 @@ pub struct SequencerRegistry<S: Spec> {
     #[state]
     current_da_address_by_registration: KernelStateMap<u64, <S::Da as DaSpec>::Address>,
 
-    /// Number of active registrations with a registration ID that each rollup address owns.
-    /// After activation a rollup address may register only while it owns none.
-    #[state]
-    registration_count_by_sequencer: KernelStateMap<S::Address, u64>,
-
     /// Last allocated registration ID; absent until the first registration or rotation after activation.
     #[state]
     registration_id_counter: KernelStateValue<u64>,
@@ -210,9 +205,6 @@ pub enum CustomError<RollupAddress: BasicAddress, DaAddress: BasicAddress> {
     #[error("Sequencer DA rotation has not been activated")]
     DaRotationNotActivated,
 
-    /// All registration IDs have been allocated.
-    #[error("Sequencer registration IDs exhausted")]
-    RegistrationIdsExhausted,
     /// The sequencer tried to unregister itself during the execution of its own batch.
     #[error("Sequencers may not unregister during execution of their own batch")]
     CannotUnregisterDuringOwnBatch(DaAddress),
@@ -519,25 +511,11 @@ impl<S: Spec> SequencerRegistry<S> {
         da_address: &<S::Da as DaSpec>::Address,
         state: &mut Accessor,
     ) {
-        if let Some(slashed) = self
-            .known_sequencers
-            .remove(da_address, state)
-            .unwrap_infallible()
-        {
-            self.untrack_registration(&slashed.address, da_address, state)
-                .unwrap_infallible();
-            // A rotation this sequencer scheduled earlier in the block has nothing left to move.
-            if let Some(mut pending) = self
-                .pending_da_address_updates
-                .get(state)
-                .unwrap_infallible()
-            {
-                pending.retain(|pending| &pending.old_da_address != da_address);
-                self.pending_da_address_updates
-                    .set::<Vec<_>, _>(&pending, state)
-                    .unwrap_infallible();
-            }
-        }
+        self.known_sequencers
+            .delete(da_address, state)
+            .unwrap_infallible();
+        self.untrack_registration(da_address, state)
+            .unwrap_infallible();
 
         if let Some(preferred_sequencer) = self.preferred_sequencer.get(state).unwrap_infallible() {
             if da_address == &preferred_sequencer {

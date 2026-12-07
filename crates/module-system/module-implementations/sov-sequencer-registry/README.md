@@ -6,7 +6,18 @@ The `sov-sequencer-registry` module manages sequencer registration, stake, slash
 
 `UpdateDaAddress` is accepted from rollup execution height `SEQUENCER_DA_ROTATION_ACTIVATION_HEIGHT` onward. Below it, every registry call keeps its previous state and gas behaviour, so historical replay is unchanged. Fresh chains set it to `0`. Existing chains pick a future height and ship it as a hard fork: every node and verifier must run the new binary before that height is reached.
 
-Each registration is tracked by a registration ID that follows it across rotations. Registrations made before activation get one lazily, on their first `UpdateDaAddress`. Every registration stays rotatable, including the several DA addresses a rollup address may have registered before activation. After activation a rollup address may register a DA address only while it owns no tracked registration; registrations from before activation that were never rotated cannot be detected and do not count.
+The new call message changes the chain hash. An existing chain must add a `CHAIN_HASH_OVERRIDES` entry (see `constants.toml`) with its previous chain hash for the heights executed before the upgrade, otherwise transactions signed against the old hash are rejected.
+
+Each registration is tracked by a registration ID that follows it across rotations. Registrations made before activation get one lazily, on their first `UpdateDaAddress`. Every registration stays rotatable, including several DA addresses registered by one rollup address.
+
+## Security notes
+
+- The rollup key alone authorizes a rotation, including moving the preferred sequencer to a new DA address. Keep it colder than the DA signing key.
+- `new_da_address` is not proven to be controlled by the caller, and a retired address stays unregistrable while the registration that left it is active. A registered sequencer can therefore reserve DA addresses by rotating through them, and can never rotate back to one of its own earlier addresses. Retired addresses stay reserved because `sov-paymaster` state is keyed by DA address (see below).
+
+## Preferred sequencer node
+
+A preferred sequencer node whose DA address is rotated away stops at its next rollup block with a DA address mismatch error, rejects further transactions and exits; restart it with the new DA signing key.
 
 ## Paymaster state is not rotated
 

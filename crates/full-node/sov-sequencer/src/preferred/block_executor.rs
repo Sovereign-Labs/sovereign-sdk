@@ -958,6 +958,17 @@ where
 
     let stf = StfBlueprint::<S, Rt>::new();
     let mut rt = Rt::default();
+    // An `UpdateDaAddress` moves the preferred sequencer away from this node's signer; batches
+    // signed with the old key would be dropped on chain.
+    assert_eq!(
+        sov_modules_api::capabilities::SequencerRemuneration::preferred_sequencer(
+            &rt.sequencer_remuneration(),
+            &mut checkpoint
+        ),
+        Some(sequencer_da_address),
+        "This node's DA address is no longer the preferred sequencer's (left: registry, right: this node). \
+         If the sequencer rotated its DA address, restart the node with the new DA signing key."
+    );
     let mut kernel = rt.kernel();
     let mut accessor: KernelStateAccessor<'_, S> =
         KernelStateAccessor::from_checkpoint(&kernel, &mut checkpoint);
