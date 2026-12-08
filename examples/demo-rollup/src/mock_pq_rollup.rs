@@ -10,7 +10,7 @@ use sov_ethereum::EthRpcConfig;
 use sov_mock_da::storable::StorableMockDaService;
 use sov_mock_da::MockDaSpec;
 use sov_mock_zkvm_pq::{
-    MockCodeCommitment, MockZkVerifier, MockZkvm, MockZkvmHost, MockZkvmPqCryptoSpec,
+    MockCodeCommitment, MockZkVerifier, MockZkvm, MockZkvmHost, MockZkvmMlDsa65CryptoSpec,
 };
 use sov_modules_api::configurable_spec::ConfigurableSpec;
 use sov_modules_api::execution_mode::{Native, WitnessGeneration};
@@ -34,7 +34,7 @@ use crate::{
 
 /// Rollup with a [`ConfigurableSpec`] with [`MockDaSpec`] as Da spec, the post-quantum
 /// [`MockZkvm`] (from `sov-mock-zkvm-pq`) as inner and outer vm, and ML-DSA-65 transaction
-/// signatures ([`MockZkvmPqCryptoSpec`]).
+/// signatures ([`MockZkvmMlDsa65CryptoSpec`]).
 #[derive(Default, Clone, Copy)]
 pub struct MockPqDemoRollup<M> {
     phantom: std::marker::PhantomData<M>,
@@ -47,7 +47,7 @@ pub type MockPqRollupSpec<M> = ConfigurableSpec<
     MockZkvm,
     MultiAddressEvmSolana,
     M,
-    MockZkvmPqCryptoSpec,
+    MockZkvmMlDsa65CryptoSpec,
     NativeStorage,
 >;
 

@@ -21,27 +21,27 @@ use sov_rollup_interface::zk::aggregated_proof::common::SerializedPubValues;
 use sov_rollup_interface::zk::aggregated_proof::{CodeCommitmentDecodeError, CodeCommitmentHash};
 use sov_rollup_interface::zk::{CryptoSpec, SerializedZkProof, Zkvm};
 
-use crate::crypto::{MlDsaPublicKey, MlDsaSignature};
+use crate::crypto::{MlDsa65PublicKey, MlDsa65Signature};
 
 /// The cryptographic primitives provided for general purpose use: ML-DSA-65 (FIPS 204)
 /// signatures and SHA-256.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Copy, schemars::JsonSchema)]
-pub struct MockZkvmPqCryptoSpec;
+pub struct MockZkvmMlDsa65CryptoSpec;
 
-/// Encoded ML-DSA-65 key returned by [`MockZkvmPqCryptoSpec::sovereign_admin_pubkey`]. It was
+/// Encoded ML-DSA-65 key returned by [`MockZkvmMlDsa65CryptoSpec::sovereign_admin_pubkey`]. It was
 /// generated from a random seed that was not kept, so nobody holds the matching private key.
 const SOVEREIGN_ADMIN_PUBKEY: &[u8; crypto::PUBLIC_KEY_LENGTH] =
     include_bytes!("sovereign_admin_pubkey.bin");
 
-impl CryptoSpec for MockZkvmPqCryptoSpec {
+impl CryptoSpec for MockZkvmMlDsa65CryptoSpec {
     #[cfg(feature = "native")]
-    type PrivateKey = crate::crypto::private_key::MlDsaPrivateKey;
-    type PublicKey = MlDsaPublicKey;
+    type PrivateKey = crate::crypto::private_key::MlDsa65PrivateKey;
+    type PublicKey = MlDsa65PublicKey;
     type Hasher = sha2::Sha256;
-    type Signature = MlDsaSignature;
+    type Signature = MlDsa65Signature;
 
     fn sovereign_admin_pubkey() -> Self::PublicKey {
-        MlDsaPublicKey::from_bytes(SOVEREIGN_ADMIN_PUBKEY)
+        MlDsa65PublicKey::from_bytes(SOVEREIGN_ADMIN_PUBKEY)
     }
 }
 
@@ -125,7 +125,7 @@ pub struct MockZkVerifier;
 impl sov_rollup_interface::zk::ZkVerifier for MockZkVerifier {
     type CodeCommitment = MockCodeCommitment;
 
-    type CryptoSpec = MockZkvmPqCryptoSpec;
+    type CryptoSpec = MockZkvmMlDsa65CryptoSpec;
 
     type Error = anyhow::Error;
 
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn test_sovereign_admin_pubkey() {
-        let pub_key = MockZkvmPqCryptoSpec::sovereign_admin_pubkey();
+        let pub_key = MockZkvmMlDsa65CryptoSpec::sovereign_admin_pubkey();
 
         assert_eq!(pub_key.bytes(), SOVEREIGN_ADMIN_PUBKEY.as_slice());
     }
