@@ -810,6 +810,29 @@ where
         self.historical_state.get_next_version().saturating_sub(1)
     }
 
+    fn compute_user_state_root(
+        &self,
+        user_accesses: &OrderedReadsAndWrites,
+        prev_user_root: [u8; 32],
+    ) -> anyhow::Result<[u8; 32]> {
+        let nomt_accesses = to_nomt_accesses::<S>(user_accesses)?;
+        let session = self
+            .state_session_builder
+            .begin_user_session_without_witness()?;
+        let current_prev_user_root = session.prev_root().into_inner();
+        if self.strict_mode && current_prev_user_root != prev_user_root {
+            anyhow::bail!(
+                "stale storage on next_version={}, passed prev_user_root {} does not match the current prev_user_root {}",
+                self.historical_state.get_next_version(),
+                hex::encode(prev_user_root),
+                hex::encode(current_prev_user_root)
+            );
+        }
+        let _span = tracing::debug_span!("compute_state_update", namespace = "user").entered();
+        let finished = session.finish(nomt_accesses)?;
+        Ok(finished.root().into_inner())
+    }
+
     fn latest_version_unbound(&self) -> SlotNumber {
         self.historical_state
             .last_version_unbound()

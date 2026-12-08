@@ -215,6 +215,14 @@ impl<S: MerkleProofSpec> crate::storage::NativeStorage for NomtVerifierStorage<S
         unimplemented!("The NomtVerifierStorage should not be used to generate merkle proofs! The NativeStorage trait is only implemented to allow for the use of the NomtVerifierStorage in tests.");
     }
 
+    fn compute_user_state_root(
+        &self,
+        _user_accesses: &OrderedReadsAndWrites,
+        _prev_user_root: [u8; 32],
+    ) -> anyhow::Result<[u8; 32]> {
+        unimplemented!("The NomtVerifierStorage does not support `compute_user_state_root`! The NativeStorage trait is only implemented to allow for the use of the NomtVerifierStorage in tests.");
+    }
+
     fn get_root_hash(&self, version: SlotNumber) -> Option<Self::Root> {
         self.get_root_hash_unbound(version)
     }

@@ -418,6 +418,18 @@ pub trait NativeStorage: Storage {
         self.get_root_hash(self.latest_version())
     }
 
+    /// Computes the *user* namespace root after applying `user_accesses`, without opening a
+    /// session on the kernel namespace. Nothing is committed and no witness is collected.
+    ///
+    /// For callers that only consume the user root, such as the sequencer's visible state roots.
+    /// In strict mode, returns an error if `prev_user_root` does not match the storage's current
+    /// user root.
+    fn compute_user_state_root(
+        &self,
+        user_accesses: &crate::OrderedReadsAndWrites,
+        prev_user_root: [u8; 32],
+    ) -> anyhow::Result<[u8; 32]>;
+
     /// Get the root hash at the latest version (unbound).
     fn get_latest_root_hash_unbound(&self) -> Option<Self::Root> {
         self.get_root_hash_unbound(self.latest_version_unbound())

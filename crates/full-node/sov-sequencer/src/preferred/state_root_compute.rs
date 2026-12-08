@@ -191,9 +191,25 @@ async fn compute_state_root<S: Spec, Rt: Runtime<S>>(
                     return root;
                 }
 
-                storage
-                    .compute_state_update(state_accesses, &Default::default(), prev_root)
-                    .expect("Failed to compute state update").0
+                let user_root = storage
+                    .compute_user_state_root(
+                        &state_accesses.user,
+                        prev_root.namespace_root(ProvableNamespace::User),
+                    )
+                    .expect("Failed to compute user state root");
+                // The sequencer only consumes the user half of this root (`user_roots_match`,
+                // `update_kernel_with_user_state_root`, the node sanity check in `sync_state`), so
+                // the kernel root is not computed and the previous kernel root is carried over as
+                // a placeholder. The kernel half of a root returned here is NOT the real kernel root.
+                // TODO: this is a shortcut for benchmarking. If skipping the kernel session is worth
+                // keeping, change the sequencer's `state_roots`, cache entries and response channel
+                // to carry the user root as `[u8; 32]` instead of a full `Root`, so the type no
+                // longer allows reading a fake kernel half; then the kernel writes collected in
+                // `to_state_accesses` can also be dropped.
+                <S::Storage as Storage>::Root::from_namespace_roots(
+                    user_root,
+                    prev_root.namespace_root(ProvableNamespace::Kernel),
+                )
             })
     });
     let res = handle.await.unwrap();
@@ -962,8 +978,12 @@ mod tests {
             )
             .await;
 
-        assert_eq!(node_new_root, received_root_1);
-        assert_eq!(received_root_1, received_root_2);
+        // The sequencer only computes the user half of the root, see `compute_state_root`.
+        let user_root = |root: &<<S as Spec>::Storage as Storage>::Root| {
+            root.namespace_root(ProvableNamespace::User)
+        };
+        assert_eq!(user_root(&received_root_1), user_root(&node_new_root));
+        assert_eq!(user_root(&received_root_2), user_root(&received_root_1));
 
         shutdown_sender.try_send(()).unwrap();
         handle.await.unwrap();
