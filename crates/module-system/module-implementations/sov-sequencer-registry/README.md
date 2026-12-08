@@ -17,7 +17,7 @@ Each registration is tracked by a registration ID that follows it across rotatio
 
 ## Preferred sequencer node
 
-A preferred sequencer node that sequences a rotation of its own DA address rejects further transactions but keeps running and publishing its pending batches. Once the rotation has landed on DA, restart the node with the new DA signing key. Restarting with the new key earlier fails with a DA address mismatch, because the registry still holds the old address.
+A preferred sequencer node that sequences a rotation of its own DA address rejects further transactions but keeps running and publishing its pending batches. Until it is restarted it reports not ready on `/sequencer/ready` and drops proofs and attestations submitted to it, because they would be signed with the retired key. Once the rotation has landed on DA, restart the node with the new DA signing key. Restarting with the new key earlier fails with a DA address mismatch, because the registry still holds the old address.
 
 ## Paymaster state is not rotated
 

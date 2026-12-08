@@ -524,11 +524,9 @@ where
                         return Err(database_error_500(e));
                     }
                     BatchCreationError::NotPreferredSequencer => {
-                        return Err(ErrorObject {
-                            status: StatusCode::SERVICE_UNAVAILABLE,
-                            message: "The sequencer rotated its DA address and does not accept transactions until it is restarted.".to_string(),
-                            details: Default::default(),
-                        });
+                        return Err(error_not_fully_synced(
+                            SequencerNotReadyDetails::PreferredSequencerDaAddressRotated,
+                        ));
                     }
                     BatchCreationError::PreferredSequencerAtStopHeight {
                         height_to_stop_at,

@@ -437,3 +437,131 @@ async fn preferred_sequencer_keeps_publishing_after_rotating_its_own_da_address(
         .await
         .unwrap();
 }
+
+/// After rotating its own DA address the preferred sequencer rejects transactions, so the
+/// readiness endpoint must not report it as ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn preferred_sequencer_is_not_ready_after_rotating_its_own_da_address() {
+    let dir = tempdir_inside_codebase_dir();
+    let genesis_config = HighLevelOptimisticGenesisConfig::generate();
+    let sequencer = genesis_config.initial_sequencer.clone();
+    let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
+
+    let preferred = RollupBuilder::<TestBlueprint>::new(
+        GenesisSource::CustomParams(GenesisParams { runtime }),
+        BlockProducingConfig::Manual,
+        TEST_FINALIZATION_BLOCKS,
+    )
+    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
+    .set_da_config(|c| c.sender_address = sequencer.da_address)
+    .start()
+    .await
+    .unwrap();
+    preferred.produce_enough_finalized_slots().await;
+    preferred.wait_for_sequencer_ready().await.unwrap();
+
+    let rotation = encode_call::<RT>(
+        &sequencer.user_info.private_key,
+        0,
+        &TestRuntimeCall::SequencerRegistry(
+            sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
+                old_da_address: sequencer.da_address,
+                new_da_address: MockAddress::new([0x7a; 32]),
+            },
+        ),
+    );
+    accept_tx(preferred.api_client(), &rotation).await;
+    preferred.force_close_batch().await.unwrap();
+
+    assert!(
+        !preferred.is_sequencer_ready().await,
+        "the readiness endpoint must report not ready once the DA address was rotated away"
+    );
+}
+
+/// Attestations submitted after the preferred sequencer rotated its own DA address would be
+/// signed with the retired key and dropped on chain, so the node must not publish them.
+#[tokio::test(flavor = "multi_thread")]
+async fn preferred_sequencer_publishes_no_proofs_after_rotating_its_own_da_address() {
+    use sov_rollup_interface::node::da::DaService;
+
+    let dir = tempdir_inside_codebase_dir();
+    let genesis_config = HighLevelOptimisticGenesisConfig::generate();
+    let sequencer = genesis_config.initial_sequencer.clone();
+    let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
+
+    let preferred = RollupBuilder::<TestBlueprint>::new(
+        GenesisSource::CustomParams(GenesisParams { runtime }),
+        BlockProducingConfig::Manual,
+        TEST_FINALIZATION_BLOCKS,
+    )
+    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
+    .set_da_config(|c| c.sender_address = sequencer.da_address)
+    .enable_prover()
+    .start()
+    .await
+    .unwrap();
+    preferred.produce_enough_finalized_slots().await;
+    preferred.wait_for_sequencer_ready().await.unwrap();
+
+    let produce_block = || async {
+        preferred.da_service.produce_block_now().await.unwrap();
+        preferred.wait_for_node_synced().await.unwrap();
+        // Lets the attestation for the new slot reach the DA mempool.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        preferred
+            .da_service
+            .get_head_block_header()
+            .await
+            .unwrap()
+            .height
+    };
+    let da_service = &preferred.da_service;
+    let proofs_at = |height| async move {
+        da_service
+            .get_block_at(height)
+            .await
+            .unwrap()
+            .proof_blobs
+            .len()
+    };
+
+    // The check below is meaningless unless attestations reach DA before the rotation.
+    let mut proofs_before_rotation = 0;
+    for _ in 0..30 {
+        proofs_before_rotation = proofs_at(produce_block().await).await;
+        if proofs_before_rotation > 0 {
+            break;
+        }
+    }
+    assert!(
+        proofs_before_rotation > 0,
+        "attestations must reach DA before the rotation"
+    );
+
+    let rotation = encode_call::<RT>(
+        &sequencer.user_info.private_key,
+        0,
+        &TestRuntimeCall::SequencerRegistry(
+            sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
+                old_da_address: sequencer.da_address,
+                new_da_address: MockAddress::new([0x7a; 32]),
+            },
+        ),
+    );
+    accept_tx(preferred.api_client(), &rotation).await;
+    preferred.force_close_batch().await.unwrap();
+
+    // Attestations admitted before the rotation may still be in flight.
+    for _ in 0..2 {
+        produce_block().await;
+    }
+    for _ in 0..5 {
+        let height = produce_block().await;
+        assert_eq!(
+            proofs_at(height).await,
+            0,
+            "a proof was published at DA height {height} after the DA address was rotated away"
+        );
+    }
+}
