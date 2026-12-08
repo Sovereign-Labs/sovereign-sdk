@@ -690,6 +690,26 @@ where
             }
         }
 
+        // One of this node's own batches moved the preferred sequencer to another DA address.
+        // That batch may not be on DA yet, so the node keeps publishing and only stops producing,
+        // until the operator restarts it with the new DA signing key.
+        let registry_da_address =
+            sov_modules_api::capabilities::SequencerRemuneration::preferred_sequencer(
+                &Rt::default().sequencer_remuneration(),
+                &mut self
+                    .executor
+                    .checkpoint
+                    .clone_with_empty_witness_dropping_temp_cache(),
+            );
+        if registry_da_address != Some(self.executor.da_address) {
+            warn!(
+                ?registry_da_address,
+                node_da_address = %self.executor.da_address,
+                "This node's DA address is no longer the preferred sequencer's; no batch is started."
+            );
+            return Err(BatchCreationError::NotPreferredSequencer);
+        }
+
         if self.batch_blob_sender_status().is_busy() {
             warn!("The blob sender is busy, no batch could be started at this time.");
             return Err(BatchCreationError::BlobSenderBusy);

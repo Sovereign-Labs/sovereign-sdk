@@ -523,6 +523,13 @@ where
                     BatchCreationError::DatabaseError(e) => {
                         return Err(database_error_500(e));
                     }
+                    BatchCreationError::NotPreferredSequencer => {
+                        return Err(ErrorObject {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "The sequencer rotated its DA address and does not accept transactions until it is restarted.".to_string(),
+                            details: Default::default(),
+                        });
+                    }
                     BatchCreationError::PreferredSequencerAtStopHeight {
                         height_to_stop_at,
                         current_height,
@@ -1189,6 +1196,11 @@ pub enum BatchCreationError {
         /// The rollup height at which the preferred sequencer will stop creating new batches.
         height_to_stop_at: RollupHeight,
     },
+    /// This node's own batches moved the preferred sequencer to another DA address.
+    #[error(
+        "This node's DA address is no longer the preferred sequencer's. Cannot create a new batch."
+    )]
+    NotPreferredSequencer,
 }
 
 #[cfg(test)]

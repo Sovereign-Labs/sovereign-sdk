@@ -378,10 +378,11 @@ async fn preferred_sequencer_soft_confirms_non_preferred_txs() {
     }
 }
 
-/// Once the preferred sequencer's own `UpdateDaAddress` lands, batches signed with its old DA key
-/// are dropped on chain, so the node must stop soft-confirming and exit.
+/// The preferred sequencer applies its own `UpdateDaAddress` locally before the batch reaches DA.
+/// It must refuse new batches from then on but keep running: shutting down could drop the
+/// rotation batch and leave the registry on the old address.
 #[tokio::test(flavor = "multi_thread")]
-async fn preferred_sequencer_exits_after_rotating_its_own_da_address() {
+async fn preferred_sequencer_keeps_publishing_after_rotating_its_own_da_address() {
     let dir = tempdir_inside_codebase_dir();
     let genesis_config = HighLevelOptimisticGenesisConfig::generate();
     let sequencer = genesis_config.initial_sequencer.clone();
@@ -412,14 +413,27 @@ async fn preferred_sequencer_exits_after_rotating_its_own_da_address() {
             ),
         )
     };
-    accept_tx(preferred.api_client(), &rotate(0)).await;
+    let rotation_tx = accept_tx(preferred.api_client(), &rotate(0)).await;
     preferred.force_close_batch().await.unwrap();
 
-    // The node's shutdown ends in `std::process::exit`, which would kill this test, so only
-    // the refusal is checked.
+    // DA blocks are produced manually, so the rotation batch has not landed yet.
     preferred
         .api_client()
         .send_raw_tx_to_sequencer(&rotate(1))
         .await
         .expect_err("the node must not soft-confirm after its DA address was rotated away");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(
+        !preferred.primary_shutdown.is_triggered(),
+        "the node must keep running until its rotation batch has landed on DA"
+    );
+
+    preferred
+        .wait_for_txs_on_da(
+            &std::collections::BTreeSet::from([rotation_tx]),
+            0,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
 }
