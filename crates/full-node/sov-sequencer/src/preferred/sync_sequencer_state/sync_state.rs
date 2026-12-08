@@ -917,7 +917,8 @@ where
     ) {
         let mut inner = self.get_inner_with_timing(reason).await;
         // A proof signed with a rotated-away DA key is dropped on chain, so it must not consume
-        // a sequence number. The prover resumes from on-chain state after the restart.
+        // a sequence number. The prover is not told: after the restart it resumes from on-chain
+        // state, as long as its inputs were not pruned (`max_number_of_transitions_in_db`).
         let registry_da_address = inner.registry_preferred_da_address();
         if registry_da_address != Some(inner.executor.da_address) {
             tracing::warn!(
