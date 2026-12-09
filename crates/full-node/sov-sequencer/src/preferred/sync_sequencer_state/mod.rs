@@ -35,7 +35,7 @@ use sov_rollup_interface::stf::BlobSenderStatus;
 use sov_shutdown::PrimaryShutdownController;
 use sov_state::Storage;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use sync_state::*;
@@ -246,10 +246,8 @@ where
         ),
     };
 
-    let channel_size = Arc::new(AtomicU32::new(0));
     let state = SynchronizedSequencerState {
         inner,
-        channel_size: channel_size.clone(),
         message_receiver,
         heap: BTreeMap::new(),
         runtime: Default::default(),
@@ -258,7 +256,6 @@ where
     };
     let updator = SequencerStateUpdator {
         message_sender,
-        channel_size,
         primary_shutdown,
     };
     (state, updator)
