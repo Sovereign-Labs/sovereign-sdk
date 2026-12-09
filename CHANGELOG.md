@@ -1,3 +1,6 @@
+# 2026-11-16
+- #3144 Metrics: Fixed metrics being lost when sent to Telegraf over TCP (`telegraf_address = "tcp://..."`). Each batch ended without a newline, so the last metric of one batch was joined to the first metric of the next, and Telegraf rejected both with a parse error. Every metric line is now newline-terminated. UDP was not affected.
+
 # 2026-11-12
 - #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
 - #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 
