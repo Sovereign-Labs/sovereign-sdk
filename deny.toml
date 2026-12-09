@@ -206,6 +206,11 @@ expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
 [[licenses.clarify]]
+name = "sov-mock-zkvm-mldsa"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
 name = "sov-bank"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []

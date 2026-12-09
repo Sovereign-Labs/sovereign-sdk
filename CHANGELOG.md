@@ -1,3 +1,6 @@
+# 2026-12-03
+- #3203 Added `sov-mock-zkvm-mldsa`, a copy of `sov-mock-zkvm` whose `MockZkvmMlDsa65CryptoSpec` signs transactions with post-quantum ML-DSA-65 (FIPS 204, via the RustCrypto `ml-dsa` crate) instead of Ed25519. No rollup uses it yet; existing crypto specs and rollups are unchanged. `typenum` is updated to 1.20.1, which `ml-dsa` requires. TypeScript: `Signer` gains an optional `credentialId()`, which `StandardRollup.simulate` sends as `sender` when present.
+
 # 2026-11-12
 - #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
 - #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 
