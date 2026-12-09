@@ -1,3 +1,5 @@
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 use sov_metrics::Metric;
@@ -73,6 +75,10 @@ impl Metric for StateMaterializationMetrics {
         "sov_state_db_materialization"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

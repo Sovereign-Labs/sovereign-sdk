@@ -58,3 +58,21 @@ path = "src/bin/generator.rs"
 
 [package.metadata.cargo-machete]
 ignored = ["borsh", "schemars", "serde", "strum"]
+
+[features]
+default = ["influxdb"]
+influxdb = [
+	"sov-metrics/influxdb",
+	"demo-stf/influxdb",
+	"sov-celestia-adapter/influxdb",
+	"sov-db/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-modules-rollup-blueprint/influxdb",
+	"sov-sequencer/influxdb",
+	"sov-sp1-adapter/influxdb",
+	"sov-state/influxdb",
+	"sov-stf-runner/influxdb",
+	"sov-synthetic-load/influxdb",
+	"sov-test-utils/influxdb",
+	"sov-transaction-generator/influxdb"
+]

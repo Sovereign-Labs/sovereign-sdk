@@ -82,6 +82,20 @@ testcontainers = { workspace = true }
 uuid = { workspace = true, features = ["v4", "arbitrary"] }
 
 [features]
+influxdb = [
+	"native",
+	"sov-metrics/influxdb",
+	"sov-celestia-adapter/influxdb",
+	"sov-modules-macros/influxdb",
+	"sov-test-utils/influxdb"
+]
+prometheus = [
+	"native",
+	"sov-metrics/prometheus",
+	"sov-celestia-adapter/prometheus",
+	"sov-modules-macros/prometheus",
+	"sov-test-utils/prometheus"
+]
 default = []
 native = [
     "backon",

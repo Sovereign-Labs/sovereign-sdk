@@ -1,3 +1,5 @@
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 use nomt::hasher::BinaryHasher;
@@ -22,6 +24,7 @@ use sov_rollup_interface::reexports::digest;
 /// **Correlate with:** `sov_nomt_commit_detailed` (slow commits often trace back here) and
 /// `sov_storage_manager_finalization` (finalization commit_time).
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct NomtDbMetric {
     /// Logical name of the NOMT instance (user/kernel/ledger); used as the InfluxDB `db` tag.
     pub db: &'static str,
@@ -63,6 +66,10 @@ impl Metric for NomtDbMetric {
         "sov_nomt_db_stats"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // DB as tag, rest as fields
         write!(
@@ -102,6 +109,7 @@ impl Metric for NomtDbMetric {
 /// **Correlate with:** `sov_storage_manager_finalization` (finalization latency drives overlays),
 /// `sov_nomt_commit_detailed` (commits can block session starts on the same DB).
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct NomtBeginSessionMetric {
     /// Logical name of the NOMT instance (user/kernel/ledger); InfluxDB `db` tag.
     pub db: &'static str,
@@ -116,6 +124,10 @@ impl Metric for NomtBeginSessionMetric {
         "sov_nomt_begin_session"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // DB as tag, rest as fields
         write!(
@@ -142,6 +154,7 @@ impl Metric for NomtBeginSessionMetric {
 /// - `preparation_time` rising → large overlays are being materialized; see
 ///   `sov_nomt_begin_session.overlays` and `sov_state_db_materialization`.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct StorageManagerFinalizationMetric {
     pub preparation_time: std::time::Duration,
     pub commit_time: std::time::Duration,
@@ -154,6 +167,10 @@ impl Metric for StorageManagerFinalizationMetric {
         "sov_storage_manager_finalization"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -194,6 +211,7 @@ impl Metric for StorageManagerFinalizationMetric {
 /// **Correlate with:** `sov_storage_manager_finalization.pruning_commit_time` (the commit
 /// cost paired with each inspection pass).
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PrunerMetric {
     /// Logical name of the database being pruned (`user`, `kernel`, or `ModuleAccessoryState`);
     /// InfluxDB `db` tag.
@@ -214,6 +232,10 @@ impl Metric for PrunerMetric {
         "sov_db_pruner"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -241,6 +263,7 @@ impl Metric for PrunerMetric {
 ///   total is `accessory + user + kernel`. Cross-check the preceding `sov_db_pruner` pass to see
 ///   how much was deleted before this compaction ran.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct CompactionMetric {
     /// Time spent compacting the accessory-state column family.
     pub accessory_time: std::time::Duration,
@@ -255,6 +278,10 @@ impl Metric for CompactionMetric {
         "sov_db_compaction"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -269,6 +296,7 @@ impl Metric for CompactionMetric {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct MerklizedCommitMetric {
     // How much time in total it took to write overlay
     pub write_user: std::time::Duration,
@@ -280,6 +308,7 @@ pub struct MerklizedCommitMetric {
 }
 
 impl MerklizedCommitMetric {
+    #[cfg(feature = "influxdb")]
     fn serialize_values_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // Times
         let write_user_us = self.write_user.as_micros();
@@ -303,6 +332,7 @@ pub struct FlatStateCommitMetric {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct CommitDetailedMetric {
     pub merklized_commit: MerklizedCommitMetric,
     pub merklized_commit_from_caller: std::time::Duration,
@@ -316,6 +346,10 @@ impl Metric for CommitDetailedMetric {
         "sov_nomt_commit_detailed"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(buffer, "{} ", self.measurement_name())?;
         self.merklized_commit

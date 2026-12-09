@@ -2,6 +2,8 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt::Formatter;
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -972,6 +974,7 @@ where
 
 /// Metric for number of reads and writes in both namespaces that have been passed to `compute_state_update`
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct NomtProverComputeStateResult {
     user_reads: usize,
     user_writes: usize,
@@ -985,6 +988,10 @@ impl sov_metrics::Metric for NomtProverComputeStateResult {
         "sov_nomt_prover_compute_state"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let user_reads = self.user_reads;

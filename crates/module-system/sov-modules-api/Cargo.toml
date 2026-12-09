@@ -79,6 +79,24 @@ trybuild = "1.0"
 tokio = { workspace = true }
 
 [features]
+influxdb = [
+	"native",
+	"sov-metrics/influxdb",
+	"sov-db?/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-modules-macros/influxdb",
+	"sov-state/influxdb",
+	"sov-test-utils/influxdb"
+]
+prometheus = [
+	"native",
+	"sov-metrics/prometheus",
+	"sov-db?/prometheus",
+	"sov-modules-api/prometheus",
+	"sov-modules-macros/prometheus",
+	"sov-state/prometheus",
+	"sov-test-utils/prometheus"
+]
 arbitrary = [
 	"dep:arbitrary",
 	"dep:proptest",

@@ -1,3 +1,5 @@
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 use sov_metrics::Metric;
@@ -6,6 +8,7 @@ use sov_metrics::Metric;
 /// Emitted as `sov_rollup_current_sequence_number`. Should increase monotonically;
 /// flatlining while the rollup is live indicates the sequencer is stalled.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 struct CurrentSequenceNumberMetric {
     /// Latest sequence number emitted.
     sequence_number: u64,
@@ -16,6 +19,10 @@ impl Metric for CurrentSequenceNumberMetric {
         "sov_rollup_current_sequence_number"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -30,6 +37,7 @@ impl Metric for CurrentSequenceNumberMetric {
 /// Emitted as `sov_rollup_in_progress_batch_size`. Growing unboundedly means the sequencer
 /// is accumulating txs but not closing the batch; cross-check `sov_rollup_preferred_sequencer_channel`.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 struct InProgressBatchSizeMetric {
     /// Number of transactions in the currently-open batch.
     num_txs: u64,
@@ -40,6 +48,10 @@ impl Metric for InProgressBatchSizeMetric {
         "sov_rollup_in_progress_batch_size"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -68,6 +80,7 @@ pub fn track_in_progress_batch_size(num_txs: u64) {
 /// Brief non-zero values during rebase are normal; sustained non-zero = desync between
 /// sequencer and node.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 struct SequenceNumberDeltaMetric {
     /// `sequencer_next - node_next`. Signed because either side can be ahead transiently.
     delta: i64,
@@ -78,6 +91,10 @@ impl Metric for SequenceNumberDeltaMetric {
         "sov_rollup_sequence_number_delta"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(buffer, "{} delta={}i", self.measurement_name(), self.delta,)
     }
@@ -90,6 +107,7 @@ pub fn track_sequence_number_delta(delta: i64) {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerUpdateStateMetrics {
     pub duration: std::time::Duration,
     pub total_message_processing_duration: std::time::Duration,
@@ -104,6 +122,10 @@ impl Metric for PreferredSequencerUpdateStateMetrics {
         "sov_rollup_preferred_sequencer_update_state"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -120,6 +142,7 @@ impl Metric for PreferredSequencerUpdateStateMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerChannelMetrics {
     pub duration: std::time::Duration,
     pub reason: &'static str,
@@ -131,6 +154,10 @@ impl Metric for PreferredSequencerChannelMetrics {
         "sov_rollup_preferred_sequencer_channel"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -144,6 +171,7 @@ impl Metric for PreferredSequencerChannelMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerChannelMetricsBatch {
     pub metrics: Vec<PreferredSequencerChannelMetrics>,
 }
@@ -153,6 +181,10 @@ impl Metric for PreferredSequencerChannelMetricsBatch {
         "sov_rollup_preferred_sequencer_channel"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         if self.metrics.is_empty() {
             return Ok(());
@@ -168,6 +200,7 @@ impl Metric for PreferredSequencerChannelMetricsBatch {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerExecutorEventMetrics {
     pub event_type: &'static str,
     pub duration: std::time::Duration,
@@ -179,6 +212,10 @@ impl Metric for PreferredSequencerExecutorEventMetrics {
         "sov_rollup_preferred_sequencer_executor_event"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -192,6 +229,7 @@ impl Metric for PreferredSequencerExecutorEventMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerFetchBatchesToReplayMetrics {
     pub duration: std::time::Duration,
     pub num_batches: u64,
@@ -203,6 +241,10 @@ impl Metric for PreferredSequencerFetchBatchesToReplayMetrics {
         "sov_rollup_preferred_sequencer_fetch_batches_to_replay"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -216,6 +258,7 @@ impl Metric for PreferredSequencerFetchBatchesToReplayMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerSlotNumberMetrics {
     pub true_slot_number: u64,
     pub latest_finalized_slot_number: u64,
@@ -228,6 +271,10 @@ impl Metric for PreferredSequencerSlotNumberMetrics {
         "sov_rollup_preferred_sequencer_slot_numbers"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -242,6 +289,7 @@ impl Metric for PreferredSequencerSlotNumberMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct PreferredSequencerPruneMetrics {
     pub duration_ms: u64,
 }
@@ -251,6 +299,10 @@ impl Metric for PreferredSequencerPruneMetrics {
         "sov_rollup_preferred_sequencer_prune"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -272,6 +324,10 @@ impl Metric for PreferredSequencerExecutorEventSendingMetrics {
         "sov_rollup_preferred_sequencer_executor_event_sending"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -286,6 +342,7 @@ impl Metric for PreferredSequencerExecutorEventSendingMetrics {
 /// Metric for main queue blocked time (sender side).
 /// Only submitted when the send was actually blocked (blocked_for_us > 0).
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct NonceBufferMainQueueBlockedMetric {
     /// How long the send was blocked waiting for capacity (microseconds).
     pub blocked_for_us: u64,
@@ -296,6 +353,10 @@ impl Metric for NonceBufferMainQueueBlockedMetric {
         "sov_rollup_nonce_buffer_main_queue_blocked"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -308,6 +369,7 @@ impl Metric for NonceBufferMainQueueBlockedMetric {
 
 /// Metric for main queue depth, meant to be used batched.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct NonceBufferMainQueueDepthMetric {
     /// Current depth of the queue.
     pub queue_depth: usize,
@@ -318,6 +380,10 @@ impl Metric for NonceBufferMainQueueDepthMetric {
         "sov_rollup_nonce_buffer_main_queue_depth"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -330,6 +396,7 @@ impl Metric for NonceBufferMainQueueDepthMetric {
 
 /// Combined metric for timeout queue, meant to be used batched.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct NonceBufferTimeoutQueueMetric {
     /// How long the send was blocked waiting for capacity (microseconds).
     pub blocked_for_us: u64,
@@ -342,6 +409,10 @@ impl Metric for NonceBufferTimeoutQueueMetric {
         "sov_rollup_nonce_buffer_timeout_queue"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -356,6 +427,7 @@ impl Metric for NonceBufferTimeoutQueueMetric {
 /// Generic batch wrapper for any metric type.
 /// Serializes multiple metrics separated by newlines.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct MetricBatch<M: Metric> {
     pub metrics: Vec<M>,
 }
@@ -368,6 +440,10 @@ impl<M: Metric> Metric for MetricBatch<M> {
         ""
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         if self.metrics.is_empty() {
             return Ok(());

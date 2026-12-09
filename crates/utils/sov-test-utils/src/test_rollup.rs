@@ -98,6 +98,7 @@ pub struct RollupBuilderConfig<S: Spec> {
     pub aggregated_proof_block_jump: usize,
     pub max_infos_in_db: u64,
     pub max_channel_size: u64,
+    #[cfg(feature = "influxdb")]
     pub telegraf_address: sov_stf_runner::TelegrafSocketConfig,
     pub rollup_prover_config: RollupProverConfig,
     pub storage: StoragePath,
@@ -380,8 +381,11 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
             },
 
             monitoring: MonitoringConfig {
+                #[cfg(feature = "influxdb")]
                 telegraf_address: self.config.telegraf_address,
+                #[cfg(feature = "influxdb")]
                 max_datagram_size: None,
+                #[cfg(feature = "influxdb")]
                 max_pending_metrics: None,
                 tokio_runtime_metrics_interval_millis: 500,
                 rpc_aggregation: sov_stf_runner::RpcAggregationConfig::standard(),
@@ -411,6 +415,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
             aggregated_proof_block_jump: 1,
             rollup_prover_config: RollupProverConfig::Disabled,
             storage: storage_path,
+            #[cfg(feature = "influxdb")]
             telegraf_address: MonitoringConfig::standard().telegraf_address,
             axum_host: "127.0.0.1".to_string(),
             axum_port: 0,

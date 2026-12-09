@@ -52,6 +52,7 @@ pub(crate) fn track_admin_upgrade_failure(
 
 #[cfg(feature = "native")]
 mod implementation {
+    #[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
     use std::io::Write;
 
     use sov_metrics::Metric;
@@ -62,6 +63,7 @@ mod implementation {
     use crate::capabilities::ProcessProofError;
 
     #[derive(Debug)]
+    #[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
     struct LatestVerifiedProofMetric {
         final_slot_number: u64,
         execution_context: &'static str,
@@ -72,6 +74,10 @@ mod implementation {
             "sov_prover_incentives_latest_verified_proof"
         }
 
+        #[cfg(feature = "prometheus")]
+        fn track_in_prometheus(&self) {}
+
+        #[cfg(feature = "influxdb")]
         fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
             write!(
                 buffer,
@@ -84,6 +90,7 @@ mod implementation {
     }
 
     #[derive(Debug)]
+    #[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
     struct RejectedProofMetric {
         execution_context: &'static str,
         reason: &'static str,
@@ -94,6 +101,10 @@ mod implementation {
             "sov_prover_incentives_rejected_proof"
         }
 
+        #[cfg(feature = "prometheus")]
+        fn track_in_prometheus(&self) {}
+
+        #[cfg(feature = "influxdb")]
         fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
             write!(
                 buffer,
@@ -106,6 +117,7 @@ mod implementation {
     }
 
     #[derive(Debug)]
+    #[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
     struct AdminUpgradeMetric {
         execution_context: &'static str,
         status: AdminUpgradeMetricStatus,
@@ -118,6 +130,10 @@ mod implementation {
             "sov_prover_incentives_admin_upgrade"
         }
 
+        #[cfg(feature = "prometheus")]
+        fn track_in_prometheus(&self) {}
+
+        #[cfg(feature = "influxdb")]
         fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
             write!(
                 buffer,
@@ -172,6 +188,7 @@ mod implementation {
     }
 
     impl AdminUpgradeMetricStatus {
+        #[cfg(feature = "influxdb")]
         fn as_str(&self) -> &'static str {
             match self {
                 Self::Success => "success",
@@ -181,6 +198,7 @@ mod implementation {
     }
 
     impl AdminUpgradeMetricReason {
+        #[cfg(feature = "influxdb")]
         fn as_str(&self) -> &'static str {
             match self {
                 Self::Recorded => "recorded",

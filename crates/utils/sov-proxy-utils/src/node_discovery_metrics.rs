@@ -1,8 +1,10 @@
 use crate::node_discovery::ClusterMembership;
-use sov_metrics::write_escaped_field_value;
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct ClusterUpdateMetric {
     pub membership: ClusterMembership,
     /// `true` if this emission reflects an actual membership or leader change;
@@ -21,21 +23,28 @@ impl sov_metrics::Metric for ClusterUpdateMetric {
         "sov_proxy_cluster_update"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // Leader and follower IDs are fields, not tags, because each distinct
         // tag value creates a new InfluxDB series and cluster membership can
         // change often enough to cause high-cardinality storage/query overhead.
         write!(buffer, "{} current_leader=\"", self.measurement_name(),)?;
-        write_escaped_field_value(
+        sov_metrics::write_escaped_field_value(
             buffer,
             self.membership.leader_id.as_deref().unwrap_or("none"),
         )?;
         write!(buffer, "\",followers=\"")?;
-        write_escaped_field_value(buffer, &format!("{:?}", self.membership.followers))?;
+        sov_metrics::write_escaped_field_value(
+            buffer,
+            &format!("{:?}", self.membership.followers),
+        )?;
         write!(buffer, "\",cluster_changed={}", self.cluster_changed)?;
 
         write!(buffer, ",advertised_current_leader=\"")?;
-        write_escaped_field_value(
+        sov_metrics::write_escaped_field_value(
             buffer,
             self.advertised_membership
                 .leader_id
@@ -43,7 +52,7 @@ impl sov_metrics::Metric for ClusterUpdateMetric {
                 .unwrap_or("none"),
         )?;
         write!(buffer, "\",advertised_followers=\"")?;
-        write_escaped_field_value(
+        sov_metrics::write_escaped_field_value(
             buffer,
             &format!("{:?}", self.advertised_membership.followers),
         )?;
@@ -66,6 +75,7 @@ impl sov_metrics::Metric for ClusterUpdateMetric {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct ClusterUpdateFailureMetric {
     pub stage: &'static str,
 }
@@ -75,6 +85,10 @@ impl sov_metrics::Metric for ClusterUpdateFailureMetric {
         "sov_proxy_cluster_update_failure"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

@@ -1,7 +1,12 @@
 use sov_metrics::Metric;
-use std::{io::Write, time::Duration};
+use std::time::Duration;
+
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impl.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
+use std::io::Write;
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct EvmTxMetrics {
     pub total_time: Duration,
     pub fetch_state_time: Duration,
@@ -18,6 +23,10 @@ impl Metric for EvmTxMetrics {
         "sov_evm_tx"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let fields: &[(&str, Duration)] = &[
             ("total_time", self.total_time),

@@ -58,6 +58,16 @@ test-log = "0.2.16"
 proptest = { workspace = true }
 
 [features]
+influxdb = [
+	"sov-metrics/influxdb",
+	"sov-db/influxdb",
+	"sov-test-utils/influxdb"
+]
+prometheus = [
+	"sov-metrics/prometheus",
+	"sov-db/prometheus",
+	"sov-test-utils/prometheus"
+]
 arbitrary = [
 	"dep:arbitrary",
 	"dep:proptest",
