@@ -59,8 +59,6 @@ There are multiple options available:
 
 The default `MockDemoRollup` blueprint uses MockZkvm as the inner zkVM. Selecting `--zk-vm sp1` switches to SP1, which requires the SP1 guest ELF when proving is enabled.
 
-Selecting `--zk-vm mock-pq` (mock DA only) runs `MockPqDemoRollup`: the mock zkVM from `sov-mock-zkvm-pq`, with transactions signed using post-quantum ML-DSA-65 (FIPS 204, deterministic, empty context) instead of Ed25519. Its addresses are derived from SHA-256 of the 1952-byte public key, so the Ed25519 test keys and the addresses funded in the shared genesis files do not apply to it. Use a separate storage directory from the default rollup.
-
 By default, demo-rollup disables proving. To enable proving:
 
 - `export SOV_PROVER_MODE=prove` Run the rollup verifier and create a SNARK of execution.

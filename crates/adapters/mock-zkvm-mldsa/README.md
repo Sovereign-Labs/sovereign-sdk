@@ -1,4 +1,4 @@
-# `sov-mock-zkvm-pq`
+# `sov-mock-zkvm-mldsa`
 
 Mock implementation of zkVM for testing purposes, paired with a post-quantum
 [`CryptoSpec`](https://docs.rs/sov-rollup-interface): ML-DSA-65 signatures (FIPS 204), implemented

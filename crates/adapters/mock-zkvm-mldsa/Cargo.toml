@@ -1,5 +1,5 @@
 [package]
-name = "sov-mock-zkvm-pq"
+name = "sov-mock-zkvm-mldsa"
 description = "Mock zkVM implementation with ML-DSA (post-quantum) signatures"
 version.workspace = true
 edition.workspace = true
@@ -30,18 +30,18 @@ rand = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-sov-mock-zkvm-pq = { path = ".", features = ["native", "arbitrary"] }
+sov-mock-zkvm-mldsa = { path = ".", features = ["native", "arbitrary"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 default = []
 native = [
     "rand",
-    "sov-mock-zkvm-pq/native",
+    "sov-mock-zkvm-mldsa/native",
     "sov-rollup-interface/native",
 ]
 arbitrary = [
     "dep:arbitrary",
-    "sov-mock-zkvm-pq/arbitrary",
+    "sov-mock-zkvm-mldsa/arbitrary",
     "sov-rollup-interface/arbitrary",
 ]

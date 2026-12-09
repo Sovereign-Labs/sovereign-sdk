@@ -22,7 +22,6 @@ pub use sov_sequencer_registry::{SequencerConfig, SequencerRegistryConfig};
 pub use sov_state::config::Config as StorageConfig;
 
 /// Creates config for a rollup with some default settings, the config is used in demos and tests.
-use crate::runtime::DemoCryptoSpec;
 use crate::runtime::GenesisConfig;
 use crate::runtime::Runtime;
 
@@ -80,7 +79,6 @@ pub fn create_genesis_config<S: Spec>(
 ) -> anyhow::Result<<Runtime<S> as RuntimeTrait<S>>::GenesisConfig>
 where
     S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
-    S::CryptoSpec: DemoCryptoSpec,
 {
     let bank_config: BankConfig<S> = read_genesis_json(&genesis_paths.bank_genesis_path)?;
 

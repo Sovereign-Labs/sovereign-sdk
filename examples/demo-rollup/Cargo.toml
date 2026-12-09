@@ -53,7 +53,6 @@ demo-stf = { workspace = true, features = ["native"] }
 # `mock_da` pulls mock-da + sp1; `celestia_da` pulls celestia + risc0. See [features].
 # `sov-mock-zkvm` stays non-optional (outer VM for both DAs + light-client mock verifier).
 sov-mock-da = { workspace = true, features = ["native"], optional = true }
-sov-mock-zkvm-pq = { workspace = true, features = ["native"], optional = true }
 sov-sp1-adapter = { workspace = true, features = ["native"], optional = true }
 sp1 = { path = "./provers/sp1", optional = true }
 sov-celestia-adapter = { workspace = true, features = ["native"], optional = true }
@@ -157,14 +156,14 @@ default = ["mock_da"]
 # Features are split by DA layer; each bundles that DA's zkVM(s). The zkVM is then
 # chosen at runtime via `--zk-vm`. Compile time is dominated by zkVM guest builds, so
 # splitting this way lets a build skip the other DA's guests entirely:
-#   mock_da:     mock-DA rollups w/ MockZkvm, MockZkvm-PQ + SP1 -> builds 2 SP1 guests (mock + aggregation)
+#   mock_da:     mock-DA rollups w/ MockZkvm + SP1   -> builds 2 SP1 guests (mock + aggregation)
 #   celestia_da: Celestia rollup w/ Risc0 + MockZkvm -> builds the risc0 guest(s)
 # `--all-features` compiles BOTH DAs (and all their guests); `--da-layer`/`--zk-vm`
 # select at runtime. When both DA features are enabled, mock_da is the default DA
 # (the `--da-layer` default is `mock`), so `--all-features` runs normally without
 # extra flags. A combo whose feature isn't compiled in bails at startup.
-mock_da = ["dep:sov-mock-da", "dep:sov-mock-zkvm-pq", "dep:sov-sp1-adapter", "dep:sp1", "demo-stf/sp1"]
-celestia_da = ["dep:sov-celestia-adapter", "dep:sov-risc0-adapter", "dep:risc0", "demo-stf/risc0"]
+mock_da = ["dep:sov-mock-da", "dep:sov-sp1-adapter", "dep:sp1"]
+celestia_da = ["dep:sov-celestia-adapter", "dep:sov-risc0-adapter", "dep:risc0"]
 
 da-migration-script = [
     # The migration binary bridges both DAs (references MockDemoRollup + CelestiaDemoRollup).

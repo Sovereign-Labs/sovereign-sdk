@@ -21,7 +21,6 @@ pub fn build_send_tx<S>(
     recipient_seed: u64,
 ) -> TransactionType<RT<S>, S>
 where
-    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     S: Spec<Address = MultiAddressEvmSolana>,
 {
     let mut credential = [0xab; 32];
@@ -57,7 +56,6 @@ fn generate_initial_slots<Sm, S>(
     nonces: &mut HashMap<<S::CryptoSpec as CryptoSpec>::PublicKey, u64>,
 ) -> (TokenId, BenchmarkMessages)
 where
-    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Sm: ForklessStorageManager,
     S: Spec<
         OuterZkvm = MockZkvm,
@@ -121,7 +119,6 @@ pub fn generate_transfers<S, Sm>(
     runner: &mut TestRunner<RT<S>, S, Sm>,
 ) -> BenchmarkMessages
 where
-    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Sm: ForklessStorageManager,
     S: Spec<
         OuterZkvm = MockZkvm,
@@ -161,7 +158,6 @@ where
 /// Prefills the state with benchmark transactions
 pub fn prefill_state<Sm, S>(roles: &Roles<S>, runner: &mut TestRunner<RT<S>, S, Sm>) -> TokenId
 where
-    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Sm: ForklessStorageManager,
     S: Spec<
         OuterZkvm = MockZkvm,

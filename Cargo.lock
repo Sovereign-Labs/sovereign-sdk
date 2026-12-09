@@ -3697,18 +3697,15 @@ dependencies = [
  "sov-kernels",
  "sov-mock-da",
  "sov-mock-zkvm",
- "sov-mock-zkvm-pq",
  "sov-modules-api",
  "sov-modules-stf-blueprint",
  "sov-operator-incentives",
  "sov-paymaster",
  "sov-prover-incentives",
- "sov-risc0-adapter",
  "sov-rollup-apis",
  "sov-rollup-interface",
  "sov-sequencer-registry",
  "sov-solana-offchain-auth",
- "sov-sp1-adapter",
  "sov-state",
  "sov-synthetic-load",
  "sov-test-modules",
@@ -11725,7 +11722,6 @@ dependencies = [
  "sov-migrations",
  "sov-mock-da",
  "sov-mock-zkvm",
- "sov-mock-zkvm-pq",
  "sov-modules-api",
  "sov-modules-macros",
  "sov-modules-rollup-blueprint",
@@ -12240,7 +12236,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "sov-mock-zkvm-pq"
+name = "sov-mock-zkvm-mldsa"
 version = "0.3.0"
 dependencies = [
  "anyhow",
@@ -12254,7 +12250,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sov-mock-zkvm-pq",
+ "sov-mock-zkvm-mldsa",
  "sov-rollup-interface",
  "sov-universal-wallet",
  "thiserror 2.0.18",

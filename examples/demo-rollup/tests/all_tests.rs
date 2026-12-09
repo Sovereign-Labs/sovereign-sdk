@@ -3,7 +3,6 @@ mod evm;
 mod external_mock_da;
 mod forced_sequencer_registration;
 mod migrations;
-mod mock_pq;
 mod prover;
 mod replica;
 mod rest_api;

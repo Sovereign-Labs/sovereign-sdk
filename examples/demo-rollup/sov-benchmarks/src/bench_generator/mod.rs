@@ -81,7 +81,6 @@ where
 
 impl<S: Spec> Benchmark<S>
 where
-    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
     S: Serialize + DeserializeOwned,
 {

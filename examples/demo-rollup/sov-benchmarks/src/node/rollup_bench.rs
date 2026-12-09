@@ -13,7 +13,6 @@ use sov_test_utils::MockZkvm;
 
 fn run_spec<S, Sm>(c: &mut Criterion, name: &str, senders_count: u64, bench_after_blocks: u64)
 where
-    S::CryptoSpec: demo_stf::runtime::DemoCryptoSpec,
     Sm: ForklessStorageManager,
     S: Spec<
         InnerZkvm = MockZkvm,

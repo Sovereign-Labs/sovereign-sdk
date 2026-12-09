@@ -10,7 +10,7 @@ resolver = "2"
 [dependencies]
 sp1-zkvm = { version = "6.2.2" }
 sov-mock-da = { path = "../../../../../crates/adapters/mock-da" }
-demo-stf = { path = "../../../stf", features = ["sp1"] }
+demo-stf = { path = "../../../stf" }
 sov-metrics = { path = "../../../../../crates/full-node/sov-metrics", optional = true }
 sov-sp1-adapter = { path = "../../../../../crates/adapters/sp1" }
 sov-modules-api = { path = "../../../../../crates/module-system/sov-modules-api" }
