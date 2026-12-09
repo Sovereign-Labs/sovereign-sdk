@@ -916,6 +916,19 @@ where
         reason: &'static str,
     ) {
         let mut inner = self.get_inner_with_timing(reason).await;
+        // A proof signed with a rotated-away DA key is dropped on chain, so it must not consume
+        // a sequence number. The prover is not told: after the restart it resumes from on-chain
+        // state, as long as its inputs were not pruned (`max_number_of_transitions_in_db`).
+        let registry_da_address = inner.registry_preferred_da_address();
+        if registry_da_address != Some(inner.executor.da_address) {
+            tracing::warn!(
+                blob_id,
+                ?registry_da_address,
+                node_da_address = %inner.executor.da_address,
+                "This node's DA address is no longer the preferred sequencer's; dropping the proof blob."
+            );
+            return;
+        }
         let sequence_number = inner.take_sequence_number_for_proof();
         let proof_bytes =
             proof_bytes(&data.0, sequence_number).expect("Serialization to vec is infallible");

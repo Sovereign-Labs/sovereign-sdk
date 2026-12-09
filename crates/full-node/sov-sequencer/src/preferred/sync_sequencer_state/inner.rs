@@ -561,6 +561,14 @@ where
             .check_replica_status_or_ok_for_leader()?;
 
         self.is_ready.as_ref().map_err(|details| details.clone())?;
+
+        // Only when a batch would have to be started, like `do_batch_start`: this runs for every
+        // transaction and the registry read clones the checkpoint.
+        if !self.executor.has_in_progress_batch()
+            && self.registry_preferred_da_address() != Some(self.executor.da_address)
+        {
+            return Err(SequencerNotReadyDetails::PreferredSequencerDaAddressRotated);
+        }
         Ok(())
     }
 
@@ -662,6 +670,19 @@ where
     fn current_height(&self) -> RollupHeight {
         self.executor.checkpoint.rollup_height_to_access()
     }
+
+    /// The preferred sequencer's DA address in the registry, as of the sequencer's latest state.
+    pub(crate) fn registry_preferred_da_address(
+        &self,
+    ) -> Option<<S::Da as sov_modules_api::DaSpec>::Address> {
+        sov_modules_api::capabilities::SequencerRemuneration::preferred_sequencer(
+            &Rt::default().sequencer_remuneration(),
+            &mut self
+                .executor
+                .checkpoint
+                .clone_with_empty_witness_dropping_temp_cache(),
+        )
+    }
 }
 
 // Methods in this block are shared between Master and Replica.
@@ -688,6 +709,19 @@ where
                     height_to_stop_at,
                 });
             }
+        }
+
+        // One of this node's own batches moved the preferred sequencer to another DA address.
+        // That batch may not be on DA yet, so the node keeps publishing and only stops producing,
+        // until the operator restarts it with the new DA signing key.
+        let registry_da_address = self.registry_preferred_da_address();
+        if registry_da_address != Some(self.executor.da_address) {
+            warn!(
+                ?registry_da_address,
+                node_da_address = %self.executor.da_address,
+                "This node's DA address is no longer the preferred sequencer's; no batch is started."
+            );
+            return Err(BatchCreationError::NotPreferredSequencer);
         }
 
         if self.batch_blob_sender_status().is_busy() {

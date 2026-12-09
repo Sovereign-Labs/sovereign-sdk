@@ -523,6 +523,11 @@ where
                     BatchCreationError::DatabaseError(e) => {
                         return Err(database_error_500(e));
                     }
+                    BatchCreationError::NotPreferredSequencer => {
+                        return Err(error_not_fully_synced(
+                            SequencerNotReadyDetails::PreferredSequencerDaAddressRotated,
+                        ));
+                    }
                     BatchCreationError::PreferredSequencerAtStopHeight {
                         height_to_stop_at,
                         current_height,
@@ -1189,6 +1194,11 @@ pub enum BatchCreationError {
         /// The rollup height at which the preferred sequencer will stop creating new batches.
         height_to_stop_at: RollupHeight,
     },
+    /// This node's own batches moved the preferred sequencer to another DA address.
+    #[error(
+        "This node's DA address is no longer the preferred sequencer's. Cannot create a new batch."
+    )]
+    NotPreferredSequencer,
 }
 
 #[cfg(test)]
