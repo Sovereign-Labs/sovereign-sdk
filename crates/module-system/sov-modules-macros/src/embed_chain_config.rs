@@ -34,8 +34,12 @@ pub fn expand_embed_chain_config(input: &EmbedChainConfigInput) -> syn::Result<T
     // On targets without a supported patchable-section format the record is embedded as a plain
     // static: the build-time chain configuration still works, it just cannot be patched
     // post-link.
+    //
+    // The static is deliberately not `#[used]`: the volatile read in `sov-modules-api` already
+    // keeps the record in every binary that reads the chain configuration, while `#[used]` would
+    // force every binary linking `sov-modules-api` (including each doctest) to pull in the
+    // chain-config code and everything it references.
     Ok(quote::quote!(
-        #[used]
         #[cfg_attr(any(target_os = "linux", target_os = "zkvm"), unsafe(link_section = #elf_section))]
         #[cfg_attr(target_os = "macos", unsafe(link_section = #macho_section))]
         static #name: [u8; #len] = *#bytes;
