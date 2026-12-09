@@ -62,6 +62,24 @@ strum = { workspace = true }
 tracing = { workspace = true }
 
 [features]
+influxdb = [
+	"native",
+	"sov-metrics/influxdb",
+	"sov-hyperlane-integration/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-sequencer/influxdb",
+	"sov-state/influxdb",
+	"sov-test-utils/influxdb"
+]
+prometheus = [
+	"native",
+	"sov-metrics/prometheus",
+	"sov-hyperlane-integration/prometheus",
+	"sov-modules-api/prometheus",
+	"sov-sequencer/prometheus",
+	"sov-state/prometheus",
+	"sov-test-utils/prometheus"
+]
 default = []
 evm = ["dep:sov-address", "sov-address?/evm"]
 arbitrary = [

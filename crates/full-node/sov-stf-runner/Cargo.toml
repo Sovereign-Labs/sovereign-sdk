@@ -61,3 +61,23 @@ sov-modules-api = { workspace = true, features = ["native"] }
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-mock-zkvm = { workspace = true, features = ["native"] }
 sov-test-utils = { workspace = true }
+
+[features]
+influxdb = [
+	"sov-metrics/influxdb",
+	"sov-db/influxdb",
+	"sov-full-node-configs/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-sequencer/influxdb",
+	"sov-state/influxdb",
+	"sov-test-utils/influxdb"
+]
+prometheus = [
+	"sov-metrics/prometheus",
+	"sov-db/prometheus",
+	"sov-full-node-configs/prometheus",
+	"sov-modules-api/prometheus",
+	"sov-sequencer/prometheus",
+	"sov-state/prometheus",
+	"sov-test-utils/prometheus"
+]

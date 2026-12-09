@@ -10,6 +10,7 @@ pub struct InFlightBlob<Da: DaSpec> {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct InFlightBlobInfo<Da: DaSpec> {
     pub blob_iid: BlobInternalId,
     pub start_time: std::time::Instant,
@@ -20,6 +21,7 @@ pub struct InFlightBlobInfo<Da: DaSpec> {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct InFlightBlobsCount {
     pub batch: u64,
     pub proof: u64,

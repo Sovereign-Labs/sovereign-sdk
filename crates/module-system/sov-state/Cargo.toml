@@ -43,6 +43,16 @@ sov-mock-da = { workspace = true, features = ["native"] }
 tempfile = { workspace = true }
 
 [features]
+influxdb = [
+	"native",
+	"sov-metrics/influxdb",
+	"sov-db?/influxdb"
+]
+prometheus = [
+	"native",
+	"sov-metrics/prometheus",
+	"sov-db?/prometheus"
+]
 arbitrary = [
 	"dep:arbitrary",
 	"dep:proptest",

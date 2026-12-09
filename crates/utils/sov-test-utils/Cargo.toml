@@ -72,6 +72,26 @@ rockbound = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 
 [features]
+influxdb = [
+	"sov-blob-sender/influxdb",
+	"sov-db/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-modules-rollup-blueprint/influxdb",
+	"sov-prover-incentives/influxdb",
+	"sov-sequencer/influxdb",
+	"sov-state/influxdb",
+	"sov-stf-runner/influxdb"
+]
+prometheus = [
+	"sov-blob-sender/prometheus",
+	"sov-db/prometheus",
+	"sov-modules-api/prometheus",
+	"sov-modules-rollup-blueprint/prometheus",
+	"sov-prover-incentives/prometheus",
+	"sov-sequencer/prometheus",
+	"sov-state/prometheus",
+	"sov-stf-runner/prometheus"
+]
 arbitrary = [
 	"sov-db/arbitrary",
 	"sov-mock-zkvm/arbitrary",

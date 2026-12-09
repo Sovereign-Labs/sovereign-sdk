@@ -30,3 +30,18 @@ sov-bank = { workspace = true, features = ["native"] }
 sov-prover-incentives = { workspace = true, features = ["native"] }
 sov-sequencer-registry = { workspace = true, features = ["native"] }
 sov-value-setter = { workspace = true, features = ["native"] }
+
+[features]
+default = ["influxdb"]
+influxdb = [
+	"sov-metrics/influxdb",
+	"sov-full-node-configs/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-prover-incentives/influxdb"
+]
+prometheus = [
+	"sov-metrics/prometheus",
+	"sov-full-node-configs/prometheus",
+	"sov-modules-api/prometheus",
+	"sov-prover-incentives/prometheus"
+]

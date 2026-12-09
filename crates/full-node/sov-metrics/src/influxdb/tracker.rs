@@ -1,20 +1,30 @@
-//! Implementation for the [`MetricsTracker`] for Influxdb.
+//! Implementation of the [`MetricsTracker`] and the metrics emitted by the SDK.
 
 use std::fmt::Debug;
+// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
+#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
-use std::sync::OnceLock;
 
-use crate::influxdb::KnownMetric;
-use crate::influxdb::{
-    publisher, safe_telegraf_string, write_metadata_fields_for_telegraf, Metric, SubmittableMetric,
-    SubmittableMetricKind, DROPPED_METRICS_COUNT,
-};
+use crate::influxdb::{KnownMetric, Metric};
 use crate::{MetricsTracker, MonitoringConfig};
 use sov_shutdown::{BackgroundHandle, FutureOrShutdownOutput, SecondaryShutdownController};
 
-pub(crate) static METRICS_TRACKER: OnceLock<MetricsTracker> = OnceLock::new();
+#[cfg(feature = "influxdb")]
+pub(crate) static METRICS_TRACKER: std::sync::OnceLock<MetricsTracker> = std::sync::OnceLock::new();
 
 /// Spawns task that published metrics in the background.
+///
+/// Only the `influxdb` backend has a background publisher; otherwise this returns `None`.
+#[cfg(not(feature = "influxdb"))]
+pub fn init_metrics_tracker(
+    _config: &MonitoringConfig,
+    _secondary_shutdown_controller: &SecondaryShutdownController,
+) -> Option<BackgroundHandle<()>> {
+    None
+}
+
+/// Spawns task that published metrics in the background.
+#[cfg(feature = "influxdb")]
 pub fn init_metrics_tracker(
     config: &MonitoringConfig,
     secondary_shutdown_controller: &SecondaryShutdownController,
@@ -24,7 +34,7 @@ pub fn init_metrics_tracker(
     let secondary_shutdown_controller = secondary_shutdown_controller.clone();
     if METRICS_TRACKER.get().is_none() {
         let handle = BackgroundHandle::spawn("metrics-publisher", async move {
-            publisher::metrics_publisher_task(
+            super::publisher::metrics_publisher_task(
                 receiver,
                 &config_for_task,
                 secondary_shutdown_controller,
@@ -32,7 +42,7 @@ pub fn init_metrics_tracker(
             .await;
         });
         tracing::debug!(?config, "Metrics tracker initialized");
-        match OnceLock::set(&METRICS_TRACKER, MetricsTracker { sender }) {
+        match std::sync::OnceLock::set(&METRICS_TRACKER, MetricsTracker { sender }) {
             Ok(_) => Some(handle),
             Err(_) => {
                 tracing::trace!("Metrics have been initialized in another thread already, terminating this task");
@@ -54,6 +64,7 @@ impl MetricsTracker {
     /// external SDK users whose downstream code still depends on it.
     pub fn submit_inline(&self, measurement: &'static str, rest: impl ToString) {
         #[derive(Debug)]
+        #[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
         struct InlineMetric(&'static str, String);
 
         impl Metric for InlineMetric {
@@ -61,6 +72,10 @@ impl MetricsTracker {
                 self.0
             }
 
+            #[cfg(feature = "prometheus")]
+            fn track_in_prometheus(&self) {}
+
+            #[cfg(feature = "influxdb")]
             fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
                 write!(buffer, "{} {}", self.measurement_name(), self.1)
             }
@@ -76,22 +91,35 @@ impl MetricsTracker {
 
     /// Submits a metric with a timestamp.
     pub fn submit_known_metric(&self, measurement: impl KnownMetric + 'static) {
-        let metric = measurement.to_known_submittable();
-
-        if self.sender.try_send(metric).is_err() {
-            DROPPED_METRICS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        };
+        #[cfg(feature = "influxdb")]
+        self.send_to_publisher(measurement.to_known_submittable());
+        #[cfg(feature = "prometheus")]
+        measurement.track_in_prometheus();
+        #[cfg(not(any(feature = "influxdb", feature = "prometheus")))]
+        let _ = measurement;
     }
 
     /// Submits a metric with a timestamp.
+    ///
+    /// Prometheus samples carry no timestamp, so `timestamp` is only used by the `influxdb` backend.
     pub fn submit_with_time(&self, timestamp: u128, measurement: impl Metric + 'static) {
-        let metric = SubmittableMetric::new(
+        #[cfg(feature = "influxdb")]
+        self.send_to_publisher(super::SubmittableMetric::new(
             super::SubmittableMetricKind::Boxed(Box::new(measurement)),
             timestamp,
-        );
+        ));
+        #[cfg(feature = "prometheus")]
+        measurement.track_in_prometheus();
+        #[cfg(not(feature = "influxdb"))]
+        let _ = timestamp;
+        #[cfg(not(any(feature = "influxdb", feature = "prometheus")))]
+        let _ = measurement;
+    }
 
+    #[cfg(feature = "influxdb")]
+    fn send_to_publisher(&self, metric: super::SubmittableMetric) {
         if self.sender.try_send(metric).is_err() {
-            DROPPED_METRICS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::DROPPED_METRICS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         };
     }
 
@@ -204,6 +232,7 @@ pub struct RunnerMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct RunnerDaMetrics {
     pub da_height: u64,
     pub rollup_height: u64,
@@ -214,6 +243,7 @@ pub(crate) struct RunnerDaMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct RunnerCountMetrics {
     pub da_height: u64,
     pub batches: u64,
@@ -224,6 +254,7 @@ pub(crate) struct RunnerCountMetrics {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct RunnerTimeMetrics {
     pub da_height: u64,
     pub process_slot_time: std::time::Duration,
@@ -341,6 +372,10 @@ impl Metric for RunnerDaMetrics {
         "sov_rollup_runner_da"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -366,6 +401,10 @@ impl Metric for RunnerCountMetrics {
         "sov_rollup_runner_counts"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -386,6 +425,10 @@ impl Metric for RunnerTimeMetrics {
         "sov_rollup_runner_times_us"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -407,6 +450,10 @@ impl Metric for RunnerProcessStfChangesMetrics {
         "sov_runner_process_stf_changes"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -435,6 +482,10 @@ impl Metric for TransactionProcessingMetrics {
         "sov_rollup_transaction_execution_us"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -462,8 +513,9 @@ impl Metric for TransactionProcessingMetrics {
 }
 
 impl KnownMetric for TransactionProcessingMetrics {
-    fn to_known_submittable(self) -> SubmittableMetric {
-        SubmittableMetric::now(SubmittableMetricKind::TransactionProcessing(self))
+    #[cfg(feature = "influxdb")]
+    fn to_known_submittable(self) -> super::SubmittableMetric {
+        super::SubmittableMetric::now(super::SubmittableMetricKind::TransactionProcessing(self))
     }
 }
 
@@ -472,6 +524,10 @@ impl Metric for SlotProcessingMetrics {
         "sov_rollup_slot_execution_time_us"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -501,6 +557,10 @@ impl Metric for UserSpaceSlotProcessingMetrics {
         "sov_rollup_slot_execution_time_us"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -550,6 +610,10 @@ impl Metric for BatchMetrics {
         "sov_rollup_batch_processing"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -563,8 +627,9 @@ impl Metric for BatchMetrics {
 }
 
 impl KnownMetric for BatchMetrics {
-    fn to_known_submittable(self) -> SubmittableMetric {
-        SubmittableMetric::now(SubmittableMetricKind::Batch(self))
+    #[cfg(feature = "influxdb")]
+    fn to_known_submittable(self) -> super::SubmittableMetric {
+        super::SubmittableMetric::now(super::SubmittableMetricKind::Batch(self))
     }
 }
 
@@ -585,9 +650,13 @@ impl Metric for RpcMetrics {
         "sov_rollup_rpc_handlers"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // TODO: Avoid allocating with safe_telegraf_string if needed for perf.
-        let request_name = safe_telegraf_string(self.request_name);
+        let request_name = super::safe_telegraf_string(self.request_name);
         let status = self.status;
         let processing_time_us = self.handler_processing_time.as_micros();
         write!(
@@ -599,8 +668,9 @@ impl Metric for RpcMetrics {
 }
 
 impl KnownMetric for RpcMetrics {
-    fn to_known_submittable(self) -> SubmittableMetric {
-        SubmittableMetric::now(SubmittableMetricKind::Rpc(self))
+    #[cfg(feature = "influxdb")]
+    fn to_known_submittable(self) -> super::SubmittableMetric {
+        super::SubmittableMetric::now(super::SubmittableMetricKind::Rpc(self))
     }
 }
 
@@ -628,6 +698,10 @@ impl Metric for HttpMetrics {
         "sov_rollup_http_handlers"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -646,8 +720,9 @@ impl Metric for HttpMetrics {
 }
 
 impl KnownMetric for HttpMetrics {
-    fn to_known_submittable(self) -> SubmittableMetric {
-        SubmittableMetric::now(SubmittableMetricKind::Http(self))
+    #[cfg(feature = "influxdb")]
+    fn to_known_submittable(self) -> super::SubmittableMetric {
+        super::SubmittableMetric::now(super::SubmittableMetricKind::Http(self))
     }
 }
 
@@ -673,7 +748,7 @@ impl Metric for ZkVmExecutionChunk {
         "sov_rollup_zkvm"
     }
 
-    #[cfg(feature = "gas-constant-estimation")]
+    #[cfg(all(feature = "influxdb", feature = "gas-constant-estimation"))]
     fn write_to_csv(&self, writers: &mut super::csv_helper::CsvWriters) -> std::io::Result<()> {
         let writer = &mut writers.zk_vm_writer;
 
@@ -694,6 +769,10 @@ impl Metric for ZkVmExecutionChunk {
         Ok(())
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // `name` is the only tag (bounded — one value per `#[cycle_tracker]`-annotated
         // function identifier). `metadata` is emitted as string *fields* rather than tags
@@ -708,7 +787,7 @@ impl Metric for ZkVmExecutionChunk {
             self.free_heap_bytes,
             self.memory_used
         )?;
-        write_metadata_fields_for_telegraf(buffer, &self.metadata)
+        super::write_metadata_fields_for_telegraf(buffer, &self.metadata)
     }
 }
 
@@ -735,6 +814,10 @@ impl Metric for ZkProvingTime {
         "sov_rollup_zkvm_proving"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -748,12 +831,14 @@ impl Metric for ZkProvingTime {
 }
 
 /// Metrics for dropped metrics
+#[cfg(feature = "influxdb")]
 #[derive(Debug)]
 pub struct DroppedMetrics {
     /// The number of metrics that have been dropped since last report
     pub dropped_metrics: usize,
 }
 
+#[cfg(feature = "influxdb")]
 impl Metric for DroppedMetrics {
     fn measurement_name(&self) -> &'static str {
         "sov_rollup_dropped_metrics"
@@ -775,6 +860,10 @@ impl Metric for tokio_metrics::RuntimeMetrics {
         "sov_rollup_tokio_runtime"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let workers_count = self.workers_count;
         let total_park_count = self.total_park_count;
@@ -851,6 +940,10 @@ impl Metric for RateLimiterMetrics {
         "sov_rollup_rate_limiter"
     }
 
+    #[cfg(feature = "prometheus")]
+    fn track_in_prometheus(&self) {}
+
+    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

@@ -7,6 +7,7 @@ mod hygienic_module_info;
 mod cycle_macro;
 
 #[cfg(all(feature = "gas-constant-estimation", feature = "native"))]
+#[cfg(feature = "influxdb")]
 mod metrics;
 
 mod module_info;

@@ -34,6 +34,7 @@ risc0-zkvm-platform = { workspace = true, features = ["export-syscalls"], option
 sp1-lib = { workspace = true, default-features = false, optional = true }
 
 chrono = { workspace = true, optional = true }
+prometheus = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 sov-metrics = { path = ".", features = ["native"] }
@@ -64,4 +65,14 @@ native = [
 	"dep:tokio-metrics",
 	"dep:sov-shutdown",
 	"sov-metrics/native",
+]
+# Metrics backends. Mutually exclusive: enable at most one.
+influxdb = [
+	"native",
+	"sov-metrics/influxdb"
+]
+prometheus = [
+	"native",
+	"dep:prometheus",
+	"sov-metrics/prometheus"
 ]

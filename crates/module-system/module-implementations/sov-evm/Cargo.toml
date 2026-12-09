@@ -98,6 +98,22 @@ name = "ecrecover"
 harness = false
 
 [features]
+influxdb = [
+	"native",
+	"sov-metrics/influxdb",
+	"sov-evm/influxdb",
+	"sov-modules-api/influxdb",
+	"sov-state/influxdb",
+	"sov-test-utils/influxdb"
+]
+prometheus = [
+	"native",
+	"sov-metrics/prometheus",
+	"sov-evm/prometheus",
+	"sov-modules-api/prometheus",
+	"sov-state/prometheus",
+	"sov-test-utils/prometheus"
+]
 arbitrary = [
 	"dep:arbitrary",
 	"alloy-eips/arbitrary",
