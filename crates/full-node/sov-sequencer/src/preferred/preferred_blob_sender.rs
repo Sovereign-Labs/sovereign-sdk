@@ -2,7 +2,7 @@ use sov_blob_sender::BlobExecutionStatus;
 use sov_blob_sender::{BlobInternalId, BlobSender, BlobToSend};
 use sov_blob_storage::{PreferredBatchData, PreferredProofData};
 use sov_db::ledger_db::LedgerDb;
-use sov_modules_api::TxHash;
+use sov_modules_api::{FullyBakedTx, TxHash};
 use sov_rollup_interface::node::da::DaService;
 use sov_shutdown::{BackgroundHandle, PrimaryShutdownController};
 use std::{
@@ -21,11 +21,23 @@ use crate::preferred::db::SequencerRole;
 use crate::PreferredProofDataBytes;
 use crate::{common::TxStatusBlobSenderHooks, TxStatusManager};
 
+/// Rewrites a batch before it is published to DA; see
+/// [`sov_modules_api::capabilities::TransactionAuthenticator::prepare_batch_for_da`].
+pub type PrepareBatchForDa = fn(&[FullyBakedTx]) -> anyhow::Result<Option<Vec<FullyBakedTx>>>;
+
+/// How batches are serialized for the DA layer.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchEncoder {
+    pub(crate) prepare: PrepareBatchForDa,
+    pub(crate) max_batch_size_bytes: usize,
+}
+
 /// Wrapper around [`BlobSender`] with preferred blob -specific logic.
 pub struct PreferredBlobSender<Da: DaService> {
     inner: Option<BlobSender<Da, TxStatusBlobSenderHooks<Da::Spec>, LedgerDb>>,
     nb_of_concurrent_batch_blob_submissions: Arc<AtomicUsize>,
     nb_of_concurrent_proof_blob_submissions: Arc<AtomicUsize>,
+    encoder: BatchEncoder,
 }
 
 impl<Da: DaService> PreferredBlobSender<Da> {
@@ -39,6 +51,7 @@ impl<Da: DaService> PreferredBlobSender<Da> {
         blob_processing_timeout: Duration,
         blobs_sender_channel: broadcast::Sender<BlobExecutionStatus<Da::Spec>>,
         seq_role: SequencerRole,
+        encoder: BatchEncoder,
     ) -> anyhow::Result<(Self, Option<BackgroundHandle<()>>)> {
         let nb_of_concurrent_batch_blob_submissions = Arc::new(AtomicUsize::new(0));
         let nb_of_concurrent_proof_blob_submissions = Arc::new(AtomicUsize::new(0));
@@ -48,6 +61,7 @@ impl<Da: DaService> PreferredBlobSender<Da> {
                     inner: None,
                     nb_of_concurrent_batch_blob_submissions,
                     nb_of_concurrent_proof_blob_submissions,
+                    encoder,
                 },
                 None,
             )),
@@ -58,7 +72,7 @@ impl<Da: DaService> PreferredBlobSender<Da> {
                 //  2. DB corruption.
                 //  3. Node crash at an inconvenient time.
                 // Let's restore all missing blob data to make sure they land on the DA.
-                let blobs_to_send = create_blobs_to_send(all_completed_blobs)?;
+                let blobs_to_send = create_blobs_to_send(all_completed_blobs, encoder)?;
                 let (inner, blob_sender_handle) = BlobSender::new(
                     da.clone(),
                     ledger_db,
@@ -78,6 +92,7 @@ impl<Da: DaService> PreferredBlobSender<Da> {
                         inner: Some(inner),
                         nb_of_concurrent_batch_blob_submissions,
                         nb_of_concurrent_proof_blob_submissions,
+                        encoder,
                     },
                     Some(blob_sender_handle),
                 ))
@@ -111,7 +126,9 @@ impl<Da: DaService> PreferredBlobSender<Da> {
         };
 
         let blob_id = batch.blob_id;
-        let data = batch_bytes(batch)?;
+        // Preparing the batch may be expensive (e.g. proving an aggregate signature proof).
+        let encoder = self.encoder;
+        let data = tokio::task::spawn_blocking(move || batch_bytes(batch, encoder)).await??;
 
         inner.publish_batch_blob(data, blob_id).await?;
 
@@ -175,8 +192,9 @@ impl<Da: DaService> PreferredBlobSender<Da> {
     }
 }
 
-pub fn create_blobs_to_send(
+pub(crate) fn create_blobs_to_send(
     completed_blobs: Vec<ReadBlob>,
+    encoder: BatchEncoder,
 ) -> anyhow::Result<Vec<(BlobToSend, BlobInternalId)>> {
     let mut blobs_to_send = Vec::new();
 
@@ -184,7 +202,7 @@ pub fn create_blobs_to_send(
         match blob {
             ReadBlob::Batch(batch) => {
                 let blob_id = batch.blob_id;
-                let data = batch_bytes(batch)?;
+                let data = batch_bytes(batch, encoder)?;
                 blobs_to_send.push((BlobToSend::Batch { data }, blob_id));
             }
             ReadBlob::Proof {
@@ -217,13 +235,44 @@ pub(crate) fn proof_bytes(
     Ok(PreferredProofDataBytes(borsh::to_vec(&blob)?.into()))
 }
 
-fn batch_bytes(batch: ReadBatch) -> anyhow::Result<Arc<[u8]>> {
-    Ok(borsh::to_vec::<PreferredBatchData>(&PreferredBatchData {
-        sequence_number: batch.sequence_number,
-        visible_slots_to_advance: batch.visible_slots_to_advance,
-        data: batch.txs,
-    })?
-    .into())
+fn batch_bytes(batch: ReadBatch, encoder: BatchEncoder) -> anyhow::Result<Arc<[u8]>> {
+    let encode = |txs: Arc<Vec<FullyBakedTx>>| {
+        borsh::to_vec::<PreferredBatchData>(&PreferredBatchData {
+            sequence_number: batch.sequence_number,
+            visible_slots_to_advance: batch.visible_slots_to_advance,
+            data: txs,
+        })
+    };
+    let original = encode(batch.txs.clone())?;
+    // The local DB keeps the original transactions; only the DA copy is rewritten. Publishing the
+    // original is always valid, so any failure here falls back to it.
+    match (encoder.prepare)(&batch.txs) {
+        Ok(Some(prepared)) => {
+            let prepared = encode(Arc::new(prepared))?;
+            if prepared.len() <= encoder.max_batch_size_bytes {
+                debug!(
+                    sequence_number = batch.sequence_number,
+                    original_len = original.len(),
+                    prepared_len = prepared.len(),
+                    "Publishing rewritten batch"
+                );
+                return Ok(prepared.into());
+            }
+            tracing::warn!(
+                sequence_number = batch.sequence_number,
+                prepared_len = prepared.len(),
+                max_batch_size_bytes = encoder.max_batch_size_bytes,
+                "Rewritten batch exceeds the maximum batch size; publishing the original"
+            );
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            sequence_number = batch.sequence_number,
+            error = %e,
+            "Failed to rewrite batch for DA; publishing the original"
+        ),
+    }
+    Ok(original.into())
 }
 
 fn preferred_blob_sequence_number(blob: &BlobToSend) -> anyhow::Result<u64> {

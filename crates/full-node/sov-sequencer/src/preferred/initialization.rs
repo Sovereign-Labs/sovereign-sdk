@@ -124,6 +124,10 @@ where
             Duration::from_secs(config.blob_processing_timeout_secs),
             blobs_sender_channel.clone(),
             seq_role,
+            preferred_blob_sender::BatchEncoder {
+                prepare: <Rt::Auth as sov_modules_api::capabilities::TransactionAuthenticator<S>>::prepare_batch_for_da,
+                max_batch_size_bytes: config.max_batch_size_bytes,
+            },
         )
         .await?;
 

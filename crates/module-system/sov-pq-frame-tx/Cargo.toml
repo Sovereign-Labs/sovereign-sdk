@@ -1,0 +1,45 @@
+[package]
+name = "sov-pq-frame-tx"
+description = "Prototype: post-quantum EVM transactions (EIP-8141 frame subset, leanSPHINCS signatures, EIP-8288 leanVM aggregation)"
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+version = { workspace = true }
+readme = "README.md"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives = { workspace = true }
+alloy-rlp = { workspace = true, features = ["derive"] }
+anyhow = { workspace = true }
+borsh = { workspace = true }
+lean_sphincs = { workspace = true }
+lean_vm = { workspace = true, optional = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+sov-address = { workspace = true, features = ["evm"] }
+sov-evm = { workspace = true }
+sov-modules-api = { workspace = true }
+sov-state = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+sov-pq-frame-tx = { path = ".", features = ["native"] }
+
+[features]
+default = []
+native = [
+	"dep:lean_vm",
+	"lean_sphincs/std",
+	"sov-address/native",
+	"sov-evm/native",
+	"sov-modules-api/native",
+	"sov-pq-frame-tx/native",
+	"sov-state/native",
+]

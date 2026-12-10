@@ -101,7 +101,7 @@ fn recover_evm_signer(
 }
 
 /// Builds authenticated transaction details for an EVM transaction.
-fn build_authenticated_tx_data<
+pub fn build_authenticated_tx_data<
     Accessor: ProvableStateReader<User, Spec = S> + GetGasPrice<Spec = S> + VersionReader,
     S: Spec,
 >(
@@ -183,7 +183,8 @@ fn create_auth_tx_and_hash<
     })
 }
 
-fn validate_chain_id(
+/// Checks that the transaction targets this rollup's EVM chain id.
+pub fn validate_chain_id(
     tx_chain_id: Option<u64>,
     tx_hash: TxHash,
 ) -> Result<u64, AuthenticationError> {
@@ -207,7 +208,7 @@ fn validate_chain_id(
 }
 
 /// Extracts EVM authorization data from a verified transaction.
-fn extract_evm_authorization_data<S: Spec>(
+pub fn extract_evm_authorization_data<S: Spec>(
     signer: Address,
     tx_hash: TxHash,
     nonce: u64,
@@ -378,6 +379,12 @@ pub trait EthereumAuthenticator<S: Spec>: Runtime<S> {
             &Self::add_ethereum_auth(tx),
         )
     }
+
+    /// Add the discriminant for a type-0x06 (EIP-8141 frame) transaction, if the runtime's
+    /// authenticator supports them. `None` means 0x06 transactions are not accepted.
+    fn add_pq_frame_auth(_tx: RawTx) -> Option<<Self::Auth as TransactionAuthenticator<S>>::Input> {
+        None
+    }
 }
 
 /// See [`TransactionAuthenticator::Input`].
@@ -402,6 +409,7 @@ where
 {
     type Decodable = EvmAuthenticatorInput<call::CallMessage<S>, <Rt as DispatchCall>::Decodable>;
     type Input = EvmAuthenticatorInput;
+    type BatchContext = ();
 
     #[cfg(feature = "native")]
     fn decode_serialized_tx(
@@ -429,6 +437,7 @@ where
         Accessor: ProvableStateReader<User, Spec = S> + GetGasPrice<Spec = S> + VersionReader,
     >(
         tx: &FullyBakedTx,
+        _batch_ctx: &Self::BatchContext,
         state: &mut Accessor,
     ) -> Result<
         capabilities::AuthenticationOutput<S, Self::Decodable>,

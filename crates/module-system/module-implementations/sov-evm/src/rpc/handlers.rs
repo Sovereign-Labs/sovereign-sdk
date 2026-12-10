@@ -1,12 +1,11 @@
 use crate::error::into_rpc_error;
 use crate::rpc::error::ensure_success;
-use alloy_consensus::ReceiptEnvelope;
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, U64};
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_rpc_types::{
-    state::StateOverride, AccessListResult, Block, BlockNumberOrTag, BlockOverrides, FeeHistory,
-    Transaction, TransactionReceipt, TransactionRequest,
+    state::StateOverride, AccessListResult, BlockNumberOrTag, BlockOverrides, FeeHistory,
+    TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::GethDebugTracingOptions;
 use alloy_rpc_types_trace::geth::{GethTrace, TraceResult};
@@ -18,13 +17,13 @@ use sov_address::{EthereumAddress, FromVmAddress};
 use sov_modules_api::macros::{config_value, rpc_gen};
 use sov_modules_api::prelude::UnwrapInfallible;
 use sov_modules_api::{ApiStateAccessor, Spec};
-use sov_rpc_eth_types::{EthApiError, LogWithExecutionTimestamp};
+use sov_rpc_eth_types::EthApiError;
 use sov_state::{NativeStorage, Storage, StorageProof, User};
 use std::ops::DerefMut;
 use tracing::trace;
 
 use super::HeadView;
-use crate::Evm;
+use crate::{Evm, EvmRpcBlock, EvmRpcReceipt, EvmRpcTransaction};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct GetProofResponse<S: Spec> {
@@ -71,7 +70,7 @@ where
         block_hash: B256,
         details: Option<bool>,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<Block>> {
+    ) -> RpcResult<Option<EvmRpcBlock>> {
         trace!(
             ?block_hash,
             method = "eth_getBlockByHash",
@@ -93,7 +92,7 @@ where
         block_id: Option<BlockId>,
         details: Option<bool>,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<Block>> {
+    ) -> RpcResult<Option<EvmRpcBlock>> {
         trace!(
             ?block_id,
             method = "eth_getBlockByNumber",
@@ -278,7 +277,7 @@ where
         ext: &jsonrpsee::Extensions,
         hash: B256,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<Transaction>> {
+    ) -> RpcResult<Option<EvmRpcTransaction>> {
         let transaction = self.get_transaction(hash, HeadView::from_extensions(ext), state);
         trace!(
             %hash,
@@ -297,7 +296,7 @@ where
         block_hash: B256,
         index: U64,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<Transaction>> {
+    ) -> RpcResult<Option<EvmRpcTransaction>> {
         trace!(
             %block_hash,
             index = index.to::<u64>(),
@@ -327,7 +326,7 @@ where
         block: BlockNumberOrTag,
         index: U64,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<Transaction>> {
+    ) -> RpcResult<Option<EvmRpcTransaction>> {
         trace!(
             ?block,
             index = index.to::<u64>(),
@@ -352,8 +351,7 @@ where
         ext: &jsonrpsee::Extensions,
         block_id: Option<BlockId>,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<Vec<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>>>>
-    {
+    ) -> RpcResult<Option<Vec<EvmRpcReceipt>>> {
         trace!(
             ?block_id,
             method = "eth_getBlockReceipts",
@@ -369,7 +367,7 @@ where
         ext: &jsonrpsee::Extensions,
         hash: B256,
         state: &mut ApiStateAccessor<S>,
-    ) -> RpcResult<Option<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>>> {
+    ) -> RpcResult<Option<EvmRpcReceipt>> {
         trace!(
             %hash,
             method = "eth_getTransactionReceipt",
@@ -739,7 +737,7 @@ fn get_transaction_for_block_index<S: Spec, P>(
     block: crate::MaybeSealedBlock,
     index: u64,
     state: &mut ApiStateAccessor<S>,
-) -> Result<Option<Transaction>, EthApiError>
+) -> Result<Option<EvmRpcTransaction>, EthApiError>
 where
     S::Address: FromVmAddress<EthereumAddress>,
     P: crate::precompiles::EvmPrecompileSet<S>,

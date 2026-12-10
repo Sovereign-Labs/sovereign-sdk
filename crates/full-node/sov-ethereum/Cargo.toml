@@ -78,6 +78,7 @@ reqwest = { workspace = true, features = ["json"] }
 schemars = { workspace = true }
 sov-eth-client = { workspace = true }
 sov-evm-test-utils = { workspace = true }
+sov-pq-frame-tx = { workspace = true, features = ["native"] }
 secp256k1 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 tempfile = { workspace = true }

@@ -342,6 +342,14 @@ impl<S: Spec> IncrementalBatch<S> for MaybeAsyncBatch<S> {
             MaybeAsyncBatch::Sync { batch } => batch.sequencer_address,
         }
     }
+
+    fn remaining_txs(&self) -> Option<&[FullyBakedTx]> {
+        match self {
+            // Streaming batches carry signatures inline and never have batch-level entries.
+            MaybeAsyncBatch::Async { .. } => None,
+            MaybeAsyncBatch::Sync { batch } => batch.remaining_txs(),
+        }
+    }
 }
 
 impl<S: Spec> Iterator for MaybeAsyncBatch<S> {

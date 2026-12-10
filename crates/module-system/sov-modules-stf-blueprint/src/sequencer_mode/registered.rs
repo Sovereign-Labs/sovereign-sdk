@@ -346,9 +346,10 @@ where
 )]
 fn deserialize_and_authenticate<S: Spec, R: Runtime<S>, I: StateProvider<S>>(
     tx: &FullyBakedTx,
+    batch_ctx: &<R::Auth as TransactionAuthenticator<S>>::BatchContext,
     pre_exec_working_set: &mut PreExecWorkingSet<S, I>,
 ) -> Result<AuthTxOutput<S, R>, AuthenticationError> {
-    let (tx, auth_data, call) = R::Auth::authenticate(tx, pre_exec_working_set)?;
+    let (tx, auth_data, call) = R::Auth::authenticate(tx, batch_ctx, pre_exec_working_set)?;
     Ok((tx, auth_data, R::wrap_call(call)))
 }
 
@@ -455,6 +456,21 @@ where
 
     let mut clean_scratchpad = checkpoint.to_tx_scratchpad();
 
+    // Let the authenticator derive batch-level data (e.g. verify an aggregate signature proof)
+    // from the whole batch, and skip the leading entries that carry it. This happens *after* the
+    // bond split above so that every node (and a sequencer replaying a non-preferred blob) uses
+    // the same divisor, and *before* enumeration so that those entries get no transaction index.
+    let batch_ctx = match batch_with_id.remaining_txs() {
+        Some(txs) => {
+            let (num_batch_level_entries, batch_ctx) = RT::Auth::begin_batch(txs);
+            for _ in 0..num_batch_level_entries {
+                batch_with_id.next();
+            }
+            batch_ctx
+        }
+        None => Default::default(),
+    };
+
     // Optimistically execute each transaction in the batch.
     // We need...
     // - A pool of threads that can "run ahead" of the main thread
@@ -495,6 +511,7 @@ where
             &injected_control_flow,
             operating_mode,
             sequencer_type,
+            &batch_ctx,
         );
 
         let provisional_outcome = match outcome {
@@ -727,6 +744,7 @@ fn auth_and_process_tx_and_incentivize_sequencer<S, RT, I, C>(
     injected_control_flow: &C,
     operating_mode: OperatingMode,
     sequencer_type: SequencerType,
+    batch_ctx: &<RT::Auth as TransactionAuthenticator<S>>::BatchContext,
 ) -> AuthAndProcessOutput<S, I>
 where
     S: Spec,
@@ -810,7 +828,7 @@ where
 
     timings.auth.start();
     let authentication_result =
-        deserialize_and_authenticate::<S, RT, I>(&raw_tx, &mut pre_exec_working_set);
+        deserialize_and_authenticate::<S, RT, I>(&raw_tx, batch_ctx, &mut pre_exec_working_set);
     timings.auth.end();
 
     let validated_output = match authentication_result {

@@ -87,8 +87,9 @@ For the same tx/block, values must agree across:
 
 ### 6. Supported transaction types (Hard Constraint)
 
-- `sov-evm` must accept only `EIP-1559` transaction envelope.
+- ECDSA ingress (`EvmAuthenticator` / `decode_evm_tx`) must accept only the `EIP-1559` transaction envelope.
 - `Legacy`, `EIP-2930`, `EIP-7702` and `EIP-4844` transactions must be rejected at authentication and execution ingress.
+- Type `0x06` frame transactions (EIP-8141 subset, `src/evm/frame_tx.rs`) are accepted only via the PQ authenticator (separate crate). `sov-evm` checks their structure only, and stores, hashes, roots and serves them over RPC as faithful `0x06` transactions (bare `0x06 ‖ rlp(payload)` bytes). Stored ECDSA transactions and receipts must stay byte-identical (see the golden BCS tests in `src/evm/primitive_types.rs`).
 - Do not relax this policy without explicit product approval and matching tests for the new support matrix.
 
 ## Failure Pattern Matrix (PR Lessons)

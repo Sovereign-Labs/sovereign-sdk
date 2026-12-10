@@ -90,6 +90,7 @@ where
 {
     type Decodable = Rt::Decodable;
     type Input = Eip712AuthenticatorInput;
+    type BatchContext = ();
 
     #[cfg(feature = "native")]
     fn decode_serialized_tx(
@@ -115,6 +116,7 @@ where
 
     fn authenticate<Accessor: ProvableStateReader<User, Spec = S> + VersionReader>(
         tx: &FullyBakedTx,
+        _batch_ctx: &Self::BatchContext,
         state: &mut Accessor,
     ) -> Result<
         capabilities::AuthenticationOutput<S, Self::Decodable>,

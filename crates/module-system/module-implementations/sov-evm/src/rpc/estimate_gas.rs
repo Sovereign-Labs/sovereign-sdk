@@ -135,7 +135,8 @@ where
             .pending_transactions
             .len(&mut metered_state)
             .unwrap_infallible();
-        let synthetic_tx = TxSignedAndRecovered::new(signer, synthetic_signed_tx, block_number);
+        let synthetic_tx =
+            TxSignedAndRecovered::new(signer, synthetic_signed_tx.into(), block_number);
         let mut evm = self.clone();
         let receipt = evm
             .create_receipt(&synthetic_tx, pending_len, result, &mut metered_state)

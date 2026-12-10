@@ -10,7 +10,6 @@ use alloy_primitives::Address;
 #[cfg(feature = "local")]
 use alloy_primitives::TxKind;
 use alloy_primitives::{Bytes, B256, U256};
-use alloy_rpc_types::ReceiptEnvelope;
 use alloy_rpc_types::TransactionReceipt;
 use alloy_rpc_types::TransactionRequest;
 pub use get_logs::{Cursor, LogHandlers};
@@ -22,7 +21,7 @@ use serde::Deserialize;
 use sov_address::{EthereumAddress, FromVmAddress};
 pub use sov_evm::EthereumAuthenticator;
 use sov_evm::RlpEvmTransaction;
-use sov_evm::{Evm, HasEvm, TransactionSigned};
+use sov_evm::{Evm, HasEvm, TransactionSigned, FRAME_TX_TYPE_ID};
 use sov_metrics::RpcMetrics;
 use sov_modules_api::capabilities::{
     AuthenticationError, AuthorizationData, FatalError, HasKernel, TransactionAuthenticator,
@@ -54,7 +53,7 @@ use crate::{rpc_internal_error, rpc_invalid_params, rpc_tx_rejected};
 
 const TIMEOUT_CODE: i32 = 4;
 
-type Receipt = TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>;
+type Receipt = TransactionReceipt<sov_evm::EvmReceiptEnvelope<LogWithExecutionTimestamp>>;
 
 const MAX_TIMEOUT: u64 = 2_000; // 2 seconds
 
@@ -278,7 +277,7 @@ where
             .clone_without_local_writes()
             .to_provable_reader();
         let (authenticated_tx, auth_data, _) =
-            <Seq::Rt as Runtime<S>>::Auth::authenticate(tx, &mut state)
+            <Seq::Rt as Runtime<S>>::Auth::authenticate(tx, &Default::default(), &mut state)
                 .map_err(map_authentication_error)?;
         Ok((authenticated_tx, auth_data))
     }
@@ -301,6 +300,28 @@ where
             &mut preflight_state,
             ethereum,
         )
+    }
+
+    /// Prechecks a type-0x06 (EIP-8141 frame) transaction in its EIP-8288 network wrapper form.
+    /// Only runtimes whose authenticator supports frame transactions accept it. The affordability
+    /// preflight for EIP-1559 transactions does not apply; the sequencer re-authenticates anyway.
+    fn precheck_frame_transaction(
+        data: Bytes,
+        ethereum: &Arc<Ethereum<S, Seq>>,
+    ) -> RpcResult<(B256, FullyBakedTx)> {
+        let input = Seq::Rt::add_pq_frame_auth(RawTx::new(data.to_vec())).ok_or_else(|| {
+            ErrorObjectOwned::from(EthApiError::InvalidTransaction(
+                RpcInvalidTransactionError::TxTypeNotSupported,
+            ))
+        })?;
+        let tx = <<Seq::Rt as Runtime<S>>::Auth as TransactionAuthenticator<S>>::encode_authenticator_input(&input);
+        let snapshot_state = ethereum.api_state_accessor();
+        let (authenticated_tx, auth_data) = Self::authenticate_tx(&tx, &snapshot_state)?;
+        Self::validate_send_uniqueness_preflight(&auth_data, &snapshot_state)?;
+        Ok((
+            B256::from(<[u8; 32]>::from(authenticated_tx.raw_tx_hash)),
+            tx,
+        ))
     }
 
     fn validate_send_uniqueness_preflight(
@@ -366,6 +387,9 @@ where
     ) -> RpcResult<(B256, FullyBakedTx)> {
         let ethereum = ethereum.clone();
         run_send_precheck(SEND_PRECHECK_PERMITS.clone(), move || {
+            if data.first() == Some(&FRAME_TX_TYPE_ID) {
+                return Self::precheck_frame_transaction(data, &ethereum);
+            }
             let (tx_hash, raw_message, signed_tx) = Self::decode_raw_transaction(&data)?;
             let tx = Seq::Rt::encode_with_ethereum_auth(RawTx::new(raw_message));
             let snapshot_state = ethereum.api_state_accessor();

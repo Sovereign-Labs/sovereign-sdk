@@ -46,7 +46,8 @@ use alloy_primitives::{BlockNumber, U256};
 #[cfg(feature = "native")]
 pub use authenticate::build_request_preflight_auth;
 pub use authenticate::{
-    authenticate, decode_evm_tx, EthereumAuthenticator, EvmAuthenticator, EvmAuthenticatorInput,
+    authenticate, build_authenticated_tx_data, decode_evm_tx, extract_evm_authorization_data,
+    validate_chain_id, EthereumAuthenticator, EvmAuthenticator, EvmAuthenticatorInput,
 };
 pub use revm::primitives::hardfork::SpecId;
 use serde::Serialize;
@@ -69,6 +70,7 @@ pub use crate::evm::primitive_types::{Receipt, SealedBlock, SyntheticBlockWithou
 
 pub use conversions::convert_to_tx_signed;
 pub use conversions::create_tx_env;
+pub use conversions::decode_evm_tx_envelope;
 use revm::state::Bytecode;
 use thiserror::Error;
 

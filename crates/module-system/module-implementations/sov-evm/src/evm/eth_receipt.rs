@@ -1,7 +1,7 @@
 //! Local Ethereum receipt type, replacing `reth_primitives::Receipt` to avoid the reth dependency.
 
 use alloy_consensus::{
-    Eip2718EncodableReceipt, Eip658Value, RlpEncodableReceipt, TxReceipt, TxType, Typed2718,
+    Eip2718EncodableReceipt, Eip658Value, RlpEncodableReceipt, TxReceipt, Typed2718,
 };
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Bloom, Log};
@@ -11,8 +11,12 @@ use alloy_rlp::{BufMut, Encodable, Header};
 #[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct EthReceipt {
-    /// Receipt type.
-    pub tx_type: TxType,
+    /// EIP-2718 type of the transaction: 0-4 (Ethereum) or 6 (frame transaction).
+    ///
+    /// Serialized as an alloy `U8`, exactly like the `TxType` this field used to be, so stored
+    /// receipts are byte-identical.
+    #[serde(with = "tx_type_serde")]
+    pub tx_type: u8,
     /// If transaction is executed successfully.
     pub success: bool,
     /// Cumulative gas used in the block after this transaction was executed.
@@ -22,6 +26,10 @@ pub struct EthReceipt {
 }
 
 impl EthReceipt {
+    fn is_legacy(&self) -> bool {
+        self.tx_type == 0
+    }
+
     /// Returns length of RLP-encoded receipt fields with the given [`Bloom`] without an RLP header.
     fn rlp_encoded_fields_length(&self, bloom: &Bloom) -> usize {
         self.success.length()
@@ -97,18 +105,18 @@ impl TxReceipt for EthReceipt {
 
 impl Typed2718 for EthReceipt {
     fn ty(&self) -> u8 {
-        self.tx_type.ty()
+        self.tx_type
     }
 }
 
 impl Eip2718EncodableReceipt for EthReceipt {
     fn eip2718_encoded_length_with_bloom(&self, bloom: &Bloom) -> usize {
-        !self.tx_type.is_legacy() as usize + self.rlp_header_inner(bloom).length_with_payload()
+        !self.is_legacy() as usize + self.rlp_header_inner(bloom).length_with_payload()
     }
 
     fn eip2718_encode_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
-        if !self.tx_type.is_legacy() {
-            out.put_u8(self.tx_type.ty());
+        if !self.is_legacy() {
+            out.put_u8(self.tx_type);
         }
         self.rlp_header_inner(bloom).encode(out);
         self.rlp_encode_fields(bloom, out);
@@ -118,7 +126,7 @@ impl Eip2718EncodableReceipt for EthReceipt {
 impl RlpEncodableReceipt for EthReceipt {
     fn rlp_encoded_length_with_bloom(&self, bloom: &Bloom) -> usize {
         let mut len = self.eip2718_encoded_length_with_bloom(bloom);
-        if !self.tx_type.is_legacy() {
+        if !self.is_legacy() {
             len += Header {
                 list: false,
                 payload_length: self.eip2718_encoded_length_with_bloom(bloom),
@@ -129,7 +137,7 @@ impl RlpEncodableReceipt for EthReceipt {
     }
 
     fn rlp_encode_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
-        if !self.tx_type.is_legacy() {
+        if !self.is_legacy() {
             Header {
                 list: false,
                 payload_length: self.eip2718_encoded_length_with_bloom(bloom),
@@ -144,16 +152,36 @@ impl RlpEncodableReceipt for EthReceipt {
 /// The bloom is omitted because it can be recomputed from the logs; this matches reth's behavior.
 impl Encodable2718 for EthReceipt {
     fn encode_2718_len(&self) -> usize {
-        (!self.tx_type.is_legacy() as usize)
-            + self.rlp_header_inner_without_bloom().length_with_payload()
+        (!self.is_legacy() as usize) + self.rlp_header_inner_without_bloom().length_with_payload()
     }
 
     fn encode_2718(&self, out: &mut dyn BufMut) {
-        if !self.tx_type.is_legacy() {
-            out.put_u8(self.tx_type.ty());
+        if !self.is_legacy() {
+            out.put_u8(self.tx_type);
         }
         self.rlp_header_inner_without_bloom().encode(out);
         self.rlp_encode_fields_without_bloom(out);
+    }
+}
+
+/// Serializes the receipt type as an alloy `U8`, matching reth's bincode-compat encoding of
+/// `TxType`, and accepts only the types `sov-evm` can store: 0-4 and 6 (frame transactions).
+mod tx_type_serde {
+    use alloy_primitives::U8;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(tx_type: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        U8::from(*tx_type).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let tx_type = U8::deserialize(deserializer)?.to::<u8>();
+        match tx_type {
+            0..=4 | crate::evm::frame_tx::FRAME_TX_TYPE_ID => Ok(tx_type),
+            other => Err(serde::de::Error::custom(format!(
+                "unsupported receipt type {other}"
+            ))),
+        }
     }
 }
 
@@ -162,8 +190,7 @@ impl Encodable2718 for EthReceipt {
 #[allow(clippy::owned_cow)]
 pub mod serde_bincode_compat {
     use alloc::borrow::Cow;
-    use alloy_consensus::TxType;
-    use alloy_primitives::{Log, U8};
+    use alloy_primitives::Log;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
 
@@ -172,23 +199,11 @@ pub mod serde_bincode_compat {
     /// Bincode-compatible receipt representation.
     #[derive(Debug, Serialize, Deserialize)]
     pub struct Receipt<'a> {
-        #[serde(deserialize_with = "deserialize_txtype")]
-        tx_type: TxType,
+        #[serde(with = "super::tx_type_serde")]
+        tx_type: u8,
         success: bool,
         cumulative_gas_used: u64,
         logs: Cow<'a, Vec<Log>>,
-    }
-
-    /// Custom deserializer that matches reth's bincode-compat encoding, which serializes
-    /// `TxType` as a `U8` (256-bit integer) rather than using `TxType`'s standard serde impl.
-    fn deserialize_txtype<'de, D>(deserializer: D) -> Result<TxType, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        U8::deserialize(deserializer)?
-            .to::<u8>()
-            .try_into()
-            .map_err(serde::de::Error::custom)
     }
 
     impl<'a> From<&'a super::EthReceipt> for Receipt<'a> {
@@ -253,7 +268,7 @@ mod tests {
             (
                 "legacy_success_no_logs",
                 EthReceipt {
-                    tx_type: TxType::Legacy,
+                    tx_type: TxType::Legacy as u8,
                     success: true,
                     cumulative_gas_used: 21000,
                     logs: vec![],
@@ -262,7 +277,7 @@ mod tests {
             (
                 "eip1559_failure_no_logs",
                 EthReceipt {
-                    tx_type: TxType::Eip1559,
+                    tx_type: TxType::Eip1559 as u8,
                     success: false,
                     cumulative_gas_used: 0,
                     logs: vec![],
@@ -271,7 +286,7 @@ mod tests {
             (
                 "eip2930_success_with_log",
                 EthReceipt {
-                    tx_type: TxType::Eip2930,
+                    tx_type: TxType::Eip2930 as u8,
                     success: true,
                     cumulative_gas_used: 50000,
                     logs: vec![Log::new_unchecked(
@@ -284,7 +299,7 @@ mod tests {
             (
                 "eip1559_success_multiple_logs",
                 EthReceipt {
-                    tx_type: TxType::Eip1559,
+                    tx_type: TxType::Eip1559 as u8,
                     success: true,
                     cumulative_gas_used: 1_000_000,
                     logs: vec![
@@ -300,7 +315,7 @@ mod tests {
             (
                 "eip7702_high_gas",
                 EthReceipt {
-                    tx_type: TxType::Eip7702,
+                    tx_type: TxType::Eip7702 as u8,
                     success: true,
                     cumulative_gas_used: u64::MAX,
                     logs: vec![Log::new_unchecked(

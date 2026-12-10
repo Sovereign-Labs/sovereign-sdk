@@ -167,7 +167,7 @@ where
         let checkpoint = StateCheckpoint::new(storage, &runtime.kernel());
         let mut tx_scratchpad = checkpoint.to_working_set_unmetered();
 
-        match R::Auth::authenticate(tx, &mut tx_scratchpad) {
+        match R::Auth::authenticate(tx, &Default::default(), &mut tx_scratchpad) {
             Ok((a, _, _)) => a.raw_tx_hash,
             Err(err) => match err {
                 AuthenticationError::FatalError(err, tx_hash) => {

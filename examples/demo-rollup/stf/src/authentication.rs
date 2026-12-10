@@ -53,9 +53,11 @@ where
         <Rt as DispatchCall>::Decodable,
     >;
     type Input = EvmAndSolanaOffchainAuthenticatorInput;
+    type BatchContext = ();
 
     fn authenticate<Accessor>(
         tx: &FullyBakedTx,
+        _batch_ctx: &Self::BatchContext,
         state: &mut Accessor,
     ) -> Result<
         capabilities::AuthenticationOutput<S, Self::Decodable>,

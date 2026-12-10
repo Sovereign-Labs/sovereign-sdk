@@ -315,6 +315,12 @@ pub trait IncrementalBatch<S: Spec>: Iterator<Item = (FullyBakedTx, Self::Contro
 
     /// The address of the sequencer that submitted the batch.
     fn sequencer_address(&self) -> S::Address;
+
+    /// The transactions not yet yielded by the iterator, if the whole batch is known up front
+    /// (batches read from the DA layer). Streaming batches return `None`.
+    fn remaining_txs(&self) -> Option<&[FullyBakedTx]> {
+        None
+    }
 }
 
 impl<S: Spec> InjectedControlFlow<S> for NoOpControlFlow {
@@ -422,6 +428,10 @@ impl<S: Spec, CF: InjectedControlFlow<S> + Clone> IncrementalBatch<S>
 
     fn sequencer_address(&self) -> S::Address {
         self.sequencer_address
+    }
+
+    fn remaining_txs(&self) -> Option<&[FullyBakedTx]> {
+        Some(self.batch.get(self.offset..).unwrap_or_default())
     }
 }
 

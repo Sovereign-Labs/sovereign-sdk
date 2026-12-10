@@ -61,6 +61,7 @@ members = [
     "crates/module-system/module-implementations/sb-blacklist",
     "crates/module-system/sov-solana-offchain-auth",
     "crates/module-system/sov-eip712-auth",
+    "crates/module-system/sov-pq-frame-tx",
     "crates/module-system/module-implementations/sov-value-setter",
     "crates/module-system/module-implementations/sov-revenue-share",
     "crates/module-system/module-implementations/sov-synthetic-load",
@@ -173,6 +174,7 @@ sov-eth-dev-generator = { path = "crates/full-node/sov-eth-dev-generator", defau
 sov-modules-api = { path = "crates/module-system/sov-modules-api", default-features = false, version = "0.3" }
 sov-solana-offchain-auth = { path = "crates/module-system/sov-solana-offchain-auth", default-features = false, version = "0.3" }
 sov-eip712-auth = { path = "crates/module-system/sov-eip712-auth", default-features = false, version = "0.3" }
+sov-pq-frame-tx = { path = "crates/module-system/sov-pq-frame-tx", default-features = false, version = "0.3" }
 sov-uniqueness = { path = "crates/module-system/module-implementations/sov-uniqueness", default-features = false, version = "0.3" }
 sov-timelock = { path = "crates/module-system/module-implementations/sov-timelock", default-features = false, version = "0.3" }
 sov-paymaster = { path = "crates/module-system/module-implementations/sov-paymaster", default-features = false, version = "0.3" }
@@ -347,6 +349,7 @@ alloy-dyn-abi = { version = "1.4.1", default-features = false }
 alloy-eips = { version = "1.8.3", default-features = false }
 alloy-consensus = { version = "1.8.3", default-features = false }
 alloy-contract = { version = "1.8.3", default-features = false }
+alloy-network = { version = "1.8.3", default-features = false }
 alloy-transport = { version = "1.8.3", default-features = false }
 alloy-rpc-types = { version = "1.8.3", features = [
     "eth",
@@ -358,6 +361,9 @@ alloy-rpc-types-trace = { version = "1.8.3", default-features = false }
 alloy-signer = { version = "1.8.3", default-features = false }
 alloy-signer-local = { version = "1.8.3", default-features = false }
 alloy-rlp = { version = "0.3.12", default-features = false }
+# leanSPHINCS signatures and leanVM aggregation (post-quantum prototype). Pinned to the leanVM rev that EIP-8141 pins.
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM", rev = "f26be5b12a353776deca4bd44c5834c9bc773691", default-features = false }
+lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "f26be5b12a353776deca4bd44c5834c9bc773691" }
 revm = { version = "31.0.0", features = ["serde"], default-features = false }
 revm-database-interface = { version = "8.0.4", default-features = false }
 revm-inspectors = { version = "0.32.0", default-features = false }
@@ -379,6 +385,42 @@ codegen-units = 256
 [profile.dev.package.sov-modules-macros]
 # Set the optimization level to 3 for the sov-modules-macros crate. This
 # should reduce build times for other packages.
+opt-level = 3
+
+# leanVM's signer and prover are unusably slow without optimizations.
+[profile.dev.package.keccak256]
+opt-level = 3
+[profile.dev.package.lean_sphincs]
+opt-level = 3
+[profile.dev.package.lean_xmss]
+opt-level = 3
+[profile.dev.package.lean_da]
+opt-level = 3
+[profile.dev.package.lean_vrf]
+opt-level = 3
+[profile.dev.package.claims]
+opt-level = 3
+[profile.dev.package.aggregation]
+opt-level = 3
+[profile.dev.package.lean_vm]
+opt-level = 3
+[profile.dev.package.verifier]
+opt-level = 3
+[profile.dev.package.isa]
+opt-level = 3
+[profile.dev.package.fiat_shamir_prover]
+opt-level = 3
+[profile.dev.package.zkdsl_compiler]
+opt-level = 3
+[profile.dev.package.stable_keccak_gkr]
+opt-level = 3
+[profile.dev.package.stable_lean_vm_core]
+opt-level = 3
+[profile.dev.package.stable_parallel]
+opt-level = 3
+[profile.dev.package.stable_pcs]
+opt-level = 3
+[profile.dev.package.stable_primitives]
 opt-level = 3
 
 [profile.release-with-opt-level-0]
