@@ -6,5 +6,11 @@ pub(crate) mod conversions;
 pub(crate) mod eth_receipt;
 /// EVM execution utilities
 pub mod executor;
+/// Type-0x06 frame transactions (EIP-8141 subset).
+pub mod frame_tx;
 pub(crate) mod primitive_types;
-pub use primitive_types::RlpEvmTransaction;
+pub use frame_tx::{
+    Frame, FrameFees, FrameLimits, FrameTxBare, FrameTxError, TxFrame, FRAME_MODE_DEP_VERIFY,
+    FRAME_MODE_SENDER, FRAME_TX_TYPE_ID,
+};
+pub use primitive_types::{EvmTxEnvelope, RlpEvmTransaction};

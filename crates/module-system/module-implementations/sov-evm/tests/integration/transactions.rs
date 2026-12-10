@@ -327,7 +327,7 @@ fn test_executing_eth_transactions_several_blocks() {
                         .unwrap()
                         .unwrap();
 
-                    assert_eq!(&tx.hash, tx_from_evm.inner.hash());
+                    assert_eq!(&tx.hash, tx_from_evm.inner.as_envelope().unwrap().hash());
                     assert_eq!(tx_index, tx_from_evm.transaction_index.unwrap());
                     assert_eq!(block.nr, tx_from_evm.block_number.unwrap());
 

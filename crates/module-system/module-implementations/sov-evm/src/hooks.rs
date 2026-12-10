@@ -1,5 +1,5 @@
 use crate::conversions::create_block_env;
-use crate::evm::primitive_types::{Block, TransactionSigned};
+use crate::evm::primitive_types::{Block, EvmTxEnvelope};
 use crate::{Evm, PendingTransaction};
 use alloy_consensus::proofs::{calculate_receipt_root, calculate_transaction_root};
 use alloy_consensus::{TxReceipt, EMPTY_OMMER_ROOT_HASH};
@@ -100,7 +100,7 @@ where
             .last()
             .map_or(0u64, |tx| tx.receipt.receipt.cumulative_gas_used);
 
-        let transactions: Vec<TransactionSigned> = pending_transactions
+        let transactions: Vec<EvmTxEnvelope> = pending_transactions
             .iter()
             .map(|tx| tx.transaction.signed_transaction.clone())
             .collect();

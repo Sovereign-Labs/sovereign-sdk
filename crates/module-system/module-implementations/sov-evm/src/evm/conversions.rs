@@ -1,5 +1,4 @@
 use alloy_consensus::transaction::{Recovered, SignerRecoverable};
-use alloy_consensus::Transaction;
 use alloy_eips::eip2718::{Decodable2718, Eip2718Error};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use revm::{
@@ -12,8 +11,9 @@ use super::primitive_types::SealedBlock;
 #[cfg(feature = "native")]
 use crate::primitive_types::TxSignedAndRecovered;
 use crate::{
-    evm::primitive_types::TransactionSigned, RlpEvmTransaction, SyntheticBlockWithoutRootsAndBloom,
-    BLOB_GAS_PRICE, EXCESS_BLOB_GAS,
+    evm::frame_tx::{FrameTxBare, FrameTxError, FRAME_TX_TYPE_ID},
+    evm::primitive_types::{EvmTxEnvelope, TransactionSigned},
+    RlpEvmTransaction, SyntheticBlockWithoutRootsAndBloom, BLOB_GAS_PRICE, EXCESS_BLOB_GAS,
 };
 
 // BlockEnv from SealedBlock
@@ -62,14 +62,17 @@ pub fn replay_tx_env(tx: &TxSignedAndRecovered) -> TxEnv {
     )
 }
 
-/// Converts tx to TxEnv while overriding the signer and nonce
-pub fn create_tx_env(tx: &TransactionSigned, signer: Address, nonce: u64, gas_limit: u64) -> TxEnv {
+/// Converts tx to TxEnv while overriding the signer and nonce.
+///
+/// For frame transactions, the call (target, value, calldata) is the SENDER frame's; revm still
+/// sees an EIP-1559 transaction.
+pub fn create_tx_env(tx: &EvmTxEnvelope, signer: Address, nonce: u64, gas_limit: u64) -> TxEnv {
     TxEnv {
         caller: signer,
         gas_limit,
         nonce,
         tx_type: TransactionType::Eip1559.into(),
-        kind: tx.to().into(),
+        kind: tx.kind(),
         value: tx.value(),
         data: tx.input().clone(),
         chain_id: tx.chain_id(),
@@ -97,6 +100,9 @@ pub enum RlpConversionError {
     /// Invalid signature during EC recovery
     #[error("Invalid signature")]
     InvalidSignature,
+    /// The transaction has the frame transaction type byte but is not a valid frame transaction.
+    #[error("Invalid frame transaction: {0}")]
+    InvalidFrameTx(#[from] FrameTxError),
 }
 
 /// Coverts RLP encoded transaction to `TransactionSigned`.
@@ -111,6 +117,21 @@ pub fn convert_to_tx_signed(
 
     let tx = TransactionSigned::decode_2718(&mut data.as_ref())?;
     Ok(tx)
+}
+
+/// Decodes the transaction carried by an EVM call message: a bare type-0x06 frame transaction
+/// (strictly decoded) or, for any other type byte, a signed Ethereum transaction decoded exactly
+/// like [`convert_to_tx_signed`].
+pub fn decode_evm_tx_envelope(
+    data: &RlpEvmTransaction,
+) -> Result<EvmTxEnvelope, RlpConversionError> {
+    match data.rlp.first() {
+        None => Err(RlpConversionError::EmptyRawTx),
+        Some(&FRAME_TX_TYPE_ID) => Ok(EvmTxEnvelope::Frame(FrameTxBare::decode_bare(&data.rlp)?)),
+        Some(_) => Ok(EvmTxEnvelope::Eth(TransactionSigned::decode_2718(
+            &mut data.rlp.as_slice(),
+        )?)),
+    }
 }
 
 impl TryFrom<RlpEvmTransaction> for Recovered<TransactionSigned> {

@@ -17,9 +17,9 @@ use sov_modules_api::{Context, GasSpec, Spec, StateAccessor, TxState};
 #[cfg(feature = "native")]
 use std::convert::Infallible;
 
-use crate::conversions::{convert_to_tx_signed, create_tx_env};
+use crate::conversions::{create_tx_env, decode_evm_tx_envelope};
 use crate::db::{self, metrics::MetricsDb};
-use crate::evm::primitive_types::{Receipt, TxSignedAndRecovered};
+use crate::evm::primitive_types::{EvmTxEnvelope, Receipt, TxSignedAndRecovered};
 #[cfg(feature = "native")]
 use crate::execution_config::EVM_EXECUTION_CONFIG;
 use crate::executor::{get_cfg_env, transact};
@@ -30,7 +30,7 @@ use crate::{
     gas_metering_mode, BorshSpecId, ChainSpecUpdate, ContractCreationPolicy,
     ContractCreationPolicyUpdate, EnabledCustomPrecompilesUpdate, Evm, EvmChainSpec,
     EvmRuntimeConfig, EvmRuntimeConfigUpdate, GasMeteringMode, PendingTransaction,
-    RlpEvmTransaction, TransactionSigned,
+    RlpEvmTransaction,
 };
 use anyhow::{bail, Context as _};
 
@@ -71,7 +71,7 @@ where
         &mut self,
         context: &Context<S>,
         state: &mut impl TxState<S>,
-        tx: TransactionSigned,
+        tx: EvmTxEnvelope,
     ) -> anyhow::Result<(
         EvmRuntimeConfig,
         CfgEnv,
@@ -288,10 +288,28 @@ where
     ) -> anyhow::Result<()> {
         start_timer!(total);
         // Note: This does *not* verify the signature
-        let tx = convert_to_tx_signed(message)?;
+        let tx = decode_evm_tx_envelope(&message)?;
 
-        if matches!(tx, alloy_consensus::EthereumTxEnvelope::Eip4844(_)) {
-            anyhow::bail!("Eip4844 not supported");
+        match &tx {
+            EvmTxEnvelope::Eth(alloy_consensus::EthereumTxEnvelope::Eip4844(_)) => {
+                anyhow::bail!("Eip4844 not supported");
+            }
+            EvmTxEnvelope::Frame(frame_tx) if frame_tx.sender_frame().is_none() => {
+                anyhow::bail!("Frame transaction must have exactly one SENDER frame");
+            }
+            // A frame transaction executes on behalf of its `sender`, so the authenticator must
+            // have vouched for exactly that account. Checked before any state access, so that
+            // frame bytes sent through other authenticators fail exactly as undecodable bytes
+            // did before frame transactions existed (same gas, no state reads).
+            EvmTxEnvelope::Frame(frame_tx)
+                if context.get_sender_credential::<Address>() != Some(&frame_tx.tx().sender) =>
+            {
+                anyhow::bail!(
+                    "Frame transaction sender {} is not the authenticated sender",
+                    frame_tx.tx().sender
+                );
+            }
+            _ => {}
         }
 
         start_timer!(fetch_state);
@@ -477,7 +495,7 @@ where
         );
 
         let receipt = crate::evm::eth_receipt::EthReceipt {
-            tx_type: tx.signed_transaction.tx_type(),
+            tx_type: alloy_eips::Typed2718::ty(&tx.signed_transaction),
             success: is_success,
             cumulative_gas_used: previous_transaction_cumulative_gas_used
                 .checked_add(gas_used)

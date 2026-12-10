@@ -5,16 +5,13 @@ use alloy_consensus::BlockHeader;
 use alloy_consensus::{EMPTY_OMMER_ROOT_HASH, EMPTY_ROOT_HASH};
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, BlockHash, BlockNumber, Bloom, Bytes, B256, B64, U256};
-use alloy_rpc_types::{
-    Block, BlockTransactions, BlockTransactionsKind, Header, ReceiptEnvelope, Transaction,
-    TransactionInfo, TransactionReceipt,
-};
+use alloy_rpc_types::{BlockTransactions, BlockTransactionsKind, Header, TransactionInfo};
 use revm::context::BlockEnv;
 use sov_address::{EthereumAddress, FromVmAddress};
 use sov_modules_api::prelude::UnwrapInfallible;
 use sov_modules_api::{AccessoryStateReader, ApiStateAccessor, Spec};
 use sov_rollup_interface::common::RollupHeight;
-use sov_rpc_eth_types::{EthApiError, LogWithExecutionTimestamp};
+use sov_rpc_eth_types::EthApiError;
 
 use super::maybe_archival_state::MaybeArchivalState;
 use super::receipt_builder::{build_rpc_receipt, maybe_actual_effective_gas_price};
@@ -25,7 +22,7 @@ use crate::primitive_types::{
     parse_synthetic_block_hash, synthetic_block_hash_for, MaybeSealedBlock,
     SyntheticBlockWithoutRootsAndBloom,
 };
-use crate::{Evm, SealedBlock};
+use crate::{Evm, EvmRpcBlock, EvmRpcReceipt, EvmRpcTransaction, SealedBlock};
 
 /// Which block the `latest` and `pending` tags resolve to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +74,11 @@ where
         block: &SealedBlock,
         kind: BlockTransactionsKind,
         state: &mut ApiStateAccessor<S>,
-    ) -> Result<BlockTransactions<Transaction>, EthApiError> {
+    ) -> Result<BlockTransactions<EvmRpcTransaction>, EthApiError> {
         let tx_range = block.transactions.start..block.transactions.end;
         let txs = match kind {
             BlockTransactionsKind::Full => {
-                let txs: Vec<Transaction> = tx_range
+                let txs: Vec<EvmRpcTransaction> = tx_range
                     .into_iter()
                     .enumerate()
                     .map(|(pos, idx)| {
@@ -121,7 +118,7 @@ where
         kind: BlockTransactionsKind,
         head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
-    ) -> Result<Option<Block>, EthApiError> {
+    ) -> Result<Option<EvmRpcBlock>, EthApiError> {
         let block_id = block_id.unwrap_or_else(BlockId::latest);
         let Some(block) = self.get_maybe_sealed_block_by_id(block_id, head_view, state)? else {
             return Ok(None);
@@ -132,7 +129,7 @@ where
                 let transactions = self.get_block_transactions(&sealed, kind, state)?;
                 let header =
                     Header::from_consensus(sealed.header, None, Some(U256::from(block_size)));
-                Ok(Some(Block {
+                Ok(Some(EvmRpcBlock {
                     header,
                     transactions,
                     uncles: vec![],
@@ -167,7 +164,7 @@ where
                             .collect(),
                     ),
                 };
-                Ok(Some(Block {
+                Ok(Some(EvmRpcBlock {
                     header,
                     transactions: txs,
                     uncles: vec![],
@@ -186,7 +183,7 @@ where
         pos: usize,
         tx_idx: u64,
         state: &mut Accessor,
-    ) -> Transaction {
+    ) -> EvmRpcTransaction {
         let mut tx_rpc = from_recovered_with_block_context(
             tx.into(),
             block_hash,
@@ -255,7 +252,7 @@ where
         hash: B256,
         head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
-    ) -> Option<Transaction> {
+    ) -> Option<EvmRpcTransaction> {
         let tx_idx = self.tx_index(&hash, state)?;
         let tx = self.transaction(tx_idx, state)?;
         let Some(block) = self.get_maybe_sealed_block(tx.block_number, head_view, state) else {
@@ -263,9 +260,9 @@ where
             let unsealed = tx.block_number > *self.block_numbers(state).end();
             return (head_view == HeadView::SealedOnly && unsealed).then(|| {
                 let tx: alloy_consensus::transaction::Recovered<
-                    crate::evm::primitive_types::TransactionSigned,
+                    crate::evm::primitive_types::EvmTxEnvelope,
                 > = tx.into();
-                Transaction::from_transaction(tx.convert(), TransactionInfo::default())
+                EvmRpcTransaction::from_transaction(tx.convert(), TransactionInfo::default())
             });
         };
         let pos = tx_idx - block.transactions_start();
@@ -286,7 +283,7 @@ where
         hash: B256,
         head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
-    ) -> Option<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>> {
+    ) -> Option<EvmRpcReceipt> {
         let number = self.tx_index(&hash, state)?;
         self.get_receipt_by_index(number, head_view, state)
     }
@@ -296,7 +293,7 @@ where
         number: u64,
         head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
-    ) -> Option<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>> {
+    ) -> Option<EvmRpcReceipt> {
         let tx = self.transaction(number, state)?;
         let block = self.get_maybe_sealed_block(tx.block_number, head_view, state)?;
         let (receipt, time) = self.receipt(number, state)?;
@@ -311,7 +308,7 @@ where
         number: u64,
         block: &MaybeSealedBlock,
         state: &mut ApiStateAccessor<S>,
-    ) -> Option<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>> {
+    ) -> Option<EvmRpcReceipt> {
         let tx = self.transaction(number, state)?;
         let (receipt, time) = self.receipt(number, state)?;
         let fee_paid = self.receipt_fee(number, state);
@@ -325,10 +322,7 @@ where
         block_id: Option<BlockId>,
         head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
-    ) -> Result<
-        Option<Vec<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>>>,
-        EthApiError,
-    > {
+    ) -> Result<Option<Vec<EvmRpcReceipt>>, EthApiError> {
         let block_id = block_id.unwrap_or_else(BlockId::latest);
         let Some(block) = self.get_maybe_sealed_block_by_id(block_id, head_view, state)? else {
             return Ok(None);
