@@ -99,7 +99,6 @@ E2E in new `crates/full-node/sov-ethereum/tests/integration/evm/evm_pq_frame_tx.
 - zk guests: aggregated batches panic in non-native builds until leanVM verifier runs in-guest.
 - Aggregated blob larger than raw below ~35 PQ txs; no recursion — cap PQ txs per batch; restart recovery re-proves.
 - STARK verify (~5 ms) unmetered per batch.
-- Rotation txs are invisible to EVM RPC (dispatched to `PqKeyRegistry`).
 - `eth_estimateGas` for PQ senders is approximate; typed clients (alloy/ethers/viem) can't parse 0x06.
 - Spec deviations: one DEP + one SENDER frame only; signed DEP triple; standard receipt payload with type 6; non-normative RPC field names.
 
@@ -114,4 +113,23 @@ Deviations from the approved plan:
 Open items:
 - 1.97.1 adds ~40 new clippy warnings in untouched crates (CI uses `-D warnings`).
 - demo-rollup EVM tests not run (needs `protoc` locally); zepter/machete/dylint not installed.
-- Unverified: receipt `contractAddress` uses tx nonce vs EVM account nonce for PQ senders.
+
+## Change (2026-12-10): key rotation is an EVM call
+
+Supersedes the `PqKeyRegistry` module above. A rotation dispatched to a separate module consumed a
+transaction nonce without bumping the account's EVM nonce, so the receipt of any later CREATE
+reported the wrong `contractAddress` (it is derived from the transaction nonce).
+
+- Keys live in a hand-written system contract predeployed at `PQ_KEY_REGISTRY_ADDRESS` (`0x…8288`)
+  via `key_registry::genesis_account()`. Calldata is the new 32-byte key; the contract stores it at
+  slot `uint256(caller)` and reverts on value, `origin != caller`, wrong length or a zero key.
+- The authenticator reads that slot (metered EVM storage read); an empty slot means the key the
+  address is derived from. Every frame transaction, rotations included, executes in the EVM, so
+  rotations bump the EVM nonce, get receipts and are visible over RPC.
+- A precompile was rejected: sov-evm precompiles do not see the immediate caller and their state
+  writes bypass revm's revert journal.
+- Removed: `PqKeyRegistry` module, `PqKeyRegistryRuntime`, its discriminant in `constants*.toml`,
+  and the rotation-specific frame shape rule.
+- Consequence: an ECDSA account can also register a leanSPHINCS key by calling the contract
+  directly; both keys then authorize it.
+- A rotation that reverts is refused by the sequencer, like any reverting transaction.

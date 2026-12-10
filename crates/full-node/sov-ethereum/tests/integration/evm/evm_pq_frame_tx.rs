@@ -21,13 +21,12 @@ use sov_mock_da::BlockProducingConfig;
 use sov_modules_api::capabilities::TransactionAuthenticator;
 use sov_modules_api::sov_universal_wallet::schema::UniversalWallet;
 use sov_modules_api::transaction::Transaction;
-use sov_modules_api::{Amount, DispatchCall, FullyBakedTx, RawTx, Spec};
+use sov_modules_api::{Amount, FullyBakedTx, RawTx, Spec};
 use sov_modules_stf_blueprint::GenesisParams;
 use sov_paymaster::Paymaster;
 use sov_pq_frame_tx::client::{bare_bytes, tx_hash};
 use sov_pq_frame_tx::{
-    FrameTxFees, PqEvmAuthenticator, PqEvmAuthenticatorInput, PqKeyRegistry, PqKeyRegistryConfig,
-    PqSigner,
+    FrameTxFees, PqEvmAuthenticator, PqEvmAuthenticatorInput, PqSigner, PQ_KEY_REGISTRY_ADDRESS,
 };
 use sov_rollup_interface::da::BlobReaderTrait;
 use sov_rollup_interface::node::da::DaService;
@@ -56,7 +55,7 @@ const FEES: FrameTxFees = FrameTxFees {
 
 generate_runtime! {
     name: PqRuntime,
-    modules: [evm: Evm<S>, paymaster: Paymaster<S>, pq_key_registry: PqKeyRegistry<S>],
+    modules: [evm: Evm<S>, paymaster: Paymaster<S>],
     operating_mode: OperatingMode::Optimistic,
     minimal_genesis_config_type: sov_test_utils::runtime::genesis::optimistic::MinimalOptimisticGenesisConfig<S>,
     gas_enforcer: paymaster: Paymaster<S>,
@@ -80,15 +79,6 @@ where
 
     fn add_pq_frame_auth(tx: RawTx) -> Option<<Self::Auth as TransactionAuthenticator<S>>::Input> {
         Some(PqEvmAuthenticatorInput::PqFrame(tx))
-    }
-}
-
-impl<S: Spec> sov_pq_frame_tx::PqKeyRegistryRuntime<S> for PqRuntime<S>
-where
-    S::Address: FromVmAddress<EthereumAddress>,
-{
-    fn wrap_rotate(msg: sov_pq_frame_tx::CallMessage) -> <Self as DispatchCall>::Decodable {
-        PqRuntimeCall::PqKeyRegistry(msg)
     }
 }
 
@@ -246,8 +236,9 @@ async fn pq_frame_tx_aggregated_and_resynced_from_da() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A key rotation and a transaction signed with the new key, aggregated on DA; afterwards the
-/// old key no longer authorizes the account.
+/// A key rotation (an EVM call to the key registry contract), then a transfer and a contract
+/// creation signed with the new key, all in one aggregated batch; afterwards the old key no longer
+/// authorizes the account.
 #[tokio::test(flavor = "multi_thread")]
 async fn pq_key_rotation_in_one_aggregated_batch() -> anyhow::Result<()> {
     let old_key = PqSigner::from_seed([0x33; 32]);
@@ -260,12 +251,36 @@ async fn pq_key_rotation_in_one_aggregated_batch() -> anyhow::Result<()> {
     let chain_id = rpc.chain_id().await?;
     let start_height = rollup.da_service.get_head_block_header().await?.height;
 
-    // Hold the batch open so that the rotation and the transfer land in one aggregated batch.
+    // Hold the batch open so that all three transactions land in one aggregated batch.
     rollup.pause_preferred_batches_and_wait().await?;
+    // A malformed rotation (31-byte key) reverts in the key registry, so the sequencer refuses it
+    // and the key is unchanged: the old key still signs the real rotation below.
+    let malformed = old_key.build_call(
+        account,
+        chain_id,
+        0,
+        TxKind::Call(PQ_KEY_REGISTRY_ADDRESS),
+        U256::ZERO,
+        Bytes::copy_from_slice(&new_key.public_key()[..31]),
+        FEES,
+    );
+    let error = rpc
+        .send_raw(&malformed)
+        .await
+        .expect_err("a malformed rotation reverts");
+    assert!(
+        error.to_string().contains("Revert"),
+        "unexpected error: {error}"
+    );
     let rotation = old_key.build_rotation(account, chain_id, 0, new_key.public_key(), FEES);
     let rotation_hash = rpc.send_raw(&rotation).await?;
-    // A rotation does not execute in the EVM, so it has no EVM receipt: wait for its nonce.
-    rpc.wait_for_nonce(account, 1).await?;
+    let rotation_receipt = rpc.wait_for_receipt(rotation_hash).await?;
+    assert_eq!(rotation_receipt["status"], "0x1");
+    assert_eq!(
+        rotation_receipt["to"],
+        json!(PQ_KEY_REGISTRY_ADDRESS),
+        "a rotation is an EVM call to the key registry"
+    );
 
     let transfer = new_key.build_call(
         account,
@@ -279,10 +294,32 @@ async fn pq_key_rotation_in_one_aggregated_batch() -> anyhow::Result<()> {
     let transfer_hash = rpc.send_raw(&transfer).await?;
     assert_eq!(rpc.wait_for_receipt(transfer_hash).await?["status"], "0x1");
 
-    let stale = old_key.build_call(
+    // The rotation advanced the account's EVM nonce like any call, so the receipt of a later
+    // creation reports the address the contract was actually deployed at.
+    let creation = new_key.build_call(
         account,
         chain_id,
         2,
+        TxKind::Create,
+        U256::ZERO,
+        SimpleStorage::BYTECODE.clone(),
+        FEES,
+    );
+    let creation_hash = rpc.send_raw(&creation).await?;
+    let creation_receipt = rpc.wait_for_receipt(creation_hash).await?;
+    assert_eq!(creation_receipt["status"], "0x1");
+    let contract = account.create(2);
+    assert_eq!(creation_receipt["contractAddress"], json!(contract));
+    assert_ne!(
+        rpc.code(contract).await?,
+        Bytes::new(),
+        "the receipt's contract address holds the deployed code"
+    );
+
+    let stale = old_key.build_call(
+        account,
+        chain_id,
+        3,
         TxKind::Call(RECIPIENT),
         U256::from(1),
         Bytes::new(),
@@ -297,7 +334,7 @@ async fn pq_key_rotation_in_one_aggregated_batch() -> anyhow::Result<()> {
     let unrelated = PqSigner::from_seed([0x55; 32]).build_call(
         account,
         chain_id,
-        2,
+        3,
         TxKind::Call(RECIPIENT),
         U256::from(1),
         Bytes::new(),
@@ -314,14 +351,14 @@ async fn pq_key_rotation_in_one_aggregated_batch() -> anyhow::Result<()> {
     rollup.force_close_batch().await?;
     let batches = wait_for_batches_on_da(
         &rollup,
-        &BTreeSet::from([rotation_hash, transfer_hash]),
+        &BTreeSet::from([rotation_hash, transfer_hash, creation_hash]),
         start_height,
     )
     .await?;
     assert_eq!(
         batches.len(),
         1,
-        "the rotation and the transaction signed with the new key share one aggregated batch"
+        "the rotation and the transactions signed with the new key share one aggregated batch"
     );
     assert_aggregated(&batches);
 
@@ -331,11 +368,12 @@ async fn pq_key_rotation_in_one_aggregated_batch() -> anyhow::Result<()> {
     resynced.wait_for_node_synced().await?;
     let resynced_rpc = Rpc::new(&resynced);
     assert_eq!(
-        resynced_rpc.wait_for_receipt(transfer_hash).await?["status"],
+        resynced_rpc.wait_for_receipt(creation_hash).await?["status"],
         "0x1",
-        "the transaction signed with the rotated-in key replays from DA"
+        "the transactions signed with the rotated-in key replay from DA"
     );
-    assert_eq!(resynced_rpc.nonce(account).await?, 2);
+    assert_ne!(resynced_rpc.code(contract).await?, Bytes::new());
+    assert_eq!(resynced_rpc.nonce(account).await?, 3);
 
     resynced.shutdown().await?;
     Ok(())
@@ -521,6 +559,12 @@ impl Rpc {
         Ok(nonce.to())
     }
 
+    async fn code(&self, address: Address) -> anyhow::Result<Bytes> {
+        Ok(serde_json::from_value(
+            self.call("eth_getCode", json!([address, "latest"])).await?,
+        )?)
+    }
+
     async fn transaction(&self, hash: B256) -> anyhow::Result<Value> {
         self.call("eth_getTransactionByHash", json!([hash])).await
     }
@@ -533,10 +577,6 @@ impl Rpc {
             Ok((!receipt.is_null()).then_some(receipt))
         })
         .await
-    }
-
-    async fn wait_for_nonce(&self, address: Address, nonce: u64) -> anyhow::Result<()> {
-        poll(|| async { Ok((self.nonce(address).await? >= nonce).then_some(())) }).await
     }
 }
 
@@ -657,6 +697,7 @@ fn pq_genesis(
         accounts: funded
             .iter()
             .map(|addr| AccountData::empty_with_address(*addr))
+            .chain([sov_pq_frame_tx::key_registry::genesis_account()])
             .collect(),
         initial_base_fee: 10,
         genesis_timestamp: 0,
@@ -675,7 +716,6 @@ fn pq_genesis(
         hl_genesis.into(),
         evm_config,
         sov_paymaster::PaymasterConfig::default(),
-        PqKeyRegistryConfig::default(),
     );
     if let Some(token_cfg) = genesis.bank.gas_token_config.as_mut() {
         for addr in funded {

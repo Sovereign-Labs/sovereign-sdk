@@ -29,8 +29,8 @@ pub const SIGNATURE_LEN: usize = lean_sphincs::SIG_SIZE;
 /// Version byte of the network wrapper (EIP-8288 wrapper mode 0: one proof per dependency).
 pub const WRAPPER_VERSION: u8 = 0;
 
-/// Reserved address: a `SENDER` frame targeting it rotates the sender's leanSPHINCS key to the
-/// 32-byte public key in the frame's data, instead of executing in the EVM.
+/// Address of the key registry system contract; a call to it rotates the caller's leanSPHINCS
+/// key. See [`crate::key_registry`].
 pub const PQ_KEY_REGISTRY_ADDRESS: Address = address!("0000000000000000000000000000000000008288");
 
 /// A leanSPHINCS public key.
@@ -181,14 +181,6 @@ fn check_shape(tx: &TxFrame) -> Result<PqPublicKey, String> {
     if sender.mode != FRAME_MODE_SENDER || sender.flags != 0 || sender.limits.state != 0 {
         return Err("malformed SENDER frame".into());
     }
-    if sender.target == TxKind::Call(PQ_KEY_REGISTRY_ADDRESS)
-        && (sender.data.len() != 32 || sender.value != U256::ZERO)
-    {
-        return Err(
-            "a key rotation carries exactly the new 32-byte public key and no value".into(),
-        );
-    }
-
     Ok(public_key)
 }
 

@@ -23,9 +23,9 @@ use sov_modules_api::{
 };
 use sov_state::User;
 
-use crate::frame::{self, Claim, PqFrameTx, PQ_KEY_REGISTRY_ADDRESS};
+use crate::frame::{self, Claim, PqFrameTx};
 use crate::proof_system::{ActiveProofSystem, DependencyProofSystem};
-use crate::PqKeyRegistry;
+use crate::key_registry;
 
 /// Identifies the proof system of a [`DependencyProofEnvelope`].
 const LEAN_VM_PROOF_SYSTEM_ID: u8 = 0;
@@ -65,12 +65,6 @@ pub struct DependencyProofEnvelope {
     pub proof: Vec<u8>,
 }
 
-/// A runtime that contains the [`PqKeyRegistry`] module.
-pub trait PqKeyRegistryRuntime<S: Spec>: Runtime<S> {
-    /// Wraps a key-registry call into a runtime call.
-    fn wrap_rotate(msg: crate::CallMessage) -> <Self as DispatchCall>::Decodable;
-}
-
 /// Authenticator for EVM rollups that accept post-quantum frame transactions in addition to
 /// ECDSA EVM transactions and standard Sovereign transactions.
 pub struct PqEvmAuthenticator<S, Rt>(PhantomData<(S, Rt)>);
@@ -81,7 +75,7 @@ impl<S, Rt> TransactionAuthenticator<S> for PqEvmAuthenticator<S, Rt>
 where
     S: Spec,
     S::Address: FromVmAddress<EthereumAddress>,
-    Rt: PqKeyRegistryRuntime<S> + DispatchCall<Spec = S>,
+    Rt: Runtime<S> + DispatchCall<Spec = S>,
 {
     type Decodable = Decodable<S, Rt>;
     type Input = PqEvmAuthenticatorInput;
@@ -322,7 +316,7 @@ where
     Accessor: ProvableStateReader<User, Spec = S> + GetGasPrice<Spec = S> + VersionReader,
     S: Spec,
     S::Address: FromVmAddress<EthereumAddress>,
-    Rt: PqKeyRegistryRuntime<S> + DispatchCall<Spec = S>,
+    Rt: Runtime<S> + DispatchCall<Spec = S>,
 {
     let pq =
         frame::decode(raw).map_err(|e| fatal_deserialization_error::<_, S, _>(raw, e, state))?;
@@ -334,8 +328,7 @@ where
     validate_chain_id(Some(tx.chain_id), tx_hash)?;
 
     let sender = pq.sender();
-    let is_current_key = PqKeyRegistry::<S>::default()
-        .is_current_key(&sender, &pq.public_key, state)
+    let is_current_key = key_registry::is_current_key::<S, _>(&sender, &pq.public_key, state)
         .map_err(|e| AuthenticationError::OutOfGas(e.to_string()))?;
     if !is_current_key {
         return Err(fatal(format!(
@@ -397,22 +390,12 @@ where
 fn runtime_call<S, Rt>(pq: &PqFrameTx) -> Decodable<S, Rt>
 where
     S: Spec,
-    Rt: PqKeyRegistryRuntime<S> + DispatchCall<Spec = S>,
+    Rt: Runtime<S> + DispatchCall<Spec = S>,
 {
-    let sender_frame = pq.sender_frame();
-    if sender_frame.target == alloy_primitives::TxKind::Call(PQ_KEY_REGISTRY_ADDRESS) {
-        let new_key = sender_frame.data[..]
-            .try_into()
-            .expect("frame::decode checks the length of key rotations");
-        EvmAuthenticatorInput::Standard(Rt::wrap_rotate(crate::CallMessage::Rotate {
-            current_key: pq.public_key,
-            new_key,
-        }))
-    } else {
-        EvmAuthenticatorInput::Evm(CallMessage::Call(RlpEvmTransaction {
-            rlp: pq.bare.raw().to_vec(),
-        }))
-    }
+    // Every frame transaction, key rotations included, executes in the EVM.
+    EvmAuthenticatorInput::Evm(CallMessage::Call(RlpEvmTransaction {
+        rlp: pq.bare.raw().to_vec(),
+    }))
 }
 
 fn batch_level_entry() -> FatalError {
