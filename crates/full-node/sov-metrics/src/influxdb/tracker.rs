@@ -76,6 +76,7 @@ impl MetricsTracker {
 
     /// Submits a metric with a timestamp.
     pub fn submit_known_metric(&self, measurement: impl KnownMetric + 'static) {
+        measurement.track_in_prometheus();
         let metric = measurement.to_known_submittable();
 
         if self.sender.try_send(metric).is_err() {
@@ -85,6 +86,7 @@ impl MetricsTracker {
 
     /// Submits a metric with a timestamp.
     pub fn submit_with_time(&self, timestamp: u128, measurement: impl Metric + 'static) {
+        measurement.track_in_prometheus();
         let metric = SubmittableMetric::new(
             super::SubmittableMetricKind::Boxed(Box::new(measurement)),
             timestamp,
@@ -359,6 +361,28 @@ impl Metric for RunnerDaMetrics {
         }
         Ok(())
     }
+
+    fn track_in_prometheus(&self) {
+        static SYNC_DISTANCE: std::sync::LazyLock<prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_gauge!(
+                    "sov_rollup_runner_da_sync_distance",
+                    "Distance in DA blocks between the processed DA height and the DA head"
+                )
+                .unwrap()
+            });
+        static GET_BLOCK_TIME: std::sync::LazyLock<prometheus::Histogram> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_histogram!(
+                    "sov_rollup_runner_da_get_block_time_seconds",
+                    "Time to fetch a block from the DA layer",
+                    super::duration_buckets()
+                )
+                .unwrap()
+            });
+        SYNC_DISTANCE.set(self.sync_distance);
+        GET_BLOCK_TIME.observe(self.get_block_time.as_secs_f64());
+    }
 }
 
 impl Metric for RunnerCountMetrics {
@@ -378,6 +402,36 @@ impl Metric for RunnerCountMetrics {
             self.batch_bytes,
             self.proof_bytes_processed,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static COUNTERS: std::sync::LazyLock<[prometheus::IntCounter; 4]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("batches", "Batches processed by the runner"),
+                    ("transactions", "Transactions processed by the runner"),
+                    (
+                        "batch_bytes",
+                        "Bytes of batch blobs processed by the runner",
+                    ),
+                    (
+                        "proof_bytes",
+                        "Bytes of proof blobs processed by the runner",
+                    ),
+                ]
+                .map(|(field, help)| {
+                    prometheus::register_int_counter!(
+                        format!("sov_rollup_runner_counts_{field}_total"),
+                        help
+                    )
+                    .unwrap()
+                })
+            });
+        let [batches, transactions, batch_bytes, proof_bytes] = &*COUNTERS;
+        batches.inc_by(self.batches);
+        transactions.inc_by(self.transactions);
+        batch_bytes.inc_by(self.batch_bytes);
+        proof_bytes.inc_by(self.proof_bytes_processed);
     }
 }
 

@@ -153,6 +153,12 @@ impl Metric for PreferredSequencerChannelMetricsBatch {
         "sov_rollup_preferred_sequencer_channel"
     }
 
+    fn track_in_prometheus(&self) {
+        for metric in &self.metrics {
+            metric.track_in_prometheus();
+        }
+    }
+
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         if self.metrics.is_empty() {
             return Ok(());
@@ -366,6 +372,12 @@ impl<M: Metric> Metric for MetricBatch<M> {
         // TODO: in practice measurement names are usually static, if this is always the case then
         // we could refactor it to not take `&self` and use `M::measurement_name()` here. #2264
         ""
+    }
+
+    fn track_in_prometheus(&self) {
+        for metric in &self.metrics {
+            metric.track_in_prometheus();
+        }
     }
 
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {

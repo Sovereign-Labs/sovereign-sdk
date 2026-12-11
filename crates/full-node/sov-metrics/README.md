@@ -33,6 +33,7 @@ To define a custom metric, follow these steps:
    Telegraf line protocol format.
    > **Note**: Be mindful of special characters in metric names, field names, and tag names. You do **not** need to
    > explicitly record the metric's timestamp—this is handled by the `sov_metrics` crate.
+3. Optionally implement `track_in_prometheus` to also record the metric in Prometheus. It is called on every submit, in addition to the Telegraf pipeline, and does nothing by default. The `prometheus` crate is re-exported as `sov_metrics::prometheus`, so that all implementations share one default registry. Collectors registered in `prometheus::default_registry()` are not served by the SDK; exposing them (e.g. on a `/metrics` endpoint) is up to the node.
 
 ### Example
 
@@ -63,6 +64,14 @@ impl sov_metrics::Metric for MyCustomMetric {
             self.time.as_millis(),
         )
     }
+
+    fn track_in_prometheus(&self) {
+        use sov_metrics::prometheus::{register_histogram, Histogram};
+        static TIME_SPENT: std::sync::LazyLock<Histogram> = std::sync::LazyLock::new(|| {
+            register_histogram!("my_custom_metric_time_spent_seconds", "Time spent").unwrap()
+        });
+        TIME_SPENT.observe(self.time.as_secs_f64());
+    }
 }
 ```
 
@@ -70,6 +79,7 @@ In this example:
 
 - `MyCustomMetric` tracks a time duration (`time`), a numerical value (`value`), and a tag (`tag`).
 - The `serialize_for_telegraf` method ensures the metric is properly formatted for tracking.
+- The `track_in_prometheus` method records `time` in a histogram that is registered once.
 
 ## Tracking Metrics
 

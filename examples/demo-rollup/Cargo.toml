@@ -22,6 +22,7 @@ sov-rollup-interface = { workspace = true, features = ["native"] }
 sov-shutdown = { workspace = true }
 sov-rollup-full-node-interface = { workspace = true }
 sov-stf-runner = { workspace = true }
+sov-metrics = { workspace = true, features = ["native"] }
 
 # Sovereign crates
 sov-accounts = { workspace = true, features = ["native"] }
@@ -62,8 +63,8 @@ risc0 = { path = "./provers/risc0", optional = true }
 borsh = { workspace = true, features = ["bytes", "derive"] }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
-axum = { workspace = true }
-serde = { workspace = true, default-features = false, features = [
+axum = { workspace = true, features = ["http1", "tokio"] }
+serde ={ workspace = true, default-features = false, features = [
     "alloc",
     "derive",
 ] }
@@ -77,6 +78,7 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
     "macros",
+    "net",
     "tracing",
 ] }
 tracing = { workspace = true }

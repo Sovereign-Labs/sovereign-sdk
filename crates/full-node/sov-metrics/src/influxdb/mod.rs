@@ -108,6 +108,12 @@ pub trait Metric: Send + Sync + std::fmt::Debug {
     /// Write InfluxDb [`line protocol`](https://docs.influxdata.com/influxdb/cloud/reference/syntax/line-protocol/) format.
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()>;
 
+    /// Records the measurement in Prometheus collectors. Does nothing by default.
+    ///
+    /// Called on the submitting thread on every submit, in addition to the telegraf pipeline,
+    /// so implementations should keep their collectors in statics.
+    fn track_in_prometheus(&self) {}
+
     /// Optionally writes metrics to a CSV file.  
     /// By default, this implementation does not write to the file.
     #[cfg(feature = "gas-constant-estimation")]
@@ -130,10 +136,19 @@ impl Metric for Box<dyn Metric> {
         self.as_ref().serialize_for_telegraf(buffer)
     }
 
+    fn track_in_prometheus(&self) {
+        self.as_ref().track_in_prometheus();
+    }
+
     #[cfg(feature = "gas-constant-estimation")]
     fn write_to_csv(&self, writers: &mut csv_helper::CsvWriters) -> std::io::Result<()> {
         self.as_ref().write_to_csv(writers)
     }
+}
+
+/// Bucket bounds in seconds shared by all duration histograms: 10 µs, doubling up to 42 s.
+pub fn duration_buckets() -> Vec<f64> {
+    prometheus::exponential_buckets(0.00001, 2.0, 23).unwrap()
 }
 
 /// Applies a function to the global [`MetricsTracker`] instance.
@@ -201,6 +216,46 @@ pub(crate) fn write_metadata_fields_for_telegraf(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    static BYTES_PROCESSED: std::sync::LazyLock<prometheus::IntCounter> =
+        std::sync::LazyLock::new(|| {
+            prometheus::register_int_counter!("sov_test_bytes_processed_total", "Test counter")
+                .unwrap()
+        });
+
+    #[derive(Debug)]
+    struct BytesProcessed(u64);
+
+    impl super::Metric for BytesProcessed {
+        fn measurement_name(&self) -> &'static str {
+            "sov_test_bytes_processed"
+        }
+
+        fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+            use std::io::Write;
+            write!(buffer, "{} bytes={}i", self.measurement_name(), self.0)
+        }
+
+        fn track_in_prometheus(&self) {
+            BYTES_PROCESSED.inc_by(self.0);
+        }
+    }
+
+    #[test]
+    fn submit_tracks_metric_in_prometheus() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+
+        super::MetricsTracker { sender }.submit(BytesProcessed(0x1234));
+
+        assert_eq!(
+            BYTES_PROCESSED.get(),
+            0x1234,
+            "submit must record the metric in Prometheus besides queueing it for telegraf"
+        );
+    }
 }
 
 #[cfg(test)]

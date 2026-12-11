@@ -1,3 +1,6 @@
+# 2026-12-11
+- #3223 Metrics: `Metric` gains `track_in_prometheus`, which does nothing by default and is called on every submit in addition to the Telegraf pipeline, so both backends can run side by side. `sov-metrics` re-exports the `prometheus` crate for implementations. So far only the runner metrics `sov_rollup_runner_da` and `sov_rollup_runner_counts` implement it. The SDK itself does not serve the Prometheus registry. demo-rollup: the new optional `--prometheus-exporter-bind <ADDR>` argument serves the registry at `http://<ADDR>/metrics`.
+
 # 2026-11-12
 - #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
 - #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 
