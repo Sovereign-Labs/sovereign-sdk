@@ -64,6 +64,6 @@ native = [
 	"dep:derive_more",
 	"dep:tokio-metrics",
 	"dep:sov-shutdown",
+	"dep:prometheus",
 	"sov-metrics/native",
 ]
-prometheus = ["native", "dep:prometheus"]

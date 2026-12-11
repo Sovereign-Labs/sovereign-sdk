@@ -22,7 +22,7 @@ sov-rollup-interface = { workspace = true, features = ["native"] }
 sov-shutdown = { workspace = true }
 sov-rollup-full-node-interface = { workspace = true }
 sov-stf-runner = { workspace = true }
-sov-metrics = { workspace = true, features = ["prometheus"] }
+sov-metrics = { workspace = true, features = ["native"] }
 
 # Sovereign crates
 sov-accounts = { workspace = true, features = ["native"] }
