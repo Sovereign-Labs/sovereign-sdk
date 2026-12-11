@@ -28,8 +28,9 @@ pub struct PatchOptions {
     pub sp1_inner_elf: Option<PathBuf>,
     /// SP1 aggregation guest ELF, supplied together with `sp1_inner_elf`.
     pub sp1_outer_elf: Option<PathBuf>,
-    /// `constants.toml` supplying replacement `CHAIN_ID`, `CHAIN_NAME`, and
-    /// `CHAIN_HASH_OVERRIDES`; all other values are ignored.
+    /// `constants.toml` supplying replacement `CHAIN_ID`, `CHAIN_NAME`,
+    /// `CHAIN_HASH_OVERRIDES`, and optional `HYPERLANE_BRIDGE_DOMAIN` and
+    /// `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT`; all other values are ignored.
     pub constants_toml: PathBuf,
     /// Destination directory, which must not already exist.
     pub output_dir: PathBuf,
@@ -60,6 +61,11 @@ pub struct ChainManifest {
     pub chain_hash: HexHash,
     /// Resulting chain-hash override schedule.
     pub chain_hash_overrides: Vec<ChainHashOverrideManifest>,
+    /// Hyperlane bridge domain, when configured in `constants.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyperlane_bridge_domain: Option<u32>,
+    /// Rollup execution height below which legacy V0 transactions remain accepted.
+    pub accept_legacy_v0_txs_until_height: u64,
 }
 
 /// One preserved historical chain hash.
@@ -258,8 +264,10 @@ fn patch_record_in_place(
     Ok(())
 }
 
-/// Parses `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` from a full
-/// `constants.toml` file. No other values are read or patched.
+/// Parses patchable chain configuration fields (`CHAIN_ID`, `CHAIN_NAME`,
+/// `CHAIN_HASH_OVERRIDES`, and optional `HYPERLANE_BRIDGE_DOMAIN` and
+/// `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT`) from a full `constants.toml` file. No other values are
+/// read or patched.
 pub fn parse_constants_toml(bytes: &[u8]) -> Result<ChainConfig> {
     let text = std::str::from_utf8(bytes).context("constants.toml is not valid UTF-8")?;
     parse_chain_config_toml(text).map_err(anyhow::Error::msg)
@@ -426,6 +434,8 @@ pub fn build_bundle(options: &PatchOptions) -> Result<PatchManifest> {
                     grace_period: item.grace_period,
                 })
                 .collect(),
+            hyperlane_bridge_domain: replacement.hyperlane_bridge_domain,
+            accept_legacy_v0_txs_until_height: replacement.accept_legacy_v0_txs_until_height,
         },
         artifacts: artifact_manifests,
         sp1,

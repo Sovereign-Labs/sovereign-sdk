@@ -51,6 +51,29 @@ pub static CHAIN_NAME: LazyLock<String> = LazyLock::new(|| {
     chain_config().chain_name.clone()
 });
 
+/// Hyperlane bridge domain configured for this rollup binary.
+pub static HYPERLANE_BRIDGE_DOMAIN: LazyLock<u32> = LazyLock::new(|| {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SOV_TEST_CONST_OVERRIDE_HYPERLANE_BRIDGE_DOMAIN").is_some() {
+        return sov_modules_macros::config_value_private!("HYPERLANE_BRIDGE_DOMAIN");
+    }
+    chain_config()
+        .hyperlane_bridge_domain
+        .expect("HYPERLANE_BRIDGE_DOMAIN is not configured in embedded chain config")
+});
+
+/// Returns the rollup execution height below which legacy V0 transactions remain accepted.
+///
+/// Under debug assertions this re-reads `SOV_TEST_CONST_OVERRIDE_ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT`
+/// on every call so integration tests in a single process can override the cutoff independently.
+pub fn accept_legacy_v0_txs_until_height() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SOV_TEST_CONST_OVERRIDE_ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT").is_some() {
+        return sov_modules_macros::config_value_private!("ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT");
+    }
+    chain_config().accept_legacy_v0_txs_until_height
+}
+
 /// Returns the chain ID and name this binary identifies as, reflecting any patched values.
 ///
 /// This is the chain data the runtime chain hash is derived from, so any [`Schema`] handed to
@@ -167,6 +190,30 @@ mod tests {
     fn embedded_defaults_come_from_constants_toml() {
         assert_eq!(chain_config().chain_id, config_value!("CHAIN_ID"));
         assert_eq!(chain_config().chain_name, config_value!("CHAIN_NAME"));
+        assert_eq!(
+            *HYPERLANE_BRIDGE_DOMAIN,
+            config_value!("HYPERLANE_BRIDGE_DOMAIN")
+        );
+        assert_eq!(
+            accept_legacy_v0_txs_until_height(),
+            config_value!("ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT")
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn legacy_v0_cutoff_override_env_is_reread_per_access() {
+        std::env::set_var(
+            "SOV_TEST_CONST_OVERRIDE_ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT",
+            "42",
+        );
+        assert_eq!(accept_legacy_v0_txs_until_height(), 42);
+        std::env::set_var(
+            "SOV_TEST_CONST_OVERRIDE_ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT",
+            "99",
+        );
+        assert_eq!(accept_legacy_v0_txs_until_height(), 99);
+        std::env::remove_var("SOV_TEST_CONST_OVERRIDE_ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT");
     }
 
     #[cfg(debug_assertions)]
