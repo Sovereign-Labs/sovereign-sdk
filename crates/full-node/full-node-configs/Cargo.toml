@@ -30,15 +30,3 @@ sov-modules-api = { workspace = true, features = ["native"] }
 sov-metrics = { workspace = true }
 
 insta = { workspace = true }
-
-[features]
-influxdb = [
-	"sov-metrics/influxdb",
-	"sov-db/influxdb",
-	"sov-modules-api/influxdb"
-]
-prometheus = [
-	"sov-metrics/prometheus",
-	"sov-db/prometheus",
-	"sov-modules-api/prometheus"
-]

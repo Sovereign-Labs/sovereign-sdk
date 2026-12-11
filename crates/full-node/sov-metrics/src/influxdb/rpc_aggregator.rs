@@ -22,15 +22,13 @@
 //! [`MonitoringConfig::max_pending_metrics`]: crate::MonitoringConfig::max_pending_metrics
 
 use std::collections::{HashMap, HashSet};
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::influxdb::tracker::timestamp;
-use crate::influxdb::Metric;
+use crate::influxdb::{safe_telegraf_string, Metric};
 use crate::track_metrics;
 
 /// Method-name tag used for calls whose method is not registered on the server.
@@ -144,7 +142,6 @@ struct MethodStats {
 /// pair. Bucket fields are serialized cumulatively (Prometheus `le` style) so
 /// percentiles can be estimated in Flux.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct AggregatedRpcMetrics {
     method: &'static str,
     is_ws: bool,
@@ -156,12 +153,8 @@ impl Metric for AggregatedRpcMetrics {
         "sov_rollup_rpc_aggregated"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        let method = crate::influxdb::safe_telegraf_string(self.method);
+        let method = safe_telegraf_string(self.method);
         write!(
             buffer,
             "{},method={method},is_ws={} calls={},errors={},batched_entries={},failed_entries={},cancelled={},notifications={},total_duration_us={},max_duration_us={}",
@@ -209,12 +202,8 @@ impl Metric for SlowRpcCallMetrics {
         "sov_rollup_rpc_slow_calls"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        let method = crate::influxdb::safe_telegraf_string(self.method);
+        let method = safe_telegraf_string(self.method);
         write!(
             buffer,
             "{},method={method},is_ws={},status={},cancelled={} duration_us={}",
@@ -917,7 +906,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "influxdb")]
     fn aggregated_point_serializes_cumulative_buckets() {
         let agg = aggregator();
         agg.record_call("eth_getLogs", false, Duration::from_millis(3), None);
@@ -940,7 +928,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "influxdb")]
     fn slow_call_point_serializes_tags_and_fields() {
         let metric = SlowRpcCallMetrics {
             method: "eth_getLogs",
@@ -958,7 +945,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "influxdb")]
     fn cancelled_slow_call_point_serializes_cancelled_tag() {
         let metric = SlowRpcCallMetrics {
             method: "eth_getLogs",

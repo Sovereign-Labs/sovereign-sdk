@@ -1,6 +1,5 @@
 //! Configuration for metrics.
 
-#[cfg(feature = "influxdb")]
 /// Variant of transport supported by metrics sender.
 #[derive(Debug, Clone, Copy, derivative::Derivative, schemars::JsonSchema, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -10,7 +9,6 @@ pub enum Transport {
     Udp,
 }
 
-#[cfg(feature = "influxdb")]
 impl std::fmt::Display for Transport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -20,7 +18,6 @@ impl std::fmt::Display for Transport {
     }
 }
 
-#[cfg(feature = "influxdb")]
 /// Config of receiving `inputs.socket_listener`
 /// <https://www.influxdata.com/blog/telegraf-socket-listener-input-plugin/>
 #[derive(Debug, Clone, Copy, derivative::Derivative, schemars::JsonSchema)]
@@ -32,14 +29,12 @@ pub struct TelegrafSocketConfig {
     pub addr: std::net::SocketAddr,
 }
 
-#[cfg(feature = "influxdb")]
 impl std::fmt::Display for TelegrafSocketConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}://{}", self.transport, self.addr)
     }
 }
 
-#[cfg(feature = "influxdb")]
 impl std::str::FromStr for TelegrafSocketConfig {
     type Err = String;
 
@@ -65,7 +60,6 @@ impl std::str::FromStr for TelegrafSocketConfig {
 }
 
 // Manually implement Serde for SocketConfig to serialize/deserialize as a single string.
-#[cfg(feature = "influxdb")]
 impl serde::Serialize for TelegrafSocketConfig {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -76,7 +70,6 @@ impl serde::Serialize for TelegrafSocketConfig {
     }
 }
 
-#[cfg(feature = "influxdb")]
 impl<'de> serde::Deserialize<'de> for TelegrafSocketConfig {
     fn deserialize<D>(deserializer: D) -> Result<TelegrafSocketConfig, D::Error>
     where
@@ -88,7 +81,6 @@ impl<'de> serde::Deserialize<'de> for TelegrafSocketConfig {
     }
 }
 
-#[cfg(feature = "influxdb")]
 impl TelegrafSocketConfig {
     /// UDP socket
     pub const fn udp(addr: std::net::SocketAddr) -> Self {
@@ -113,11 +105,9 @@ impl TelegrafSocketConfig {
 )]
 #[derivative(PartialEq)]
 pub struct MonitoringConfig {
-    #[cfg(feature = "influxdb")]
     /// A UDP or TCP socket where Telegraf has `inputs.socket_listener`, something like `udp://127.0.0.1:8094`.
     /// Localhost is preferred for latency and reliability reasons.
     pub telegraf_address: TelegrafSocketConfig,
-    #[cfg(feature = "influxdb")]
     /// Defines how many measurements a rollup node will accumulate before sending it to the Telegraf.
     /// It is expected from the rollup node to produce metrics all the time,
     /// so measurements are buffered by size and not sent by time.
@@ -126,7 +116,6 @@ pub struct MonitoringConfig {
     ///
     /// Note: to disable buffering, set this value to `Some(1)`.
     pub max_datagram_size: Option<u32>,
-    #[cfg(feature = "influxdb")]
     /// How many metrics are allowed to be in pending state, before new metrics will be dropped.
     /// This is a number of metrics, not serialized bytes.
     /// The total number of bytes to be held in memory might vary per metric + `max_datagram_size`
@@ -152,23 +141,17 @@ impl MonitoringConfig {
 
     /// On a specified localhost port with default parameters.
     pub const fn default_on_port(port: u16) -> Self {
-        #[cfg(not(feature = "influxdb"))]
-        let _ = port;
         Self {
-            #[cfg(feature = "influxdb")]
             telegraf_address: TelegrafSocketConfig::udp(std::net::SocketAddr::V4(
                 std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port),
             )),
-            #[cfg(feature = "influxdb")]
             max_datagram_size: None,
-            #[cfg(feature = "influxdb")]
             max_pending_metrics: None,
             tokio_runtime_metrics_interval_millis: default_tokio_runtime_metrics_interval_millis(),
             rpc_aggregation: crate::influxdb::RpcAggregationConfig::standard(),
         }
     }
 
-    #[cfg(feature = "influxdb")]
     pub(crate) fn get_max_datagram_size(&self) -> u32 {
         // https://stackoverflow.com/a/35697810/995270
         // Safe max UDP size.
@@ -176,13 +159,12 @@ impl MonitoringConfig {
         self.max_datagram_size.unwrap_or(508)
     }
 
-    #[cfg(feature = "influxdb")]
     pub(crate) fn get_max_pending_metrics(&self) -> u32 {
         self.max_pending_metrics.unwrap_or(1000)
     }
 }
 
-#[cfg(all(test, feature = "influxdb"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

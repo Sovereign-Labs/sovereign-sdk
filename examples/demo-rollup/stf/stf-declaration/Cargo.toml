@@ -40,24 +40,6 @@ serde = { workspace = true, features = ["alloc", "derive"] }
 strum = { workspace = true, features = ["derive"] }
 
 [features]
-influxdb = [
-	"native",
-	"sov-evm/influxdb",
-	"sov-hyperlane-integration/influxdb",
-	"sov-modules-api/influxdb",
-	"sov-prover-incentives/influxdb",
-	"sov-synthetic-load/influxdb",
-	"sov-test-utils?/influxdb"
-]
-prometheus = [
-	"native",
-	"sov-evm/prometheus",
-	"sov-hyperlane-integration/prometheus",
-	"sov-modules-api/prometheus",
-	"sov-prover-incentives/prometheus",
-	"sov-synthetic-load/prometheus",
-	"sov-test-utils?/prometheus"
-]
 default = []
 native = [
 	"sov-accounts/native",

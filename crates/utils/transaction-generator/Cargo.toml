@@ -65,19 +65,3 @@ workspace = true
 
 [package.metadata.cargo-machete]
 ignored = ["schemars"]
-
-[features]
-influxdb = [
-	"sov-modules-api/influxdb",
-	"sov-sequencer/influxdb",
-	"sov-state/influxdb",
-	"sov-synthetic-load/influxdb",
-	"sov-test-utils/influxdb"
-]
-prometheus = [
-	"sov-modules-api/prometheus",
-	"sov-sequencer/prometheus",
-	"sov-state/prometheus",
-	"sov-synthetic-load/prometheus",
-	"sov-test-utils/prometheus"
-]

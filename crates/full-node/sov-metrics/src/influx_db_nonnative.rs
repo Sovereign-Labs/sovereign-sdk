@@ -93,7 +93,7 @@ impl StateAccessMetric {
         }
     }
 }
-#[cfg(feature = "influxdb")]
+#[cfg(feature = "native")]
 fn summarize(metrics: &StateMetrics, prefix: &str, target: &mut Vec<u8>) -> std::io::Result<()> {
     use std::io::Write;
     let total_reads = metrics.total_reads;
@@ -124,10 +124,10 @@ fn summarize(metrics: &StateMetrics, prefix: &str, target: &mut Vec<u8>) -> std:
 
 #[derive(Debug)]
 pub struct SlowDeserialization {
-    #[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     key: MetricSlotKey,
     duration: Duration,
-    #[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     deserialized_bytes: u32,
 }
 
@@ -272,10 +272,6 @@ impl Metric for AuthAndProcessMetrics {
         "sov_rollup_auth_and_process_metrics"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         use std::io::Write;
         let metric_name = self.measurement_name();

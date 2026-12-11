@@ -218,8 +218,7 @@ pub fn from_toml_path<P: AsRef<Path>, R: DeserializeOwned>(path: P) -> anyhow::R
     Ok(toml::from_str(&contents)?)
 }
 
-// The snapshots include the telegraf fields of `MonitoringConfig`.
-#[cfg(all(test, feature = "influxdb"))]
+#[cfg(test)]
 mod tests {
     use super::RollupConfig;
     use sov_metrics::MonitoringConfig;

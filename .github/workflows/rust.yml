@@ -634,7 +634,7 @@ jobs:
       - name: Compile with timings
         run: |
           SECONDS=0
-          cargo check --all-targets $(make -s print-all-features) --timings
+          cargo check --all-targets --all-features --timings
           echo "WALL_CLOCK_SECONDS=$SECONDS" >> "$GITHUB_ENV"
       - name: Print timing summary
         run: python3 scripts/print_compile_timings.py timing_check
@@ -664,7 +664,7 @@ jobs:
       - name: Build test binaries with timings (all features)
         run: |
           SECONDS=0
-          cargo build --tests $(make -s print-all-features) --timings
+          cargo build --tests --all-features --timings
           echo "WALL_CLOCK_SECONDS=$SECONDS" >> "$GITHUB_ENV"
       - name: Print timing summary
         run: python3 scripts/print_compile_timings.py timing_nextest_all_features

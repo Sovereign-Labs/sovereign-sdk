@@ -1,7 +1,5 @@
 //! SP1-specific telemetry emitted from the host.
 
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 use sov_metrics::{Metric, ZkCircuit};
@@ -14,7 +12,6 @@ use sp1_sdk::network::B256;
 /// fulfilled request without them, we still want the (empty) datapoint so the
 /// dashboard surfaces the gap.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct Sp1ProvingMetric {
     pub circuit: ZkCircuit,
     pub cycles: Option<u64>,
@@ -26,10 +23,6 @@ impl Metric for Sp1ProvingMetric {
         "sov_rollup_sp1_proving"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

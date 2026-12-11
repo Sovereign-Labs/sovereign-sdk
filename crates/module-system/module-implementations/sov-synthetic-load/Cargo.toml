@@ -34,16 +34,6 @@ rand_chacha = { workspace = true }
 sov-metrics = { workspace = true }
 
 [features]
-influxdb = [
-	"native",
-	"sov-metrics/influxdb",
-	"sov-modules-api/influxdb"
-]
-prometheus = [
-	"native",
-	"sov-metrics/prometheus",
-	"sov-modules-api/prometheus"
-]
 default = []
 native = [
     "sov-modules-api/native",

@@ -18,16 +18,6 @@ DATA_DIRS := ./crates/module-system/sov-modules-macros/data \
              ./crates/full-node/sov-metrics/data \
              ./examples/demo-rollup/data
 
-# Replacement for `--all-features`, which would enable both sov-metrics backends (`influxdb`,
-# `prometheus`), and they are mutually exclusive. Every feature of the selected workspace members
-# (`default-members`, or all members after `cargo switcheroo disable`) except `prometheus`.
-# Recursively expanded, so it is evaluated where it is used.
-# `-p` flags for every workspace crate with a `prometheus` feature except demo-rollup, which also
-# needs a DA feature and is checked separately.
-PROMETHEUS_PACKAGES = $(shell cargo metadata --no-deps --format-version 1 | jq -r '[.packages[] | select(.features | has("prometheus")) | select(.name != "sov-demo-rollup") | "-p " + .name] | join(" ")')
-
-ALL_FEATURES = --features $(shell cargo metadata --no-deps --format-version 1 | jq -r '.workspace_default_members as $$m | [.packages[] | select(.id | IN($$m[])) | .name as $$p | .features | keys[] | select(. != "prometheus") | "\($$p)/\(.)"] | join(",")')
-
 # We run `cargo hack` with the `--partition 1/1` by default, but overrides allow
 # CI to parallelize checks.
 CARGO_HACK_PARTITION_N ?= 1
@@ -85,8 +75,7 @@ total-clean:
 	done;
 
 test:  ## Runs test suite using next test
-	@cargo nextest run --no-fail-fast --status-level skip $(ALL_FEATURES)
-	@cargo nextest run --no-fail-fast --status-level skip -p sov-metrics --features prometheus
+	@cargo nextest run --no-fail-fast --status-level skip --all-features
 
 test-all: ## Runs test suite using nextest, across the whole workspace
 	cargo switcheroo save _backup
@@ -145,7 +134,7 @@ install-sp1-toolchain:  ## install SP1 toolchain
 lint:  ## cargo fmt, check and clippy.
 	## fmt first, because it's the cheapest
 	cargo fmt --all --check
-	cargo check --all-targets $(ALL_FEATURES)
+	cargo check --all-targets --all-features
 	## Invokes Zepter multiple times because fixes sometimes unveal more underlying issues.
 	zepter
 	zepter
@@ -165,10 +154,7 @@ lint-all: ## cargo fmt, check and clippy, across the whole workspace
 	cargo switcheroo set _backup
 
 clippy:  ## runs cargo clippy. skips clippy on guest code since it's not supported by risc0
-	SKIP_GUEST_BUILD=1 cargo clippy --all-targets $(ALL_FEATURES) -- -A clippy::too_many_arguments
-	@# Per package (not one combined build), so each crate is checked with only its own `prometheus` forwarding.
-	SKIP_GUEST_BUILD=1 cargo hack clippy --all-targets --no-default-features --features prometheus $(PROMETHEUS_PACKAGES) -- -A clippy::too_many_arguments
-	SKIP_GUEST_BUILD=1 cargo clippy -p sov-demo-rollup --all-targets --no-default-features --features prometheus,mock_da -- -A clippy::too_many_arguments
+	SKIP_GUEST_BUILD=1 cargo clippy --all-targets --all-features -- -A clippy::too_many_arguments
 
 cargo-deny-check-licenses:
 	cargo deny check licenses
@@ -184,7 +170,7 @@ lint-fix:  ## cargo fmt, fix and clippy. Skip clippy on guest code since it's no
 # Crates excluded from the feature-powerset check: examples, binaries, benchmarks,
 # fuzz/test harnesses, and other non-published leaf crates (absent from
 # packages_to_publish.yml). They are already compiled by `check`
-# (cargo check --all-targets $(ALL_FEATURES)) and by the test jobs; no downstream user
+# (cargo check --all-targets --all-features) and by the test jobs; no downstream user
 # enables partial feature combinations on them, so powerset coverage adds nothing here
 # while dominating the run time. Listed explicitly (not derived) to avoid coupling to
 # publish-manifest name matching.
@@ -201,17 +187,14 @@ HACK_EXCLUDE := \
 	--exclude sov-soak-testing-lib \
 	--exclude workspace-hack
 
-print-all-features: ## Prints the `--features` flag that replaces `--all-features` (see ALL_FEATURES).
-	@echo '$(ALL_FEATURES)'
-
 check-features: ## Checks that project compiles with all combinations of features.
-	cargo hack check --feature-powerset --exclude-features default,gas-constant-estimation --mutually-exclusive-features influxdb,prometheus $(HACK_EXCLUDE) --exclude sov-demo-rollup --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M) --all-targets
+	cargo hack check --feature-powerset --exclude-features default,gas-constant-estimation $(HACK_EXCLUDE) --exclude sov-demo-rollup --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M) --all-targets
 	@# demo-rollup is excluded from the powerset above; its constrained check is partition-independent,
 	@# so run it only on partition 1 instead of redundantly in every partition.
 	@if [ "$(CARGO_HACK_PARTITION_N)" = "1" ]; then $(MAKE) check-demo-rollup-features; fi
 
 check-features-default-targets:
-	cargo hack check --feature-powerset --exclude-features default,gas-constant-estimation --mutually-exclusive-features influxdb,prometheus $(HACK_EXCLUDE) --exclude sov-demo-rollup --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M)
+	cargo hack check --feature-powerset --exclude-features default,gas-constant-estimation $(HACK_EXCLUDE) --exclude sov-demo-rollup --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M)
 	@if [ "$(CARGO_HACK_PARTITION_N)" = "1" ]; then $(MAKE) check-demo-rollup-features; fi
 
 # demo-rollup is split by DA layer (mock_da / celestia_da); its feature-powerset must keep
@@ -234,10 +217,10 @@ find-flaky-tests:  ## Runs tests over and over to find if there's flaky tests
 	flaky-finder -j16 -r320 --continue "cargo test -- --nocapture"
 
 coverage: ## Coverage in lcov format
-	SP1_PROVER=mock cargo  llvm-cov nextest --cargo-profile coverage --locked $(ALL_FEATURES) --lcov --output-path lcov.info
+	SP1_PROVER=mock cargo  llvm-cov nextest --cargo-profile coverage --locked --all-features --lcov --output-path lcov.info
 
 coverage-html: ## Coverage in HTML format
-	SP1_PROVER=mock cargo llvm-cov nextest --locked $(ALL_FEATURES) --html
+	SP1_PROVER=mock cargo llvm-cov nextest --locked --all-features --html
 
 dry-run-publish: 
 	yq '.[]' packages_to_publish.yml | xargs -I _ cargo publish --allow-dirty --dry-run -p _
@@ -246,10 +229,10 @@ docs:  ## Generates documentation locally
 	cargo doc --open
 
 docs-generate: ## Generate documentation but don't open it, to verify that it would pass CI.
-	cargo doc --no-deps $(ALL_FEATURES)
+	cargo doc --no-deps --all-features
 
 doctest:
-	cargo test --doc $(ALL_FEATURES)
+	cargo test --doc --all-features
 
 mini-ci: ## Runs multiple checks that can most often fail CI as a single command: lint, test, and doctest.
 	cargo switcheroo save _backup

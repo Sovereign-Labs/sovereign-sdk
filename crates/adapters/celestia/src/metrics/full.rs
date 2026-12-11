@@ -6,13 +6,10 @@ use crate::verifier::address::CelestiaAddress;
 use crate::CompressOnSubmit;
 use celestia_types::namespace_data::NamespaceData;
 use sov_metrics::Metric;
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 /// High level metrics about fetching full block data: header and data.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct GetBlockMeasurement {
     pub height: u64,
     pub square_width: u16,
@@ -29,10 +26,6 @@ impl Metric for GetBlockMeasurement {
         "sov_celestia_adapter_get_block"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let height = self.height;
@@ -53,7 +46,6 @@ impl Metric for GetBlockMeasurement {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct NamespaceDataMetrics {
     rows: usize,
     shares: usize,
@@ -71,7 +63,6 @@ impl NamespaceDataMetrics {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct BlobSubmitMeasurement {
     pub namespace: RollupNamespace,
     pub bytes: usize,
@@ -85,10 +76,6 @@ impl Metric for BlobSubmitMeasurement {
         "sov_celestia_adapter_submit_blob"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let namespace = self.namespace;
@@ -106,7 +93,6 @@ impl Metric for BlobSubmitMeasurement {
 /// Batch-blob compression outcome at submission. Emitted for every batch submit
 /// (including `mode=off`) so the compression ratio is observable as a baseline.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct BlobCompressionMeasurement {
     /// Emission mode tag: `off` or `lz4` (the configured policy).
     pub mode: CompressOnSubmit,
@@ -131,10 +117,6 @@ impl Metric for BlobCompressionMeasurement {
         "sov_celestia_adapter_compress_blob"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let mode = self.mode;
@@ -155,7 +137,6 @@ impl Metric for BlobCompressionMeasurement {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct CelestiaAdapterStateMeasurement {
     pub signer: CelestiaAddress,
     pub balance: u64,
@@ -168,10 +149,6 @@ impl Metric for CelestiaAdapterStateMeasurement {
         "sov_celestia_adapter_periodic_data"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let signer = &self.signer;

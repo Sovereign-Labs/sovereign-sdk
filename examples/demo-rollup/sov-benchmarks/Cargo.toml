@@ -71,20 +71,6 @@ path = "src/node/rollup_coarse_measure.rs"
 harness = false
 
 [features]
-default = ["influxdb"]
-influxdb = [
-	"sov-metrics/influxdb",
-	"demo-stf/influxdb",
-	"sov-db/influxdb",
-	"sov-hyperlane-integration/influxdb",
-	"sov-modules-api/influxdb",
-	"sov-modules-rollup-blueprint/influxdb",
-	"sov-sp1-adapter/influxdb",
-	"sov-state/influxdb",
-	"sov-stf-runner/influxdb",
-	"sov-test-utils/influxdb",
-	"sov-transaction-generator/influxdb"
-]
 gas-constant-estimation = [
     "sov-modules-api/gas-constant-estimation",
     "sov-metrics/gas-constant-estimation",

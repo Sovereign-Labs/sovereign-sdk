@@ -1,8 +1,6 @@
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
-use sov_metrics::Metric;
+use sov_metrics::{write_escaped_field_value, Metric};
 use sov_modules_api::DaSpec;
 
 use crate::in_flight_blob::{InFlightBlobInfo, InFlightBlobsCount};
@@ -12,10 +10,6 @@ impl<Da: DaSpec> Metric for InFlightBlobInfo<Da> {
         "sov_rollup_in_flight_blobs_snapshot"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let last_known_state_json = serde_json::to_string(&self.last_known_state).unwrap();
         write!(
@@ -28,7 +22,7 @@ impl<Da: DaSpec> Metric for InFlightBlobInfo<Da> {
             self.was_resurrected,
             self.start_time.elapsed().as_millis(),
         )?;
-        sov_metrics::write_escaped_field_value(buffer, &last_known_state_json)?;
+        write_escaped_field_value(buffer, &last_known_state_json)?;
         buffer.write_all(b"\"")
     }
 }
@@ -44,10 +38,6 @@ impl Metric for InFlightBlobsCount {
         "sov_rollup_num_of_in_flight_blobs"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -61,7 +51,6 @@ impl Metric for InFlightBlobsCount {
 
 /// InfluxDB line protocol requires at least one field per point; markers have no payload
 /// of their own, so we emit a constant marker field.
-#[cfg(feature = "influxdb")]
 const MARKER_FIELD: &str = "marker=1i";
 
 #[derive(Debug)]
@@ -74,10 +63,6 @@ impl Metric for BlobScopeMarker {
         self.measurement_name
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(buffer, "{} {MARKER_FIELD}", self.measurement_name())
     }
