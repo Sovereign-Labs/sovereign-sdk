@@ -112,7 +112,7 @@ fn build_sleep_schedule(
 
 fn known_restart_warnings() -> [(Level, String); 10] {
     [
-        // https://github.com/Sovereign-Labs/sovereign-sdk-wip/issues/1878:
+        // https://github.com/Sovereign-Labs/sovereign-sdk/issues/3218:
         (
             Level::ERROR,
             "Invalid proof outcome".to_string(),

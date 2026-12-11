@@ -73,6 +73,7 @@ sov-rollup-interface = { workspace = true }
 sov-api-spec = { workspace = true }
 sov-test-utils = { workspace = true }
 sov-paymaster = { workspace = true }
+sov-accounts = { workspace = true }
 sov-state = { workspace = true, features = ["native", "arbitrary", "test-utils"] }
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-mock-zkvm = { workspace = true, features = ["native"] }
