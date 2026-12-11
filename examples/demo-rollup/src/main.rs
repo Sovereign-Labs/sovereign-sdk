@@ -84,7 +84,7 @@ struct Args {
     /// Serves Prometheus metrics at `http://<ADDR>/metrics`, e.g. `127.0.0.1:9184`.
     /// The exporter is disabled when omitted.
     #[arg(long, value_name = "ADDR")]
-    prometheus_listen_addr: Option<std::net::SocketAddr>,
+    prometheus_exporter_bind: Option<std::net::SocketAddr>,
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -117,7 +117,7 @@ async fn run() -> anyhow::Result<()> {
         .install_default()
         .map_err(|e| anyhow::anyhow!("Failed to setup ring crypto provider: {e:?}"))?;
 
-    if let Some(addr) = args.prometheus_listen_addr {
+    if let Some(addr) = args.prometheus_exporter_bind {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("Failed to bind the Prometheus exporter to {addr}"))?;

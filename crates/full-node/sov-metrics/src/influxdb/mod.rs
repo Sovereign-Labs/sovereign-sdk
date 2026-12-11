@@ -146,6 +146,11 @@ impl Metric for Box<dyn Metric> {
     }
 }
 
+/// Bucket bounds in seconds shared by all duration histograms: 10 µs, doubling up to 42 s.
+pub fn duration_buckets() -> Vec<f64> {
+    prometheus::exponential_buckets(0.00001, 2.0, 23).unwrap()
+}
+
 /// Applies a function to the global [`MetricsTracker`] instance.
 pub fn track_metrics<F>(f: F)
 where
@@ -213,7 +218,7 @@ pub(crate) fn write_metadata_fields_for_telegraf(
     Ok(())
 }
 
-#[cfg(all(test, feature = "prometheus"))]
+#[cfg(test)]
 mod prometheus_tests {
     static BYTES_PROCESSED: std::sync::LazyLock<prometheus::IntCounter> =
         std::sync::LazyLock::new(|| {
