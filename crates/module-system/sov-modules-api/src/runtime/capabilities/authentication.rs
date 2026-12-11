@@ -539,8 +539,7 @@ pub fn authenticate<
             verify_and_decode_tx_multi_hash::<S, D>(raw_tx_hash, tx, resolved_hashes, state)
         }
         DecodedTransaction::LegacyV0(tx_v0) => {
-            let cutoff: u64 =
-                sov_modules_macros::config_value_private!("ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT");
+            let cutoff: u64 = crate::accept_legacy_v0_txs_until_height();
             if height.get() >= cutoff {
                 return Err(AuthenticationError::FatalError(
                     FatalError::Other(format!(

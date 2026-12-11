@@ -19,6 +19,8 @@ use tokio::time::{timeout, Instant};
 
 const PATCHED_CHAIN_ID: u64 = 4_321_001;
 const PATCHED_CHAIN_NAME: &str = "PatchedDemoChain";
+const PATCHED_HYPERLANE_DOMAIN: u32 = 5_556;
+const PATCHED_LEGACY_V0_UNTIL_HEIGHT: u64 = 42;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(90);
 const PROOF_TIMEOUT: Duration = Duration::from_secs(180);
 const SP1_ENABLED: bool = cfg!(all(not(skip_guest_build), debug_assertions));
@@ -63,6 +65,16 @@ async fn patched_node_and_cli_use_the_new_chain_identity() -> anyhow::Result<()>
         .await
         .context("chain-config patch task panicked")??;
     assert_sp1_manifest_presence(&patch_manifest)?;
+    ensure!(
+        patch_manifest.chain.hyperlane_bridge_domain == Some(PATCHED_HYPERLANE_DOMAIN),
+        "patch manifest recorded the wrong hyperlane bridge domain: {:?}",
+        patch_manifest.chain.hyperlane_bridge_domain
+    );
+    ensure!(
+        patch_manifest.chain.accept_legacy_v0_txs_until_height == PATCHED_LEGACY_V0_UNTIL_HEIGHT,
+        "patch manifest recorded the wrong legacy V0 cutoff height: {}",
+        patch_manifest.chain.accept_legacy_v0_txs_until_height
+    );
     let config_path = temp.path().join("rollup.toml");
     let port = unused_port()?;
     write_test_rollup_config(
@@ -107,6 +119,10 @@ async fn patched_node_and_cli_use_the_new_chain_identity() -> anyhow::Result<()>
         ensure!(
             constants["chain_name"] == PATCHED_CHAIN_NAME,
             "constants endpoint returned the wrong chain name: {constants}"
+        );
+        ensure!(
+            constants["hyperlane_domain"] == PATCHED_HYPERLANE_DOMAIN,
+            "constants endpoint returned the wrong hyperlane domain: {constants}"
         );
 
         let schema: Value = client
@@ -292,6 +308,10 @@ async fn verify_sp1_bundle(
             constants["chain_name"] == PATCHED_CHAIN_NAME,
             "constants endpoint returned the wrong chain name: {constants}"
         );
+        ensure!(
+            constants["hyperlane_domain"] == PATCHED_HYPERLANE_DOMAIN,
+            "constants endpoint returned the wrong hyperlane domain: {constants}"
+        );
 
         let sp1 = patch_manifest
             .sp1
@@ -454,6 +474,8 @@ fn write_patched_constants(source: &Path, destination: &Path) -> anyhow::Result<
     let source = fs::read_to_string(source)?;
     let mut chain_id_replaced = false;
     let mut chain_name_replaced = false;
+    let mut hyperlane_domain_replaced = false;
+    let mut legacy_v0_cutoff_replaced = false;
     let mut output = String::new();
     for line in source.lines() {
         let trimmed = line.trim_start();
@@ -463,6 +485,16 @@ fn write_patched_constants(source: &Path, destination: &Path) -> anyhow::Result<
         } else if trimmed.starts_with("CHAIN_NAME =") {
             output.push_str(&format!("CHAIN_NAME = \"{PATCHED_CHAIN_NAME}\""));
             chain_name_replaced = true;
+        } else if trimmed.starts_with("HYPERLANE_BRIDGE_DOMAIN =") {
+            output.push_str(&format!(
+                "HYPERLANE_BRIDGE_DOMAIN = {PATCHED_HYPERLANE_DOMAIN}"
+            ));
+            hyperlane_domain_replaced = true;
+        } else if trimmed.starts_with("ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT =") {
+            output.push_str(&format!(
+                "ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT = {PATCHED_LEGACY_V0_UNTIL_HEIGHT}"
+            ));
+            legacy_v0_cutoff_replaced = true;
         } else {
             output.push_str(line);
         }
@@ -475,6 +507,14 @@ fn write_patched_constants(source: &Path, destination: &Path) -> anyhow::Result<
     ensure!(
         chain_name_replaced,
         "constants.toml has no CHAIN_NAME assignment"
+    );
+    ensure!(
+        hyperlane_domain_replaced,
+        "constants.toml has no HYPERLANE_BRIDGE_DOMAIN assignment"
+    );
+    ensure!(
+        legacy_v0_cutoff_replaced,
+        "constants.toml has no ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT assignment"
     );
     fs::write(destination, output)?;
     Ok(())
