@@ -1,5 +1,3 @@
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 use sov_metrics::Metric;
@@ -7,7 +5,6 @@ use sov_metrics::Metric;
 /// Metrics tracking the depth of the STF info channel between the state manager and the ZK prover.
 /// Emitted after each `Sender::notify()` batch to detect backpressure.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct ZkStfInfoChannelMetrics {
     /// Number of items currently in the mpsc channel.
     pub channel_depth: usize,
@@ -20,10 +17,6 @@ impl Metric for ZkStfInfoChannelMetrics {
         "sov_rollup_zk_stf_info_channel"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -38,7 +31,6 @@ impl Metric for ZkStfInfoChannelMetrics {
 /// Metrics tracking the state of the ZK proof manager pipeline.
 /// Emitted on every `process_stf_info()` call.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct ZkProofManagerMetrics {
     /// Difference between latest received slot and the first unproven height.
     /// Represents the total proving lag across the pipeline.
@@ -57,10 +49,6 @@ impl Metric for ZkProofManagerMetrics {
         "sov_rollup_zk_proof_manager"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -76,7 +64,6 @@ impl Metric for ZkProofManagerMetrics {
 
 /// Metrics emitted after each completed aggregated proof.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct ZkAggregatedProofMetrics {
     /// Wall-clock time for the full aggregated proof cycle, in milliseconds.
     pub aggregation_duration_ms: u128,
@@ -87,10 +74,6 @@ impl Metric for ZkAggregatedProofMetrics {
         "sov_rollup_zk_aggregated_proof"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,
@@ -104,7 +87,6 @@ impl Metric for ZkAggregatedProofMetrics {
 /// Metrics tracking the number of in-flight proving tasks in the parallel prover service.
 /// Emitted on every increment / decrement of the pending task counter.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct PendingProverTasksMetric {
     /// Number of proving tasks currently in flight.
     pub pending_tasks_count: usize,
@@ -115,10 +97,6 @@ impl Metric for PendingProverTasksMetric {
         "sov_prover_service_pending_tasks"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

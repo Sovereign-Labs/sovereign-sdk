@@ -38,17 +38,3 @@ tracing-subscriber = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["bincode"]
-
-[features]
-influxdb = [
-	"sov-metrics/influxdb",
-	"sov-db/influxdb",
-	"sov-modules-api/influxdb",
-	"sov-test-utils/influxdb"
-]
-prometheus = [
-	"sov-metrics/prometheus",
-	"sov-db/prometheus",
-	"sov-modules-api/prometheus",
-	"sov-test-utils/prometheus"
-]

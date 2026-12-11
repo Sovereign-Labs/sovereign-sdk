@@ -3,25 +3,11 @@
 Backend agnostic metrics tracking for Sovereign Rollups.
 
 This crate provides a flexible and backend-agnostic framework for tracking custom metrics in Sovereign Rollups.
-The primary interface allows developers to define and record metrics through the [`Metric`] trait.
-Metrics can only be tracked in **native mode**.
-
-## Backends
-
-The backend is selected at compile time. The features are mutually exclusive; enable at most one:
-
-- `influxdb`: metrics are timestamped, serialized in the
-  [Telegraf line protocol](https://docs.influxdata.com/influxdb/cloud/reference/syntax/line-protocol/)
-  and published to Telegraf by a background task (see [`init_metrics_tracker`]).
-- `prometheus`: metrics update Prometheus collectors synchronously on submit. There is no channel or
-  background task. Collectors are registered in `prometheus::default_registry()`; exposing it (e.g. on
-  a `/metrics` endpoint) is up to the node.
-
-With `native` but no backend, submitted metrics are discarded.
+The primary interface allows developers to define and record metrics that are serialized in
+the [Telegraf line protocol](https://docs.influxdata.com/influxdb/cloud/reference/syntax/line-protocol/).
+Metrics are timestamped automatically and can only be tracked in **native mode**.
 
 ## Architecture overview
-
-The sections below describe the `influxdb` backend.
 
 ### **Tracker**
 
@@ -43,17 +29,19 @@ To define a custom metric, follow these steps:
 
 1. Create a struct representing your metric. The struct can include any number
    of [fields and tags](https://docs.influxdata.com/influxdb/v1/concepts/key_concepts/).
-2. Implement the [`Metric`] trait for your struct: `serialize_for_telegraf` for the `influxdb` backend and
-   `track_in_prometheus` for the `prometheus` backend. Each method only exists when its backend feature is
-   enabled, so gate it with a feature of your crate that enables the matching `sov-metrics` feature.
+2. Implement the [`Metric`] trait for your struct. This implementation should serialize metrics using the
+   Telegraf line protocol format.
    > **Note**: Be mindful of special characters in metric names, field names, and tag names. You do **not** need to
    > explicitly record the metric's timestamp—this is handled by the `sov_metrics` crate.
+3. Optionally implement `track_in_prometheus` to also record the metric in Prometheus. It is called on every submit, in addition to the Telegraf pipeline, and does nothing by default. The `prometheus` feature re-exports the `prometheus` crate as `sov_metrics::prometheus`. Collectors registered in `prometheus::default_registry()` are not served by the SDK; exposing them (e.g. on a `/metrics` endpoint) is up to the node.
 
 ### Example
 
 Below is an example of defining a custom metric:
 
 ```rust
+use std::io::Write;
+
 #[derive(Debug)]
 pub struct MyCustomMetric {
     time: std::time::Duration,
@@ -66,9 +54,7 @@ impl sov_metrics::Metric for MyCustomMetric {
         "my_custom_metric"
     }
 
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        use std::io::Write;
         write!(
             buffer,
             "{} my_tag={} my_value={},my_time_spent_ms={}",
@@ -93,8 +79,8 @@ impl sov_metrics::Metric for MyCustomMetric {
 In this example:
 
 - `MyCustomMetric` tracks a time duration (`time`), a numerical value (`value`), and a tag (`tag`).
-- The `serialize_for_telegraf` method ensures the metric is properly formatted for Telegraf.
-- The `track_in_prometheus` method records `time` in a histogram registered once in the default registry.
+- The `serialize_for_telegraf` method ensures the metric is properly formatted for tracking.
+- The `track_in_prometheus` method records `time` in a histogram that is registered once. It is gated by a `prometheus` feature of the implementing crate, which enables `sov-metrics/prometheus`.
 
 ## Tracking Metrics
 
@@ -118,10 +104,6 @@ Here's an example of tracking metrics during the execution of some computational
 #         "a"
 #     }
 #
-#     #[cfg(feature = "prometheus")]
-#     fn track_in_prometheus(&self) {}
-#
-#     #[cfg(feature = "influxdb")]
 #     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
 #        use std::io::Write;
 #         write!(

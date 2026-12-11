@@ -84,28 +84,6 @@ tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"
 sov-transaction-generator = { workspace = true }
 
 [features]
-influxdb = [
-	"sov-metrics/influxdb",
-	"sov-blob-sender/influxdb",
-	"sov-db/influxdb",
-	"sov-full-node-configs/influxdb",
-	"sov-modules-api/influxdb",
-	"sov-state/influxdb",
-	"sov-stf-runner/influxdb",
-	"sov-test-utils/influxdb",
-	"sov-transaction-generator/influxdb"
-]
-prometheus = [
-	"sov-metrics/prometheus",
-	"sov-blob-sender/prometheus",
-	"sov-db/prometheus",
-	"sov-full-node-configs/prometheus",
-	"sov-modules-api/prometheus",
-	"sov-state/prometheus",
-	"sov-stf-runner/prometheus",
-	"sov-test-utils/prometheus",
-	"sov-transaction-generator/prometheus"
-]
 default = []
 test-utils = [
     "sov-modules-api/test-utils"

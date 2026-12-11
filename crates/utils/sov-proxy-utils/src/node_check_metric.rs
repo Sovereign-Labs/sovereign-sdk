@@ -1,8 +1,6 @@
 use crate::node_checker::RootHashCheck;
 use crate::LatestHeightCheckStats;
 use std::collections::BTreeSet;
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 #[derive(Debug)]
@@ -15,10 +13,6 @@ impl sov_metrics::Metric for LatestHeightCheckMetric {
         "sov_proxy_latest_height_check"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let stats = &self.stats;
         write!(
@@ -60,10 +54,6 @@ impl sov_metrics::Metric for RootHashCheckMetric {
         "sov_proxy_root_hash_check"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

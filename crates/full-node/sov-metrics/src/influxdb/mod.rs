@@ -1,19 +1,18 @@
-//! Metrics for Sovereign rollups: the backend-neutral [`Metric`] / [`MetricsTracker`] API,
-//! plus the InfluxDB (telegraf) backend behind the `influxdb` feature.
+//! InfluxDB metrics for Sovereign rollups.
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::LazyLock;
 mod config;
-#[cfg(all(feature = "influxdb", feature = "gas-constant-estimation"))]
+#[cfg(feature = "gas-constant-estimation")]
 mod csv_helper;
 #[cfg(feature = "gas-constant-estimation")]
 mod gas_constant_estimation;
-#[cfg(feature = "influxdb")]
 mod publisher;
 mod rpc_aggregator;
 mod tracker;
 
-pub use config::MonitoringConfig;
-#[cfg(feature = "influxdb")]
-pub use config::TelegrafSocketConfig;
+pub use config::{MonitoringConfig, TelegrafSocketConfig};
 #[cfg(feature = "gas-constant-estimation")]
 pub use gas_constant_estimation::{GasConstantTracker, GAS_CONSTANTS};
 pub use rpc_aggregator::{
@@ -27,7 +26,6 @@ pub use tracker::{
     UserSpaceSlotProcessingMetrics, ZkCircuit, ZkProvingTime, ZkVmExecutionChunk,
 };
 
-#[cfg(feature = "influxdb")]
 #[derive(Debug)]
 pub(crate) enum SubmittableMetricKind {
     Boxed(Box<dyn Metric>),
@@ -37,7 +35,6 @@ pub(crate) enum SubmittableMetricKind {
     TransactionProcessing(TransactionProcessingMetrics),
 }
 
-#[cfg(feature = "influxdb")]
 impl Metric for SubmittableMetricKind {
     fn measurement_name(&self) -> &'static str {
         match self {
@@ -62,14 +59,12 @@ impl Metric for SubmittableMetricKind {
     }
 }
 
-#[cfg(feature = "influxdb")]
 #[derive(Debug)]
 pub struct SubmittableMetric {
     contents: SubmittableMetricKind,
     timestamp: u128,
 }
 
-#[cfg(feature = "influxdb")]
 impl SubmittableMetric {
     pub(crate) fn new(contents: SubmittableMetricKind, timestamp: u128) -> Self {
         Self {
@@ -83,21 +78,18 @@ impl SubmittableMetric {
     }
 }
 
-#[cfg(feature = "influxdb")]
 impl Metric for SubmittableMetric {
     fn measurement_name(&self) -> &'static str {
         self.contents.measurement_name()
     }
 
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        use std::io::Write;
         self.contents.serialize_for_telegraf(buffer)?;
         write!(buffer, " {}", self.timestamp)
     }
 }
 
 /// Count of metrics that have been dropped.
-#[cfg(feature = "influxdb")]
 pub(crate) static DROPPED_METRICS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 /// Struct for tracking Sovereign metrics.
@@ -105,40 +97,33 @@ pub(crate) static DROPPED_METRICS_COUNT: std::sync::atomic::AtomicUsize =
 /// Hides underlying monitoring system implementation.
 #[derive(Debug, Clone)]
 pub struct MetricsTracker {
-    #[cfg(feature = "influxdb")]
     sender: tokio::sync::mpsc::Sender<SubmittableMetric>,
 }
 
-/// A measurement that can be recorded by the enabled metrics backend.
-///
-/// The backend methods are gated behind the mutually exclusive `influxdb` and `prometheus`
-/// features. Implementors must provide the method for each backend their crate can be built
-/// with, gated by a feature of their own that enables the matching `sov-metrics` feature.
+/// Anything that makes sense to serialize for telegraf.
 pub trait Metric: Send + Sync + std::fmt::Debug {
     /// The name of the measurement for use in Flux queries.
     fn measurement_name(&self) -> &'static str;
 
     /// Write InfluxDb [`line protocol`](https://docs.influxdata.com/influxdb/cloud/reference/syntax/line-protocol/) format.
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()>;
 
-    /// Records the measurement in Prometheus collectors registered in
-    /// [`prometheus::default_registry`]. Called synchronously on the submitting thread,
-    /// so implementations should cache labelled collectors on hot paths.
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self);
+    /// Records the measurement in Prometheus collectors. Does nothing by default.
+    ///
+    /// Called on the submitting thread on every submit, in addition to the telegraf pipeline,
+    /// so implementations should keep their collectors in statics.
+    fn track_in_prometheus(&self) {}
 
-    /// Optionally writes metrics to a CSV file.
+    /// Optionally writes metrics to a CSV file.  
     /// By default, this implementation does not write to the file.
-    #[cfg(all(feature = "influxdb", feature = "gas-constant-estimation"))]
+    #[cfg(feature = "gas-constant-estimation")]
     fn write_to_csv(&self, _writers: &mut csv_helper::CsvWriters) -> std::io::Result<()> {
         Ok(())
     }
 }
 
-/// Metrics with a dedicated, allocation-free submission path.
+/// Anything that makes sense to serialize for telegraf.
 pub trait KnownMetric: Metric {
-    #[cfg(feature = "influxdb")]
     fn to_known_submittable(self) -> SubmittableMetric;
 }
 
@@ -147,24 +132,21 @@ impl Metric for Box<dyn Metric> {
         self.as_ref().measurement_name()
     }
 
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         self.as_ref().serialize_for_telegraf(buffer)
     }
 
-    #[cfg(feature = "prometheus")]
     fn track_in_prometheus(&self) {
         self.as_ref().track_in_prometheus();
     }
 
-    #[cfg(all(feature = "influxdb", feature = "gas-constant-estimation"))]
+    #[cfg(feature = "gas-constant-estimation")]
     fn write_to_csv(&self, writers: &mut csv_helper::CsvWriters) -> std::io::Result<()> {
         self.as_ref().write_to_csv(writers)
     }
 }
 
 /// Applies a function to the global [`MetricsTracker`] instance.
-#[cfg(feature = "influxdb")]
 pub fn track_metrics<F>(f: F)
 where
     F: FnOnce(&MetricsTracker),
@@ -179,20 +161,8 @@ where
     };
 }
 
-/// Applies a function to the global [`MetricsTracker`] instance.
-///
-/// Without the `influxdb` backend the tracker holds no state, so no initialization is needed.
-#[cfg(not(feature = "influxdb"))]
-pub fn track_metrics<F>(f: F)
-where
-    F: FnOnce(&MetricsTracker),
-{
-    f(&MetricsTracker {});
-}
-
 /// A simple helper that replace characters from the input using the char map.
-#[cfg(feature = "influxdb")]
-fn replace_chars(input: &str, char_map: &std::collections::HashMap<char, &str>) -> String {
+fn replace_chars(input: &str, char_map: &HashMap<char, &str>) -> String {
     let mut result = String::with_capacity(input.len());
 
     for c in input.chars() {
@@ -204,15 +174,11 @@ fn replace_chars(input: &str, char_map: &std::collections::HashMap<char, &str>) 
     result
 }
 
-#[cfg(feature = "influxdb")]
-static TELEGRAF_ESCAPED_CHARS: std::sync::LazyLock<std::collections::HashMap<char, &'static str>> =
-    std::sync::LazyLock::new(|| {
-        std::collections::HashMap::from([(' ', r"\ "), ('=', r"\="), (',', r"\,")])
-    });
+static TELEGRAF_ESCAPED_CHARS: LazyLock<HashMap<char, &'static str>> =
+    LazyLock::new(|| HashMap::from([(' ', r"\ "), ('=', r"\="), (',', r"\,")]));
 
 /// Returns a string that is the right format for telegraf.
 /// Source: (Special telegraf characters)[`https://docs.influxdata.com/influxdb/cloud/reference/syntax/line-protocol/#special-characters`]
-#[cfg(feature = "influxdb")]
 pub fn safe_telegraf_string(string: &str) -> String {
     replace_chars(string, &TELEGRAF_ESCAPED_CHARS)
 }
@@ -220,9 +186,7 @@ pub fn safe_telegraf_string(string: &str) -> String {
 /// Writes an InfluxDB line-protocol string-field *value* into `buffer`, escaping `\`
 /// and `"` in a single pass. Does not emit the surrounding quotes; callers own the `"..."`
 /// wrapping. Allocation-free in the common case (no `\` or `"` in the input).
-#[cfg(feature = "influxdb")]
 pub fn write_escaped_field_value(buffer: &mut Vec<u8>, value: &str) -> std::io::Result<()> {
-    use std::io::Write;
     for chunk in value.split_inclusive(['\\', '"']) {
         let (head, trailer) = match chunk.as_bytes().last() {
             Some(&b'\\') => (&chunk[..chunk.len() - 1], &b"\\\\"[..]),
@@ -235,12 +199,10 @@ pub fn write_escaped_field_value(buffer: &mut Vec<u8>, value: &str) -> std::io::
     Ok(())
 }
 
-#[cfg(feature = "influxdb")]
 pub(crate) fn write_metadata_fields_for_telegraf(
     buffer: &mut Vec<u8>,
     metadata: &[(String, String)],
 ) -> std::io::Result<()> {
-    use std::io::Write;
     for (key, value) in metadata {
         let safe_key = safe_telegraf_string(key);
         write!(buffer, ",{safe_key}=\"")?;
@@ -253,8 +215,6 @@ pub(crate) fn write_metadata_fields_for_telegraf(
 
 #[cfg(all(test, feature = "prometheus"))]
 mod prometheus_tests {
-    use super::*;
-
     static BYTES_PROCESSED: std::sync::LazyLock<prometheus::IntCounter> =
         std::sync::LazyLock::new(|| {
             prometheus::register_int_counter!("sov_test_bytes_processed_total", "Test counter")
@@ -264,9 +224,14 @@ mod prometheus_tests {
     #[derive(Debug)]
     struct BytesProcessed(u64);
 
-    impl Metric for BytesProcessed {
+    impl super::Metric for BytesProcessed {
         fn measurement_name(&self) -> &'static str {
             "sov_test_bytes_processed"
+        }
+
+        fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+            use std::io::Write;
+            write!(buffer, "{} bytes={}i", self.measurement_name(), self.0)
         }
 
         fn track_in_prometheus(&self) {
@@ -275,18 +240,20 @@ mod prometheus_tests {
     }
 
     #[test]
-    fn submitted_metric_is_tracked_immediately_without_init() {
-        track_metrics(|tracker| tracker.submit(BytesProcessed(0x1234)));
+    fn submit_tracks_metric_in_prometheus() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+
+        super::MetricsTracker { sender }.submit(BytesProcessed(0x1234));
 
         assert_eq!(
             BYTES_PROCESSED.get(),
             0x1234,
-            "Prometheus backend must record the metric synchronously on submit"
+            "submit must record the metric in Prometheus besides queueing it for telegraf"
         );
     }
 }
 
-#[cfg(all(test, feature = "influxdb"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::influxdb::config::TelegrafSocketConfig;

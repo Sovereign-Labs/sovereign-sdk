@@ -295,29 +295,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn count_failed_entries_counts_error_objects() {
-        let body = r#"[
-            {"jsonrpc":"2.0","result":"ok","id":1},
-            {"jsonrpc":"2.0","error":{"code":-32601,"message":"nope"},"id":2},
-            {"jsonrpc":"2.0","error":{"code":-32602,"message":"bad params"},"id":3}
-        ]"#;
-        assert_eq!(count_failed_entries(body), 2);
-    }
-
-    #[test]
-    fn count_failed_entries_returns_zero_for_non_array_body() {
-        let body = r#"{"jsonrpc":"2.0","error":{"code":-32011,"message":"too big"},"id":null}"#;
-        assert_eq!(count_failed_entries(body), 0);
-    }
-}
-
-#[cfg(all(test, feature = "influxdb"))]
-mod pipeline_tests {
-    use super::*;
     use jsonrpsee::core::server::ResponsePayload;
     use jsonrpsee::types::Id;
+    use sov_metrics::{MonitoringConfig, RpcAggregationConfig, TelegrafSocketConfig};
     use tower_layer::Layer;
 
     /// Inner service stub that succeeds for `eth_getLogs` and errors for
@@ -409,13 +389,27 @@ mod pipeline_tests {
         Request::owned(method.to_owned(), None, Id::Number(1))
     }
 
+    #[test]
+    fn count_failed_entries_counts_error_objects() {
+        let body = r#"[
+            {"jsonrpc":"2.0","result":"ok","id":1},
+            {"jsonrpc":"2.0","error":{"code":-32601,"message":"nope"},"id":2},
+            {"jsonrpc":"2.0","error":{"code":-32602,"message":"bad params"},"id":3}
+        ]"#;
+        assert_eq!(count_failed_entries(body), 2);
+    }
+
+    #[test]
+    fn count_failed_entries_returns_zero_for_non_array_body() {
+        let body = r#"{"jsonrpc":"2.0","error":{"code":-32011,"message":"too big"},"id":null}"#;
+        assert_eq!(count_failed_entries(body), 0);
+    }
+
     /// One end-to-end test instead of one per concern: the metrics tracker is
     /// a process-wide singleton bound to one UDP socket, so all assertions
     /// about published points must share a single test.
     #[tokio::test(flavor = "multi_thread")]
     async fn middleware_aggregates_calls_through_metrics_pipeline() -> anyhow::Result<()> {
-        use sov_metrics::{MonitoringConfig, RpcAggregationConfig, TelegrafSocketConfig};
-
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let monitoring_config = MonitoringConfig {
             telegraf_address: TelegrafSocketConfig::udp(socket.local_addr()?),

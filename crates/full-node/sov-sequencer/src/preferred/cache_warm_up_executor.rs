@@ -17,8 +17,6 @@ use sov_modules_api::{FullyBakedTx, Runtime};
 use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_shutdown::BackgroundHandle;
 use std::collections::BTreeMap;
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -312,10 +310,6 @@ impl Metric for CacheWarmUpMetrics {
         "sov_sequencer_cache_warmup_metrics"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(
             buffer,

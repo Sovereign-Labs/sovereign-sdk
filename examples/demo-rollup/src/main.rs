@@ -80,6 +80,11 @@ struct Args {
     /// it issues a fresh outer proof that replaces any previous one.
     #[arg(long, default_value_t = false)]
     start_fresh_outer_proof_on_resync: bool,
+
+    /// Serves Prometheus metrics at `http://<ADDR>/metrics`, e.g. `127.0.0.1:9184`.
+    /// The exporter is disabled when omitted.
+    #[arg(long, value_name = "ADDR")]
+    prometheus_listen_addr: Option<std::net::SocketAddr>,
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -111,6 +116,18 @@ async fn run() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|e| anyhow::anyhow!("Failed to setup ring crypto provider: {e:?}"))?;
+
+    if let Some(addr) = args.prometheus_listen_addr {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind the Prometheus exporter to {addr}"))?;
+        tracing::info!(%addr, "Serving Prometheus metrics at /metrics");
+        tokio::spawn(async move {
+            if let Err(error) = serve_prometheus_metrics(listener).await {
+                tracing::error!(?error, "Prometheus exporter stopped");
+            }
+        });
+    }
 
     let rollup_config_path = args.rollup_config_path.as_str();
 
@@ -204,6 +221,31 @@ async fn run() -> anyhow::Result<()> {
             );
         }
     }
+}
+
+/// Serves the default Prometheus registry in the text exposition format at `/metrics`.
+async fn serve_prometheus_metrics(listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    let router = axum::Router::new().route("/metrics", axum::routing::get(prometheus_metrics));
+    axum::serve(listener, router).await
+}
+
+async fn prometheus_metrics(
+) -> Result<impl axum::response::IntoResponse, (axum::http::StatusCode, String)> {
+    let body = sov_metrics::prometheus::TextEncoder::new()
+        .encode_to_string(&sov_metrics::prometheus::gather())
+        .map_err(|error| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            )
+        })?;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            sov_metrics::prometheus::TEXT_FORMAT,
+        )],
+        body,
+    ))
 }
 
 fn parse_prover_config() -> anyhow::Result<RollupProverConfig> {
@@ -511,4 +553,33 @@ async fn new_rollup_with_external_mock_da(
             start_fresh_outer_proof_on_resync,
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn prometheus_exporter_serves_registered_metrics() -> anyhow::Result<()> {
+        let counter = sov_metrics::prometheus::register_int_counter!(
+            "sov_demo_rollup_exporter_test_total",
+            "Test counter"
+        )?;
+        counter.inc_by(0x1234);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(super::serve_prometheus_metrics(listener));
+
+        let body = reqwest::get(format!("http://{addr}/metrics"))
+            .await?
+            .text()
+            .await?;
+
+        assert_eq!(
+            body,
+            "# HELP sov_demo_rollup_exporter_test_total Test counter\n\
+             # TYPE sov_demo_rollup_exporter_test_total counter\n\
+             sov_demo_rollup_exporter_test_total 4660\n",
+            "The exporter must serve the default registry in the Prometheus text format"
+        );
+        Ok(())
+    }
 }

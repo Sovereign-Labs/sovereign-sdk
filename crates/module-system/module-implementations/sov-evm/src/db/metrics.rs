@@ -11,8 +11,6 @@ use revm::{
 #[cfg(feature = "native")]
 use sov_metrics::Metric;
 #[cfg(feature = "native")]
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 #[cfg(feature = "native")]
@@ -45,10 +43,6 @@ impl Metric for DbMetrics {
         "sov_evm_db_metrics"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let fields: &[(&str, DbAccess)] = &[
             ("account", self.account),

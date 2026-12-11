@@ -11594,6 +11594,7 @@ dependencies = [
  "sov-full-node-configs",
  "sov-hyperlane-integration",
  "sov-kernels",
+ "sov-metrics",
  "sov-migrations",
  "sov-mock-da",
  "sov-mock-zkvm",

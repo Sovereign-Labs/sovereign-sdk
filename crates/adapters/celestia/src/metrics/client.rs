@@ -7,8 +7,6 @@
 
 use crate::metrics::RollupNamespace;
 use sov_metrics::Metric;
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 use std::marker::PhantomData;
 
@@ -85,7 +83,6 @@ impl ApiCall for StateEstimateGasPrice {
 
 /// Generic measurement for simple API calls without additional parameters
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct MeasuredApiCall<T: ApiCall> {
     pub response_time: std::time::Duration,
     pub is_success: bool,
@@ -107,10 +104,6 @@ impl<T: ApiCall> Metric for MeasuredApiCall<T> {
         T::measurement_name()
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let response_time_us = self.response_time.as_micros();
@@ -124,7 +117,6 @@ impl<T: ApiCall> Metric for MeasuredApiCall<T> {
 
 /// Generic measurement for API calls that include a namespace parameter
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub(crate) struct MeasuredApiCallWithNamespace<T: ApiCall> {
     pub namespace: RollupNamespace,
     pub response_time: std::time::Duration,
@@ -152,10 +144,6 @@ impl<T: ApiCall> Metric for MeasuredApiCallWithNamespace<T> {
         T::measurement_name()
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         let name = self.measurement_name();
         let namespace = self.namespace;

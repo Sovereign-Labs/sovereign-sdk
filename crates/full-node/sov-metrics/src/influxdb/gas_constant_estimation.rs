@@ -1,7 +1,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::{self, Write};
+
 use tokio::task_local;
 
+use crate::influxdb::write_metadata_fields_for_telegraf;
 use crate::{timestamp, Metric, MetricsTracker};
 
 task_local! {
@@ -51,7 +54,6 @@ impl GasConstantTracker {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct GasConstantMetric {
     /// Name of the caller site, usually a function or method. Emitted as the `name` tag.
     pub name: String,
@@ -78,9 +80,7 @@ impl Metric for GasConstantMetric {
         "sov_rollup_gas_constant"
     }
 
-    #[cfg(feature = "influxdb")]
-    fn write_to_csv(&self, writer: &mut super::csv_helper::CsvWriters) -> std::io::Result<()> {
-        use std::io::Write;
+    fn write_to_csv(&self, writer: &mut super::csv_helper::CsvWriters) -> io::Result<()> {
         let writer = &mut writer.constant_writer;
 
         let meta = &self.metadata;
@@ -96,12 +96,7 @@ impl Metric for GasConstantMetric {
         Ok(())
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        use std::io::Write;
         // `name` and `constant` are the only tags (both bounded — one value per annotated
         // function and per declared gas constant). `metadata` is emitted as string *fields*
         // rather than tags because callers pass unbounded values (hashes, heights, tx ids)
@@ -114,6 +109,6 @@ impl Metric for GasConstantMetric {
             self.constant,
             self.num_invocations,
         )?;
-        super::write_metadata_fields_for_telegraf(buffer, &self.metadata)
+        write_metadata_fields_for_telegraf(buffer, &self.metadata)
     }
 }

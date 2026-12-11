@@ -66,13 +66,4 @@ native = [
 	"dep:sov-shutdown",
 	"sov-metrics/native",
 ]
-# Metrics backends. Mutually exclusive: enable at most one.
-influxdb = [
-	"native",
-	"sov-metrics/influxdb"
-]
-prometheus = [
-	"native",
-	"dep:prometheus",
-	"sov-metrics/prometheus"
-]
+prometheus = ["native", "dep:prometheus"]

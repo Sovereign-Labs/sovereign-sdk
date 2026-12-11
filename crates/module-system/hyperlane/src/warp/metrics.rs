@@ -1,6 +1,4 @@
 use sov_modules_api::Amount;
-// Used by `write!` in the `influxdb`-gated `serialize_for_telegraf` impls.
-#[cfg_attr(not(feature = "influxdb"), allow(unused_imports))]
 use std::io::Write;
 
 use super::WarpRouteId;
@@ -25,7 +23,6 @@ impl std::fmt::Display for RateLimiterDirection {
 
 /// Core capacity metrics for a rate limiter.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "influxdb"), allow(dead_code))]
 pub struct RateLimiterCapacityMetrics {
     /// The maximum capacity of tokens that can be transferred.
     pub max_capacity: Amount,
@@ -50,10 +47,6 @@ impl sov_metrics::Metric for RateLimiterCapacityMetrics {
         "sov_hyperlane_rate_limiter_capacity"
     }
 
-    #[cfg(feature = "prometheus")]
-    fn track_in_prometheus(&self) {}
-
-    #[cfg(feature = "influxdb")]
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         // measurement name & tags
         write!(
@@ -82,7 +75,6 @@ impl sov_metrics::Metric for RateLimiterCapacityMetrics {
 /// Scales a raw token amount to whole-token units using the token's decimals
 /// (e.g. `742500000` with 6 decimals -> `742.5`). Lossy for amounts beyond
 /// f64's precision, which is acceptable for a metric gauge.
-#[cfg(feature = "influxdb")]
 #[allow(
     clippy::float_arithmetic,
     reason = "lossy scaling is fine for a metric gauge"
@@ -91,7 +83,7 @@ fn scale(amount: Amount, decimals: u8) -> f64 {
     amount.0 as f64 / 10f64.powi(i32::from(decimals))
 }
 
-#[cfg(all(test, feature = "influxdb"))]
+#[cfg(test)]
 mod tests {
     use sov_metrics::Metric as _;
 
