@@ -12621,6 +12621,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sov-accounts",
  "sov-api-spec",
  "sov-blob-sender",
  "sov-blob-storage",

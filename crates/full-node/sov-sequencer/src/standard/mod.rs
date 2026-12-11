@@ -92,7 +92,6 @@ where
     Rt: Runtime<S>,
     Da: DaService<Spec = S::Da>,
 {
-    runtime: Rt,
     txsm: TxStatusManager<S::Da>,
     inner: Mutex<Inner<S, Rt, Da>>,
     checkpoint_sender: watch::Sender<Arc<ConcurrentStateCheckpoint<S>>>,
@@ -115,6 +114,57 @@ enum AddTxToBatchError {
     /// The transaction was rejected because it is not sequencer safe.
     #[error("The transaction was rejected because the it invokes the `{0}` module which may modify sequencer configurations. You need admin permissions on the sequencer to call this method.")]
     PermissionDenied(&'static str),
+}
+
+/// Rejects sequencer-unsafe calls from non-admins. Otherwise behaves like [`NoOpControlFlow`].
+///
+/// The check runs in [`InjectedControlFlow::pre_flight`], after the STF has resolved the
+/// [`sov_modules_api::Context`], so it gates on the sender the transaction will actually execute
+/// as. When the transaction uses `address_override`, that is the override address, not the
+/// credential's default address.
+struct AdminGate<'a, S: Spec> {
+    admins: &'a [S::Address],
+}
+
+impl<S: Spec> InjectedControlFlow<S> for AdminGate<'_, S> {
+    fn try_warm_up_cache(&mut self, _scratchpad: &mut state::TxScratchpad<S, StateCheckpoint<S>>) {}
+
+    fn pre_flight<RT: Runtime<S>>(
+        &self,
+        runtime: &RT,
+        context: &sov_modules_api::Context<S>,
+        call: &<RT as DispatchCall>::Decodable,
+    ) -> TxControlFlow<()> {
+        if sender_is_allowed(
+            runtime,
+            call,
+            context.sender(),
+            context.sequencer_da_address(),
+            self.admins,
+        ) {
+            TxControlFlow::ContinueProcessing(())
+        } else {
+            TxControlFlow::IgnoreTx
+        }
+    }
+
+    fn post_tx(
+        &self,
+        provisional_outcome: ProvisionalSequencerOutcome<S>,
+        dirty_scratchpad: state::TxScratchpad<S, StateCheckpoint<S>>,
+        slot_gas_meter_before_tx: &SlotGasMeter<S>,
+        gas_used: <S as Spec>::Gas,
+        execution_context: ExecutionContext,
+    ) -> (StateCheckpoint<S>, TxControlFlow<TransactionReceipt<S>>) {
+        <NoOpControlFlow as InjectedControlFlow<S>>::post_tx(
+            &NoOpControlFlow,
+            provisional_outcome,
+            dirty_scratchpad,
+            slot_gas_meter_before_tx,
+            gas_used,
+            execution_context,
+        )
+    }
 }
 
 impl<S, Rt, Da> StdSequencer<S, Rt, Da>
@@ -213,7 +263,6 @@ where
             inner: inner.into(),
             txsm,
             api_state,
-            runtime: Rt::default(),
             checkpoint_sender,
             config: config.clone(),
             max_concurrent_proof_blobs,
@@ -283,24 +332,10 @@ where
             }
         };
 
-        let (_, authz_data, message) = &auth_output;
-
-        // If the module isn't sequencer safe, the caller must be an admin to proceed
-        if !sender_is_allowed(
-            &self.runtime,
-            message,
-            &authz_data.default_address,
-            &self.da_address,
-            &self.config.admin_addresses,
-        ) {
-            ctx.state_checkpoint = tx_scratchpad.revert();
-            return (
-                ctx,
-                Err(AddTxToBatchError::PermissionDenied(
-                    message.discriminant().into(),
-                )),
-            );
-        }
+        // If the module isn't sequencer safe, the caller must be an admin to proceed. This is
+        // checked by `AdminGate` once the sender is resolved; remember the target module so a
+        // rejection can be reported.
+        let target_module: &'static str = auth_output.2.discriminant().into();
 
         let execution_context = ExecutionContext::Sequencer;
         let pre_exec_working_set = tx_scratchpad.to_pre_exec_working_set(gas_meter);
@@ -318,13 +353,19 @@ where
             &self.da_address,
             self.config.rollup_address,
             execution_context,
-            &NoOpControlFlow,
+            &AdminGate {
+                admins: &self.config.admin_addresses,
+            },
             operating_mode,
             metrics,
             SequencerType::NonPreferred,
         );
 
         match res {
+            Err((TxProcessingError::RejectedByPreFlight, _)) => {
+                ctx.state_checkpoint = tx_scratchpad.revert();
+                (ctx, Err(AddTxToBatchError::PermissionDenied(target_module)))
+            }
             Err(reason) => {
                 // ...and immediately store the new `StateCheckpoint`.
                 ctx.state_checkpoint = tx_scratchpad.revert();

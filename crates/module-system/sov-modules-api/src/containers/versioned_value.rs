@@ -15,7 +15,7 @@ use crate::{KernelStateAccessor, PrivilegedKernelAccessor, Spec, StateReader, Ve
 ///
 /// Under the hood, a versioned value is implemented as a map from a rollup
 /// height to a value. From the kernel, any value can be accessed.
-// TODO: Automatically clear out old versions from state https://github.com/Sovereign-Labs/sovereign-sdk-wip/issues/383
+// TODO: Automatically clear out old versions from state https://github.com/Sovereign-Labs/sovereign-sdk/issues/3209
 #[derive(
     Debug, PartialEq, Clone, BorshDeserialize, BorshSerialize, serde::Serialize, serde::Deserialize,
 )]
