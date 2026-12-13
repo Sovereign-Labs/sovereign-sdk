@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::str::FromStr;
 
 use serde_json::{Number, Value};
@@ -476,6 +477,7 @@ impl<W: std::io::Write, L: LinkingScheme> TypeVisitor<L, ContainerSerdeMetadata>
         borsh::to_writer(&mut self.out, &len)?;
         let key_type = schema.resolve_or_err(key)?;
         let value_type = schema.resolve_or_err(value)?;
+        let mut entries = Vec::with_capacity(map.len());
         for val in map.iter() {
             // JSON coerces all map keys to string. This makes some complex Rust types invalid for
             // JSON serialization as a map key.
@@ -488,11 +490,70 @@ impl<W: std::io::Write, L: LinkingScheme> TypeVisitor<L, ContainerSerdeMetadata>
             } else {
                 Value::String(val.0.clone())
             };
-            key_type.visit(schema, self, Context::from_val(key_value, key))?;
-            value_type.visit(schema, self, Context::from_val(val.1.clone(), value))?;
+            let mut encoded_key = Vec::new();
+            key_type.visit(
+                schema,
+                &mut EncodeVisitor::new(&mut encoded_key)?,
+                Context::from_val(key_value, key),
+            )?;
+            let sort_key = map_key_sort_bytes(&key_type, &encoded_key, schema)?;
+            entries.push((sort_key, encoded_key, val.1));
+        }
+        // Borsh orders map entries by key, whereas the JSON entries are in no meaningful order (or
+        // sorted by their string representation, e.g. "10" < "9").
+        entries.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        for (_, encoded_key, val) in entries {
+            self.out.write_all(&encoded_key)?;
+            value_type.visit(schema, self, Context::from_val(val.clone(), value))?;
         }
         Ok(())
     }
+}
+
+/// Converts the borsh encoding of a map key into bytes which, compared lexicographically, order the
+/// same way as the (std or derived) `Ord` implementation of the key's Rust type.
+///
+/// The borsh encoding can't be compared directly because its integers are little-endian and its
+/// strings and byte vectors are length-prefixed.
+fn map_key_sort_bytes<L: LinkingScheme>(
+    key_type: &Ty<L>,
+    encoded_key: &[u8],
+    schema: &impl TypeResolver<LinkingScheme = L>,
+) -> Result<Vec<u8>, EncodeError> {
+    Ok(match key_type {
+        Ty::Integer(int, _) => {
+            let mut big_endian: Vec<u8> = encoded_key.iter().rev().copied().collect();
+            match int {
+                // Flip the sign bit so that negative numbers sort before positive ones.
+                IntegerType::i8
+                | IntegerType::i16
+                | IntegerType::i32
+                | IntegerType::i64
+                | IntegerType::i128 => big_endian[0] ^= 0x80,
+                IntegerType::u8
+                | IntegerType::u16
+                | IntegerType::u32
+                | IntegerType::u64
+                | IntegerType::u128 => {}
+            }
+            big_endian
+        }
+        // Skip the u32 length prefix.
+        Ty::String | Ty::ByteVec { .. } => encoded_key[4..].to_vec(),
+        // Newtypes are transparent.
+        Ty::Tuple(t) if t.fields.len() == 1 => {
+            let inner = schema.resolve_or_err(&t.fields[0].value)?;
+            map_key_sort_bytes(&inner, encoded_key, schema)?
+        }
+        // Skip the discriminant: JSON map keys can't be null, so the key is always `Some`.
+        Ty::Option { value } => {
+            let inner = schema.resolve_or_err(value)?;
+            map_key_sort_bytes(&inner, &encoded_key[1..], schema)?
+        }
+        // Booleans, byte arrays and fieldless enums already sort by their encoding. Floats aren't
+        // `Ord`, and the remaining types can't be represented as JSON map keys.
+        _ => encoded_key.to_vec(),
+    })
 }
 
 trait FromHex {

@@ -926,6 +926,114 @@ fn test_various_types() {
     );
 }
 
+/// Asserts that `json_to_borsh` encodes `map` exactly like borsh does, i.e. with the entries sorted
+/// by the `Ord` implementation of `K` rather than by the JSON representation of the keys.
+///
+/// The node recomputes a transaction's signing bytes from the decoded call message, so any other
+/// entry order makes the signature invalid.
+#[track_caller]
+fn assert_map_encoding_is_canonical<K>(map: HashMap<K, u8>)
+where
+    K: UniversalWallet + BorshSerialize + Serialize + Ord + 'static,
+{
+    let schema = Schema::of_single_type::<HashMap<K, u8>>().unwrap();
+    let json = serde_json::to_string(&map).unwrap();
+    assert_eq!(
+        schema.json_to_borsh(0, &json).unwrap(),
+        borsh::to_vec(&map).unwrap()
+    );
+}
+
+// In the integer tests, both the JSON string order ("10" < "2" < "256") and the order of the
+// little-endian encodings (256 < 2 < 10) differ from the numeric order.
+#[test]
+fn test_map_with_unsigned_keys_is_canonical() {
+    assert_map_encoding_is_canonical::<u32>(HashMap::from([(2, 1), (10, 2), (256, 3)]));
+}
+
+#[test]
+fn test_map_with_signed_keys_is_canonical() {
+    assert_map_encoding_is_canonical::<i32>(HashMap::from([
+        (-256, 1),
+        (-10, 2),
+        (-2, 3),
+        (2, 4),
+        (10, 5),
+        (256, 6),
+    ]));
+}
+
+#[test]
+fn test_map_with_optional_keys_is_canonical() {
+    assert_map_encoding_is_canonical::<Option<u32>>(HashMap::from([
+        (Some(2), 1),
+        (Some(10), 2),
+        (Some(256), 3),
+    ]));
+}
+
+#[test]
+fn test_map_with_newtype_keys_is_canonical() {
+    #[derive(
+        Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, UniversalWallet, BorshSerialize,
+    )]
+    struct DomainId(u32);
+
+    assert_map_encoding_is_canonical(HashMap::from([
+        (DomainId(2), 1),
+        (DomainId(10), 2),
+        (DomainId(256), 3),
+    ]));
+}
+
+#[test]
+fn test_map_with_string_keys_is_canonical() {
+    // The length prefix of the borsh encoding must not take part in the comparison.
+    let key = |s: &str| SafeString::try_from(s).unwrap();
+    assert_map_encoding_is_canonical(HashMap::from([(key("aa"), 1), (key("b"), 2)]));
+}
+
+#[test]
+fn test_map_with_enum_keys_is_canonical() {
+    #[derive(
+        Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, UniversalWallet, BorshSerialize,
+    )]
+    enum NotAlphabetical {
+        Zeta,
+        Alpha,
+    }
+
+    assert_map_encoding_is_canonical(HashMap::from([
+        (NotAlphabetical::Zeta, 1),
+        (NotAlphabetical::Alpha, 2),
+    ]));
+}
+
+#[test]
+fn test_map_with_bech32_keys_is_canonical() {
+    fn prefix() -> &'static str {
+        "test"
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, UniversalWallet, BorshSerialize)]
+    struct Address(#[sov_wallet(display(bech32(prefix = "prefix()")))] [u8; 32]);
+
+    // Serialize the key the same way the schema displays it.
+    impl Serialize for Address {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let schema = Schema::of_single_type::<Address>().unwrap();
+            let bech32 = schema.display(0, &borsh::to_vec(self).unwrap()).unwrap();
+            serializer.serialize_str(&bech32)
+        }
+    }
+
+    // Bech32 encodes the leading five bits 0 and 1 as 'q' and 'p', inverting the string order.
+    assert_map_encoding_is_canonical(HashMap::from([
+        (Address([0; 32]), 1),
+        (Address([8; 32]), 2),
+    ]));
+}
+
 #[test]
 fn test_tuple_schema_recursive_generic() {
     let my_call = TestCallRec::<u64>::Withdraw(Box::new(43));
