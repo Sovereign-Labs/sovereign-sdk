@@ -1,3 +1,6 @@
+# 2026-12-13
+- Universal wallet: `Schema::json_to_borsh` (and `fill_template_from_json`) now encodes map entries in the canonical borsh order, i.e. sorted by the typed key. Previously they were written in the string order of the JSON keys (e.g. `"10"` before `"9"`), so the output could differ from the borsh encoding of the same Rust value, which is what the node uses to verify signatures. Schemas, chain hashes and state are unaffected.
+
 # 2026-11-12
 - #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
 - #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 
