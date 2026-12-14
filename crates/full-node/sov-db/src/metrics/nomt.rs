@@ -333,4 +333,79 @@ impl Metric for CommitDetailedMetric {
         let ledger_commit_us = self.ledger_commit.as_micros();
         write!(buffer, ",merklized_from_caller_us={merklized_commit_from_caller_us},flat_prepare_us={flat_prepare_us},flat_write_us={flat_write_us},accessory_commit_us={accessory_commit_us},ledger_commit_us={ledger_commit_us}")
     }
+
+    fn track_in_prometheus(&self) {
+        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_nomt_commit_detailed_seconds",
+                    "Time spent in each stage of committing state",
+                    &["stage"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        for (stage, time) in [
+            ("merklized_write_user", self.merklized_commit.write_user),
+            ("merklized_write_kernel", self.merklized_commit.write_kernel),
+            ("merklized_total", self.merklized_commit.total),
+            ("merklized_from_caller", self.merklized_commit_from_caller),
+            ("flat_prepare", self.flat.prepare),
+            ("flat_write", self.flat.write),
+            ("accessory_commit", self.accessory_commit),
+            ("ledger_commit", self.ledger_commit),
+        ] {
+            TIMES
+                .with_label_values(&[stage])
+                .observe(time.as_secs_f64());
+        }
+    }
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use sov_metrics::Metric;
+    use std::time::Duration;
+
+    #[test]
+    fn commit_stages_are_tracked_under_their_stage() {
+        super::CommitDetailedMetric {
+            merklized_commit: super::MerklizedCommitMetric {
+                write_user: Duration::from_micros(0x1001),
+                write_kernel: Duration::from_micros(0x1002),
+                write_attempts_user: 1,
+                write_attempts_kernel: 1,
+                total: Duration::from_micros(0x1003),
+            },
+            merklized_commit_from_caller: Duration::from_micros(0x1004),
+            flat: super::FlatStateCommitMetric {
+                prepare: Duration::from_micros(0x1005),
+                write: Duration::from_micros(0x1006),
+            },
+            accessory_commit: Duration::from_micros(0x1007),
+            ledger_commit: Duration::from_micros(0x1008),
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let samples: Vec<_> = exposition
+            .lines()
+            .filter(|l| l.starts_with("sov_nomt_commit_detailed_seconds_sum"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="accessory_commit"} 0.004103"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="flat_prepare"} 0.004101"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="flat_write"} 0.004102"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="ledger_commit"} 0.004104"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="merklized_from_caller"} 0.0041"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="merklized_total"} 0.004099"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="merklized_write_kernel"} 0.004098"#,
+                r#"sov_nomt_commit_detailed_seconds_sum{stage="merklized_write_user"} 0.004097"#,
+            ]
+        );
+    }
 }

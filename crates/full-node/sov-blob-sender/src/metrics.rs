@@ -47,6 +47,24 @@ impl Metric for InFlightBlobsCount {
             self.proof,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static IN_FLIGHT: std::sync::LazyLock<sov_metrics::prometheus::IntGaugeVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge_vec!(
+                    "sov_rollup_num_of_in_flight_blobs",
+                    "Blobs submitted to DA and not yet finalized, by blob kind",
+                    &["kind"]
+                )
+                .unwrap()
+            });
+        IN_FLIGHT
+            .with_label_values(&["batch"])
+            .set(self.batch as i64);
+        IN_FLIGHT
+            .with_label_values(&["proof"])
+            .set(self.proof as i64);
+    }
 }
 
 /// InfluxDB line protocol requires at least one field per point; markers have no payload
@@ -78,4 +96,33 @@ pub(super) fn submit_blobs_exit_scope_marker(tracker: &sov_metrics::MetricsTrack
     tracker.submit(BlobScopeMarker {
         measurement_name: "sov_rollup_blobs_exit_scope",
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use sov_metrics::Metric;
+
+    #[test]
+    fn in_flight_counts_are_tracked_per_blob_kind() {
+        super::InFlightBlobsCount {
+            batch: 0x1234,
+            proof: 0x5678,
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let samples: Vec<_> = exposition
+            .lines()
+            .filter(|l| l.starts_with("sov_rollup_num_of_in_flight_blobs{"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                r#"sov_rollup_num_of_in_flight_blobs{kind="batch"} 4660"#,
+                r#"sov_rollup_num_of_in_flight_blobs{kind="proof"} 22136"#,
+            ]
+        );
+    }
 }
