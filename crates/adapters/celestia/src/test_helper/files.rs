@@ -93,7 +93,7 @@ pub(crate) fn has_parity_boundary_followed_by_namespace(
         let Some(last_share) = row.shares.last() else {
             continue;
         };
-        if last_share.is_parity() || crate::shares::is_tail_padding(last_share) {
+        if last_share.is_parity() || last_share.is_padding() {
             continue;
         }
 
@@ -772,7 +772,7 @@ pub mod with_mixed_v0_and_v1_multi_v1_parity_boundary {
         let mut v1_starts = 0usize;
         for row in namespace_data.rows() {
             for share in &row.shares {
-                if share.is_parity() || crate::shares::is_tail_padding(share) {
+                if share.is_parity() || share.is_padding() {
                     continue;
                 }
                 let Some(info_byte) = share.info_byte() else {
@@ -965,7 +965,7 @@ pub mod from_mocha_multi_candidate_rows_10261831 {
     /// Real Mocha fixture kept for deterministic evidence of row-root candidate ambiguity.
     ///
     /// Why this fixture exists:
-    /// 1. To prove that `get_row_roots_for_namespace(namespace)` can return multiple candidates.
+    /// 1. To prove that `DataAvailabilityHeader::rows_containing(namespace)` can return multiple candidates.
     /// 2. To prove candidate selection is range-based (`min <= ns <= max`), not exact-leaf matching.
     /// 3. To show concrete rows whose NMT ranges contain the target namespace even when ranges are wider.
     ///

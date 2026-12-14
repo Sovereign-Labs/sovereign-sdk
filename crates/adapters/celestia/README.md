@@ -81,6 +81,7 @@ This verification can either:
 - Iterate over all rows containing rollup-relevant data and use [`NmtProof::verify_complete_namespace`](https://github.com/Sovereign-Labs/nmt-rs/blob/7b73324b92c8c43f9caa124ad4e5510be01c221d/src/nmt_proof.rs#L50), 
   which entails passing all namespace shares to the verifier—a potentially costly choice that exposes you to DoS (Denial of Service) risks due to verifying unnecessary shares.
 - Alternatively, perform targeted checks asserting namespace order and continuity as described above, significantly reducing verification overhead.
+  The adapter does this with [`NamespaceReadProof`](https://github.com/celestiaorg/lumina/blob/main/types/src/namespace_data/read_proof.rs) from `celestia-types`.
 
 Subsequently, Merkle roots computed from provided proofs must match those from the block's `DataAvailabilityHeader`. 
 The same verification logic also applies efficiently to blocks containing no rollup data, namely confirming the correctness of absence proofs.

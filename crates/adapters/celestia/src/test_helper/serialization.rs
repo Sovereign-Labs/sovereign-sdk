@@ -1,11 +1,11 @@
+use celestia_types::namespace_data::NamespaceReadProof;
 use sov_rollup_interface::da::{RelevantBlobs, RelevantProofs};
 
 use super::compare_blobs;
 use crate::da_service::{extract_relevant_blobs, get_extraction_proof};
-use crate::types::{BlobWithSender, FilteredCelestiaBlock, NamespaceBoundaryProof};
-use crate::verifier::proofs::BlobProof;
+use crate::types::{BlobWithSender, FilteredCelestiaBlock};
 
-type CelestiaRelevantProofs = RelevantProofs<Vec<BlobProof>, Option<NamespaceBoundaryProof>>;
+type CelestiaRelevantProofs = RelevantProofs<NamespaceReadProof, ()>;
 
 pub(crate) async fn test_block_serialization(block: FilteredCelestiaBlock) {
     // Block itself
