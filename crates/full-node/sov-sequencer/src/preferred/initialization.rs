@@ -79,6 +79,14 @@ where
         let config = self.config;
         let preferred_config = &config.sequencer_kind_config;
 
+        // TODO(#3228): remove together with the deprecated config field.
+        if let Some(num_workers) = preferred_config.num_cache_warmup_workers {
+            tracing::info!(
+                num_workers,
+                "Config value `sequencer.preferred.num_cache_warmup_workers` is deprecated and ignored: the cache warm-up workers were removed. Delete it from your rollup config; it will stop being accepted in a future release, see https://github.com/Sovereign-Labs/sovereign-sdk/issues/3228"
+            );
+        }
+
         let tx_status_manager = TxStatusManager::default();
 
         let cached_txs = TransactionCache::new(
