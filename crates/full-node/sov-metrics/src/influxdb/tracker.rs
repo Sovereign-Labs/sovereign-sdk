@@ -900,16 +900,18 @@ impl Metric for HttpMetrics {
                 )
                 .unwrap()
             });
+        let method = match self.request_method.as_str() {
+            method @ ("GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS"
+            | "TRACE" | "PATCH") => method,
+            _ => "OTHER",
+        };
         PROCESSING_TIME
-            .with_label_values(&[
-                self.request_method.as_str(),
-                self.response_status.as_str(),
-                &self.request_path,
-            ])
+            .with_label_values(&[method, self.response_status.as_str(), &self.request_path])
             .observe(self.handler_processing_time.as_secs_f64());
-        if self.request_method == http::Method::POST
-            && self.response_status == http::StatusCode::OK
-            && self.request_path == "/sequencer/txs"
+        if self.response_status == http::StatusCode::OK
+            && (self.request_path == "/sequencer/txs/submit/ws"
+                || (self.request_method == http::Method::POST
+                    && self.request_path == "/sequencer/txs"))
         {
             LAST_ACCEPTED_TX_TIMESTAMP.set(unix_seconds());
         }
