@@ -256,6 +256,35 @@ mod prometheus_tests {
             "submit must record the metric in Prometheus besides queueing it for telegraf"
         );
     }
+
+    #[test]
+    fn submitted_transaction_is_recorded_under_its_labels() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+
+        super::MetricsTracker { sender }.submit_known_metric(super::TransactionProcessingMetrics {
+            execution_time: std::time::Duration::from_micros(0x1234),
+            tx_effect: super::TransactionEffect::Reverted,
+            execution_context: "Node",
+            visible_slot_number: 0x5678,
+            sequencer_address: "sov1sequencer".to_string(),
+            call_message: "Bank_Transfer".to_string(),
+            gas_used: vec![0x1234, 0x5678],
+        });
+
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        let counts: Vec<_> = exposition
+            .lines()
+            .filter(|l| l.starts_with("sov_rollup_transaction_execution_seconds_count"))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                r#"sov_rollup_transaction_execution_seconds_count{call_message="Bank_Transfer",context="Node",status="Reverted"} 1"#
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
