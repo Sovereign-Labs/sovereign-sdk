@@ -21,25 +21,9 @@ pub enum NamespaceValidationError {
     #[error("Invalid proof {0}")]
     InvalidBlobData(BlobDataError),
 
-    #[error("Invalid row proof: {0}")]
-    InvalidRowProof(RowProofError),
-
-    #[error("Incomplete namespace: {0}")]
-    IncompleteNamespace(IncompleteNamespaceError),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum IncompleteNamespaceError {
-    #[error("Boundary proof error: {0:?}")]
-    ProofError(ProofError),
-    #[error("Missing blobs")]
-    MissingBlobs,
-}
-
-impl IncompleteNamespaceError {
-    pub(crate) fn corrupted_proof() -> Self {
-        IncompleteNamespaceError::ProofError(ProofError::Corrupted)
-    }
+    /// The proof of the sequences of the namespace is invalid or doesn't cover all of them.
+    #[error("Invalid namespace proof: {0}")]
+    InvalidNamespaceProof(celestia_types::Error),
 }
 
 #[derive(Debug)]
@@ -60,30 +44,6 @@ pub enum BlobDataError {
     WrongSender,
     #[error("Blob claims total length {actual} but the sequence length proven from its first share is {expected}")]
     MismatchedBlobLength { expected: u64, actual: u64 },
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum RowProofError {
-    #[error("Wrong start share index: expected {expected} expected, got {actual}.")]
-    WrongStartShareIndex { expected: usize, actual: usize },
     #[error("Wrong number of shares proven: expected {expected}, actual {actual}")]
     WrongNumberOfShares { expected: usize, actual: usize },
-    #[error("Row proof error: {0:?}")]
-    ProofError(ProofError),
-}
-
-impl RowProofError {
-    pub(crate) fn missing_proof() -> Self {
-        RowProofError::ProofError(ProofError::Missing)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ProofError {
-    #[error("Proof is missing")]
-    Missing,
-    #[error("Proof is corrupted")]
-    Corrupted,
-    #[error("Invalid NMT proof: {0:?}")]
-    Invalid(nmt_rs::simple_merkle::error::RangeProofError),
 }

@@ -20,11 +20,10 @@ bech32 = { workspace = true }
 prost = "0.13"
 
 # Upgrade with care. The new version might be incompatible and require a run of soak tests
-celestia-types = { version = "1.2.0", default-features = false }
-celestia-client = { version = "1.2.0", optional = true }
+celestia-types = { git = "https://github.com/celestiaorg/lumina", rev = "6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3", default-features = false }
+celestia-client = { git = "https://github.com/celestiaorg/lumina", rev = "6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3", optional = true }
 tendermint = { version = "0.40.4", default-features = false }
 tendermint-proto = { version = "0.40.4" }
-nmt-rs = { workspace = true, features = ["serde", "borsh"] }
 
 # Convenience
 anyhow = { workspace = true }

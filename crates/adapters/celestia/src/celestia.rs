@@ -164,43 +164,6 @@ impl CelestiaHeader {
         }
     }
 
-    pub(crate) fn square_width(&self) -> usize {
-        self.dah.square_width() as usize
-    }
-
-    pub(crate) fn row_length(&self) -> usize {
-        // It is divided by 2 because:
-        // https://github.com/celestiaorg/celestia-app/blob/fd4b78483022faf90f345ea5cb3e45790820387a/pkg/da/data_availability_header.go#L26
-        // DataAvailabilityHeader (DAHeader) contains the row and column roots of the
-        // erasure coded version of the data in Block.Data. The original Block.Data is
-        // split into shares and arranged in a square of width squareSize. Then, this
-        // square is "extended" into an extended data square (EDS) of width 2*squareSize
-        // by applying Reed-Solomon encoding. For details see Section 5.2 of
-        // https://arxiv.org/abs/1809.09044 or the Celestia specification:
-        // https://github.com/celestiaorg/celestia-specs/blob/master/src/specs/data_structures.md#availabledataheader
-        self.square_width()
-            .checked_div(2)
-            .expect("square_width must be divisible by 2")
-    }
-
-    /// Calculates namespace-row index from a row-aligned namespace-relative share index.
-    /// `share_idx` follows the same indexing convention as `RangeProof::start_share_idx`.
-    pub(crate) fn calculate_row_number_for_share(&self, share_idx: usize) -> usize {
-        share_idx
-            .checked_div(self.row_length())
-            .expect("the square size is invalid")
-    }
-
-    #[cfg(feature = "native")]
-    pub(crate) fn get_row_roots_for_namespace(
-        &self,
-        namespace: celestia_types::nmt::Namespace,
-    ) -> impl Iterator<Item = &celestia_types::nmt::NamespacedHash> {
-        self.dah.row_roots().iter().filter(move |row_hash| {
-            row_hash.contains::<celestia_types::nmt::NamespacedSha2Hasher>(*namespace)
-        })
-    }
-
     /// Validates that [`DataAvailabilityHeader`] is correct and not malformed.
     /// This means:
     ///  - Well-formed row_roots and column_roots.

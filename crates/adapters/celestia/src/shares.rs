@@ -1,4 +1,3 @@
-use celestia_types::consts::appconsts;
 use prost::bytes::Buf;
 use serde::{Deserialize, Serialize};
 use sov_rollup_interface::Bytes;
@@ -22,66 +21,6 @@ impl Blob {
         self.0[0]
             .signer()
             .map(crate::verifier::address::CelestiaAddress)
-    }
-}
-
-/// Represents blob as a sequence of shares.
-/// Invariant: first share is a sequence start and remaining shares are continuation shares.
-/// This is debug-asserted in `check_consistency` and relied on by readers.
-#[cfg(feature = "native")]
-pub(crate) struct ShareSequence {
-    pub(crate) shares: Vec<celestia_types::Share>,
-    // Range inside namespace, not data square.
-    pub(crate) range_in_ns: std::ops::Range<usize>,
-}
-
-#[cfg(all(debug_assertions, feature = "native"))]
-impl ShareSequence {
-    pub(crate) fn check_consistency(&self) {
-        assert!(
-            !self.shares.is_empty(),
-            "empty share seq does not make sense"
-        );
-        assert_eq!(
-            self.shares.len(),
-            self.range_in_ns.end - self.range_in_ns.start,
-            "range/shares mismatch in share seq"
-        );
-        let first_share = &self.shares[0];
-        let seq_len = first_share
-            .sequence_length()
-            .expect("first share must have sequence length");
-        assert!(
-            (seq_len as usize) < (self.shares.len() * appconsts::SHARE_SIZE),
-            "sequence len {} won't fit into shares in this sequence {}",
-            seq_len,
-            self.shares.len(),
-        );
-        for idx in 1..self.shares.len() {
-            let share = &self.shares[idx];
-            assert_eq!(
-                share.sequence_length(),
-                None,
-                "should be only one start share"
-            );
-        }
-        let namespace = first_share.namespace();
-        self.shares.iter().for_each(|share| {
-            assert_eq!(
-                share.namespace(),
-                namespace,
-                "All shares in sequence must have same namespace"
-            );
-        });
-    }
-}
-
-#[cfg(feature = "native")]
-impl TryFrom<ShareSequence> for Blob {
-    type Error = anyhow::Error;
-
-    fn try_from(value: ShareSequence) -> Result<Self, Self::Error> {
-        Ok(Self(value.shares))
     }
 }
 
@@ -264,141 +203,6 @@ impl BlobIterator {
     }
 }
 
-/// Goes over namespace and splits it into blobs.
-#[cfg(feature = "native")]
-#[derive(Debug)]
-pub(crate) struct NamespaceDataIterator<'a> {
-    total_offset: usize,
-    rows: &'a [celestia_types::row_namespace_data::RowNamespaceData],
-    current_row_idx: Option<usize>,
-    relative_share_idx: Option<usize>,
-}
-
-#[cfg(feature = "native")]
-impl<'a> NamespaceDataIterator<'a> {
-    pub(crate) fn new(data: &'a celestia_types::namespace_data::NamespaceData) -> Self {
-        let rows = data.rows();
-        let shares = rows.iter().map(|row| row.shares.len()).sum::<usize>();
-        tracing::trace!(
-            rows = rows.len(),
-            shares,
-            "Initialized NamespaceDataIterator",
-        );
-        NamespaceDataIterator {
-            total_offset: 0,
-            rows,
-            current_row_idx: None,
-            relative_share_idx: None,
-        }
-    }
-}
-
-#[cfg(feature = "native")]
-impl Iterator for NamespaceDataIterator<'_> {
-    type Item = ShareSequence;
-
-    // Go over each row and each share, tracking offset.
-    fn next(&mut self) -> Option<Self::Item> {
-        tracing::trace!(
-            "NamespaceDataIterator.next(). offset: {} current_row_idx: {:?}",
-            self.total_offset,
-            self.current_row_idx
-        );
-        if self.rows.is_empty() {
-            // NamespaceData can be empty for the target namespace; then there are no row fragments to iterate.
-            return None;
-        }
-
-        let mut row_idx = self.current_row_idx.unwrap_or(0);
-        if row_idx >= self.rows.len() {
-            return None;
-        }
-        let mut relative_share_idx = self.relative_share_idx.unwrap_or(0);
-
-        // Track when the first data share is added, not when iteration starts.
-        // This excludes namespace padding shares from the range.
-        let mut start: Option<usize> = None;
-        let mut current_shares: Vec<celestia_types::Share> = Vec::new();
-
-        while row_idx < self.rows.len() {
-            let current_row = &self.rows[row_idx];
-
-            while relative_share_idx < current_row.shares.len() {
-                let share = &current_row.shares[relative_share_idx];
-                // Sequence-start flags delimit blobs once a sequence is in progress.
-                // Only non-parity, non-tail shares are collected into the returned sequence.
-                let is_start = share
-                    .info_byte()
-                    .map(|info_byte| info_byte.is_sequence_start())
-                    .unwrap_or(false);
-                let is_tail_padding = is_tail_padding(share);
-                // Found the new start. Stop and return all existing
-                if is_start && !current_shares.is_empty() {
-                    let range = start.expect("start must be set if current_shares is not empty")
-                        ..self.total_offset;
-                    self.current_row_idx = Some(row_idx);
-                    return Some(ShareSequence {
-                        shares: current_shares,
-                        range_in_ns: range,
-                    });
-                }
-                self.total_offset += 1;
-                relative_share_idx += 1;
-                self.relative_share_idx = Some(relative_share_idx);
-                if !is_tail_padding && !share.is_parity() {
-                    // Capture start when adding the first data share.
-                    // total_offset was already incremented, so subtract 1.
-                    if start.is_none() {
-                        assert!(
-                            current_shares.is_empty(),
-                            "start must be set before any shares are added"
-                        );
-                        start = Some(self.total_offset - 1);
-                    }
-                    current_shares.push(share.clone());
-                }
-            }
-            row_idx += 1;
-            self.current_row_idx = Some(row_idx);
-            relative_share_idx = 0;
-            self.relative_share_idx = Some(relative_share_idx);
-        }
-
-        self.current_row_idx = Some(self.rows.len());
-        if !current_shares.is_empty() {
-            // Return remaining
-            let range =
-                start.expect("start must be set if current_shares is not empty")..self.total_offset;
-            Some(ShareSequence {
-                shares: current_shares,
-                range_in_ns: range,
-            })
-        } else {
-            None
-        }
-    }
-}
-
-pub(crate) fn is_tail_padding(share: &celestia_types::Share) -> bool {
-    share.sequence_length() == Some(0)
-}
-
-/// How many Celestia shares are needed to represent a payload of this size.
-/// Celestia has two types of shares:
-///  1. The first has extra metadata about the size of payload
-///  2. Continuation shares have namespace and info bytes.
-///
-/// Technically, we rely on constants about size,
-/// and it should be good as long as there are only two types of shares.
-/// Copied from [`celestia_types::Blob::shares_len`], including v1 signer handling.
-pub(crate) fn shares_needed_for_bytes_with_signer(payload_bytes: usize, has_signer: bool) -> usize {
-    let first_share_content_size = payload_bytes_in_first_share(has_signer);
-    let Some(without_first_share) = payload_bytes.checked_sub(first_share_content_size) else {
-        return 1;
-    };
-    1 + without_first_share.div_ceil(appconsts::CONTINUATION_SPARSE_SHARE_CONTENT_SIZE)
-}
-
 /// Converts a target share count into payload bytes, accounting for v1 signer bytes.
 /// `share_count <= 1` maps to the first-share payload capacity.
 #[cfg(test)]
@@ -408,10 +212,15 @@ pub(crate) fn payload_bytes_for_shares_with_signer(share_count: usize, has_signe
         return first_share_content_size;
     }
     first_share_content_size
-        + (share_count - 1).saturating_mul(appconsts::CONTINUATION_SPARSE_SHARE_CONTENT_SIZE)
+        + (share_count - 1).saturating_mul(
+            celestia_types::consts::appconsts::CONTINUATION_SPARSE_SHARE_CONTENT_SIZE,
+        )
 }
 
+#[cfg(test)]
 fn payload_bytes_in_first_share(has_signer: bool) -> usize {
+    use celestia_types::consts::appconsts;
+
     if has_signer {
         appconsts::FIRST_SPARSE_SHARE_CONTENT_SIZE
             .checked_sub(appconsts::SIGNER_SIZE)
@@ -423,6 +232,7 @@ fn payload_bytes_in_first_share(has_signer: bool) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use celestia_types::consts::appconsts;
     use celestia_types::namespace_data::NamespaceData;
     use celestia_types::nmt::{Namespace, NS_ID_V0_SIZE, NS_SIZE};
     use proptest::collection::vec;
@@ -438,8 +248,8 @@ mod tests {
     #[test]
     fn test_reading_full_blob_regression() {
         let data: NamespaceData = serde_json::from_str("[{\"shares\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAc292LXRlc3QBAAAB3gEAAADWAQAA2EYzlAhN9KIdK3QP5WgAxmNMAiO3KOZd54PG1ndFjNud8Ij/Tn3TfZMkgVVIPduDBwKbg/S5/ShVT2cNHhn7CvitJDeieeHIkywHNYyR3E/jSGSpjGwl8pjioBmcFQn/UQEAAAIBSwEAAEZCB10foCn5JspyMO6m5QA8qYnV44fWffQU2E57kHzs4hKqnEjNwYnUJABmr6B1OJ/5+v7+BgPeOpxnaK4M5XovSUs8ExC7QtzrZxZT08DiU8nKCzK0VEUcDiu72Iyhnycjfxep9Nk7NuWt18/cz7YyUWYzlQcn6AN12JxkNF/Afx+DJzDJEzFE7bpzdjvFrl0im+L+wFF/T0IWonUXPL+oCvKoNDrDr+xA25mn9/rMDG/UGT0FI+KXHqx7c3ZR+5lLQheaxdVMRQcz2Mnst9uh8JKxVVVl9Fg4d7Jh6n2f9ZbBAfwg3YhW/5szA8YPKNg6o6nVnb90Cgk2RFVSOvxym4BijKId47SK6dfCS7G69iRFrDU+OcQTxsvkNb3mmnYa4TI9TGRHwl2N1yMHoJcWIboQPcLsKuykcJV+w4bvuB+uu8/pMVPjIDYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"],\"proof\":{\"start\":1,\"end\":2,\"nodes\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABH1fFJqiHwbfG4vQXdK1Oh9vrkjlqWB365SYrsZxmaER\",\"/////////////////////////////////////////////////////////////////////////////yu8ipB5WivrLzIkx/iKuwyXvQFePPFTx9ZGUEhlxazq\"],\"leaf_hash\":\"\",\"is_max_namespace_ignored\":true}}]").unwrap();
-        let ns_iterator = NamespaceDataIterator::new(&data);
-        let blob: Blob = ns_iterator.into_iter().next().unwrap().try_into().unwrap();
+        let sequence = data.sequences().next().unwrap().unwrap();
+        let blob = Blob(sequence.shares.into_iter().cloned().collect());
         let mut blob = CountedBufReader::new(blob.into_iter());
         // Try to read the entire contents of the blob
         blob.advance(blob.total_len());

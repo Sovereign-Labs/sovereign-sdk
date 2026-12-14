@@ -162,7 +162,7 @@ struct BlobWithSenderWire<'a> {
     /// Share-index range within the namespace. Left as `usize` — unlike [`Self::total_len`],
     /// which is explicitly `u64`-encoded against guest truncation — because it is bounded by
     /// the DA block's share count (orders of magnitude below `u32::MAX`) and is consumed only
-    /// when building proofs on the host (`verifier::proofs`); the 32-bit guest verifier never
+    /// when building proofs on the host (`da_service::get_extraction_proof`); the 32-bit guest verifier never
     /// reads it, so it carries no truncation risk.
     range_in_namespace: Cow<'a, Range<usize>>,
     sender: Cow<'a, CelestiaAddress>,
@@ -465,32 +465,40 @@ impl NamespaceRelevantData {
     #[cfg(feature = "native")]
     pub(crate) fn get_blobs_with_sender(&self) -> Vec<BlobWithSender> {
         let mut output = Vec::new();
-        let ns_iterator = crate::shares::NamespaceDataIterator::new(&self.data);
 
-        for share_seq in ns_iterator {
-            #[cfg(debug_assertions)]
-            {
-                share_seq.check_consistency();
-            }
-            if share_seq.shares[0]
-                .info_byte()
-                .expect("blob must contain a data share")
-                .version()
-                != SUPPORTED_SHARE_VERSION
+        for sequence in self.data.sequences() {
+            let sequence = match sequence {
+                Ok(sequence) => sequence,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        namespace = ?self.namespace,
+                        "Skipping malformed or unsupported share sequence"
+                    );
+                    continue;
+                }
+            };
+            if sequence.is_padding()
+                || sequence.shares[0]
+                    .info_byte()
+                    .expect("blob must contain a data share")
+                    .version()
+                    != SUPPORTED_SHARE_VERSION
             {
                 continue;
             }
+            let shares = sequence
+                .shares
+                .iter()
+                .map(|&share| share.clone())
+                .collect::<Vec<_>>();
             // Commitment
-            let commitment =
-                celestia_types::Commitment::from_shares(self.namespace, &share_seq.shares)
-                    .expect("blob must be valid");
+            let commitment = celestia_types::Commitment::from_shares(self.namespace, &shares)
+                .expect("blob must be valid");
             let hash = HexHash::new(*commitment.hash());
 
-            let range_in_namespace = share_seq.range_in_ns.clone();
-            let Ok(blob) = crate::shares::Blob::try_from(share_seq) else {
-                tracing::warn!("Failed to create blob from share sequence. Only can happen if support for share version above 1 is not added yet.");
-                continue;
-            };
+            let range_in_namespace = sequence.range;
+            let blob = crate::shares::Blob(shares);
             let Some(sender) = blob.signer() else {
                 tracing::debug!("Blob without a signer, happens if blob is version 0");
                 continue;
@@ -572,46 +580,6 @@ impl FilteredCelestiaBlock {
             header,
             rollup_batch_data,
             rollup_proof_data,
-        })
-    }
-}
-
-/// Proof of namespace end boundary in the last relevant row.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct NamespaceBoundaryProof {
-    /// Namespace proof for the boundary.
-    /// For presence proofs this is narrowed to the last namespace share.
-    /// For absence proofs this proves namespace absence in that row.
-    pub last_share_proof: celestia_types::nmt::NamespaceProof,
-    /// The last namespace share when `last_share_proof` is of presence; `None` for absence proofs.
-    pub last_share: Option<celestia_types::Share>,
-}
-
-#[cfg(feature = "native")]
-impl NamespaceBoundaryProof {
-    pub(crate) fn from_namespace_data(namespace_data: &NamespaceRelevantData) -> Option<Self> {
-        let last_row = namespace_data.data.rows().last()?;
-        if last_row.shares.is_empty() && last_row.proof.is_of_presence() {
-            panic!("Incorrect namespace data: last row proof is of presence, but no shares");
-        } else if last_row.shares.is_empty() && last_row.proof.is_of_absence() {
-            return Some(Self {
-                last_share_proof: last_row.proof.clone(),
-                last_share: None,
-            });
-        }
-        let all_before_last = &last_row.shares[..last_row.shares.len().saturating_sub(1)];
-        let last_share = last_row
-            .shares
-            .last()
-            .expect("Incorrect namespace data: missing shares from last row")
-            .clone();
-        let last_share_proof = last_row
-            .proof
-            .narrow_range(all_before_last, &[], *namespace_data.namespace)
-            .expect("Incorrect namespace data: cannot narrow range proof last share");
-        Some(Self {
-            last_share_proof: last_share_proof.into(),
-            last_share: Some(last_share),
         })
     }
 }

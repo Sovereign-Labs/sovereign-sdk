@@ -1,3 +1,9 @@
+# 2026-12-14
+- #PR_NUMBER **Breaking Change** Celestia adapter: namespace completeness and blob inclusion are now verified with `NamespaceReadProof` from `celestia-types` instead of the adapter's own verifier. `CelestiaSpec::InclusionMultiProof` is `NamespaceReadProof` and `CelestiaSpec::CompletenessProof` is `()`.
+  * The witness format changes: state transition infos stored by an older binary and not yet proven or attested can't be read after the upgrade, and zkVM guests have to be rebuilt.
+  * `BlobProof`, `RangeProof`, `NamespaceBoundaryProof`, `IncompleteNamespaceError`, `RowProofError` and `ProofError` are removed. Proof errors are reported as `NamespaceValidationError::InvalidNamespaceProof`.
+  * A blob of a share version above 2 in a rollup namespace now fails proof generation and verification, it was skipped before.
+
 # 2026-11-12
 - #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
 - #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 

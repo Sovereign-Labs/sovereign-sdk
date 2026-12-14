@@ -2,15 +2,17 @@
 
 sp1_zkvm::entrypoint!(main);
 
-use sov_celestia_adapter::types::{BlobWithSender, FilteredCelestiaBlock, NamespaceBoundaryProof};
+use sov_celestia_adapter::types::{BlobWithSender, FilteredCelestiaBlock};
 use sov_celestia_adapter::types::Namespace;
-use sov_celestia_adapter::verifier::proofs::BlobProof;
-use sov_celestia_adapter::verifier::{CelestiaVerifier, RollupParams};
+use sov_celestia_adapter::verifier::{CelestiaSpec, CelestiaVerifier, RollupParams};
 use sov_rollup_interface::da::{
-    BlobReaderTrait, BlockHeaderTrait, DaVerifier, RelevantBlobs, RelevantProofs,
+    BlobReaderTrait, BlockHeaderTrait, DaSpec, DaVerifier, RelevantBlobs, RelevantProofs,
 };
 
-type CelestiaRelevantProofs = RelevantProofs<Vec<BlobProof>, Option<NamespaceBoundaryProof>>;
+type CelestiaRelevantProofs = RelevantProofs<
+    <CelestiaSpec as DaSpec>::InclusionMultiProof,
+    <CelestiaSpec as DaSpec>::CompletenessProof,
+>;
 type CelestiaGuestOutput = ([u8; 32], u64, u64, u64, u64, u64);
 
 pub fn main() {
