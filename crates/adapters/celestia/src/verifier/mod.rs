@@ -53,6 +53,8 @@ impl DaSpec for CelestiaSpec {
 
     type InclusionMultiProof = NamespaceReadProof;
 
+    // Nothing is left to prove separately: verification of `NamespaceReadProof` fails
+    // unless it covers the namespace from its first share to the last one without gaps.
     type CompletenessProof = ();
 
     type ChainParams = RollupParams;

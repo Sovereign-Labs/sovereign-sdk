@@ -1897,6 +1897,78 @@ fn verification_fails_if_there_is_more_blobs_than_proofs() {
     assert!(error.contains("UnexpectedBlobs"), "Actual error: {error}");
 }
 
+/// A prover hiding a sequence removes its proof and, if it is a supported blob, the blob too.
+/// Whichever sequence is hidden, the proof doesn't cover the whole namespace anymore.
+#[test]
+fn verification_fails_if_any_sequence_is_hidden() {
+    let fixtures = [
+        (
+            with_several_small_rollup_batches::filtered_block(),
+            with_several_small_rollup_batches::ROLLUP_PARAMS,
+        ),
+        (
+            with_mixed_v0_and_v1_multi_v1_parity_boundary::filtered_block(),
+            with_mixed_v0_and_v1_multi_v1_parity_boundary::ROLLUP_PARAMS,
+        ),
+    ];
+
+    for (block, rollup_params) in fixtures {
+        let verifier = CelestiaVerifier::new(rollup_params);
+
+        for read_all in [false, true] {
+            let mut relevant_blobs = extract_relevant_blobs(&block);
+            if read_all {
+                for blob in relevant_blobs.batch_blobs.iter_mut() {
+                    let total_len = blob.total_len();
+                    blob.advance(total_len);
+                }
+            }
+            let relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
+
+            // Position of the blob of each sequence, for those which are supported blobs.
+            let mut supported_blobs = 0;
+            let blob_positions = relevant_proofs
+                .batch
+                .inclusion_proof
+                .verify(block.rollup_batch_data.namespace, &block.header.dah)
+                .unwrap()
+                .iter()
+                .map(|sequence| {
+                    let is_supported = !sequence.is_padding() && sequence.share_version() == 1;
+                    is_supported.then(|| {
+                        supported_blobs += 1;
+                        supported_blobs - 1
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(supported_blobs, relevant_blobs.batch_blobs.len());
+            assert!(
+                blob_positions.len() > 2,
+                "fixture must have first, middle and last sequences"
+            );
+
+            for (hidden, blob_position) in blob_positions.into_iter().enumerate() {
+                let mut blobs = RelevantBlobs {
+                    batch_blobs: relevant_blobs.batch_blobs.clone(),
+                    proof_blobs: relevant_blobs.proof_blobs.clone(),
+                };
+                if let Some(blob_position) = blob_position {
+                    blobs.batch_blobs.remove(blob_position);
+                }
+                let mut proofs = relevant_proofs.clone();
+                tamper_with_proof(&mut proofs.batch.inclusion_proof, |proof| {
+                    proof_sequences(proof).remove(hidden);
+                });
+
+                let error = verifier
+                    .verify_relevant_tx_list(&block.header, &blobs, proofs)
+                    .unwrap_err();
+                assert_invalid_batch_namespace_proof(error);
+            }
+        }
+    }
+}
+
 #[test]
 fn verification_fails_if_proof_of_namespace_end_is_removed() {
     let block = with_parity_boundary_followed_by_namespace::filtered_block();

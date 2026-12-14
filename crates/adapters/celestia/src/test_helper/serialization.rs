@@ -79,15 +79,7 @@ fn compare_ext_proof(expected: &CelestiaRelevantProofs, deserialized: &CelestiaR
         deserialized.proof.inclusion_proof
     );
     assert_eq!(
-        expected.proof.completeness_proof,
-        deserialized.proof.completeness_proof
-    );
-    assert_eq!(
         expected.batch.inclusion_proof,
         deserialized.batch.inclusion_proof
-    );
-    assert_eq!(
-        expected.batch.completeness_proof,
-        deserialized.batch.completeness_proof
     );
 }
