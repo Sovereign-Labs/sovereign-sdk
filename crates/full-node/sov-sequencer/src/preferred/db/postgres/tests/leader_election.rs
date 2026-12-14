@@ -110,7 +110,7 @@ async fn test_nodes_table_notifications() {
 
     let node_id = "node_1";
 
-    let db = DB::new(&postgres, String::from(node_id), ConfiguredNodeRole::Leader).await;
+    let mut db = DB::new(&postgres, String::from(node_id), ConfiguredNodeRole::Leader).await;
     let expected_addr = &db.node_address;
 
     let mut listener = sqlx::postgres::PgListener::connect_with(&db.backend.pool)
@@ -131,7 +131,13 @@ async fn test_nodes_table_notifications() {
     let parts: Vec<&str> = notification.payload().split(',').collect();
     assert_eq!(parts, vec![node_id, expected_addr, "INSERT"]);
 
-    // Test UPDATE notification via heartbeat
+    // A heartbeat updates both tables but must be silent on both channels.
+    // The next notification must be the address change, even with a heartbeat in between.
+    listener.listen("leader_changes").await.unwrap();
+    db.maybe_update_leader().await.unwrap();
+
+    let new_addr = "127.0.0.1:9001";
+    db.backend.node_address = new_addr.to_string();
     db.maybe_update_leader().await.unwrap();
 
     let notification = tokio::time::timeout(Duration::from_secs(5), listener.recv())
@@ -141,7 +147,19 @@ async fn test_nodes_table_notifications() {
 
     assert_eq!(notification.channel(), "nodes_changes");
     let parts: Vec<&str> = notification.payload().split(',').collect();
-    assert_eq!(parts, vec![node_id, expected_addr, "UPDATE"]);
+    assert_eq!(parts, vec![node_id, new_addr, "UPDATE"]);
+
+    sqlx::query("UPDATE sequencer_leader SET node_id = 'node_2'")
+        .execute(&db.backend.pool)
+        .await
+        .unwrap();
+
+    let notification = tokio::time::timeout(Duration::from_secs(5), listener.recv())
+        .await
+        .expect("Timed out waiting for leader change")
+        .unwrap();
+    assert_eq!(notification.channel(), "leader_changes");
+    assert!(notification.payload().starts_with("node_2,"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
