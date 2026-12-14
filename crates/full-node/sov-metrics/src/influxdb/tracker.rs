@@ -317,6 +317,9 @@ pub struct SlotProcessingMetrics {
 
     /// Execution context.
     pub execution_context: &'static str,
+
+    /// Gas used during slot processing, expressed in gas units
+    pub gas_used: Vec<u64>,
 }
 
 /// Metrics related to processing of a single slot.
@@ -645,6 +648,13 @@ impl Metric for SlotProcessingMetrics {
             self.visible_slot_number,
             self.da_height,
         )?;
+        if self.gas_used.len() >= 2 {
+            write!(
+                buffer,
+                ",gas_used_compute={},gas_used_mem={}",
+                self.gas_used[0], self.gas_used[1],
+            )?;
+        }
         Ok(())
     }
 

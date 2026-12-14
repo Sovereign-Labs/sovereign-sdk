@@ -583,6 +583,7 @@ where
                         da_height: slot_header.height(),
                         execution_context: execution_context.str(),
                         visible_slot_number: visible_slot_number.get(),
+                        gas_used: total_gas.as_ref().to_vec(),
                     });
                 });
                 (state_root, witness, change_set)
