@@ -222,7 +222,6 @@ are rules of thumb, not hard limits.
 | `sov_rollup_preferred_sequencer_executor_event_sending` | timer | `sov-sequencer/src/metrics.rs` | Send-side blocking for executor events. `blocked_for_us` non-zero = executor is backpressuring the sequencer. |
 | `sov_rollup_nonce_buffer_main_queue_blocked` | timer | `sov-sequencer/src/metrics.rs` | **Only emitted when send blocked** (`blocked_for_us > 0`); presence of this metric = main queue capacity pressure. |
 | `sov_rollup_nonce_buffer_main_queue_depth` | gauge | `sov-sequencer/src/metrics.rs` | Instantaneous main queue depth. Compare against configured capacity to spot near-full saturation. |
-| `sov_rollup_nonce_buffer_timeout_queue` | timer + gauge | `sov-sequencer/src/metrics.rs` | Timeout queue activity (txs parked waiting for their nonce to become current). Deep queue = out-of-order nonces from clients. |
 | `sov_rollup_sequence_number_delta` | gauge | `sov-sequencer/src/metrics.rs` | Gap between expected and observed sequence numbers. Non-zero briefly is normal during rebase; sustained non-zero = desync. |
 
 ### Blob sender

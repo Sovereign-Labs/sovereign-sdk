@@ -1,34 +1,33 @@
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{btree_map, hash_map, BTreeMap, HashMap};
+use std::fmt::Debug;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use sov_modules_api::prelude::UnwrapInfallible;
 use sov_modules_api::rest::ApiState;
 use sov_modules_api::{
     FullyBakedTx, Gas, Runtime, SkippedTxContents, Spec, TransactionReceipt, TxProcessingError,
 };
-use sov_rollup_interface::{crypto::CredentialId, TxHash};
-use sov_shutdown::{BackgroundHandle, FutureOrShutdownOutput, PrimaryShutdownController};
-use std::cmp::Ordering as CmpOrdering;
-use std::collections::btree_map;
-use std::collections::hash_map;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::fmt::Debug;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use sov_rollup_interface::crypto::CredentialId;
+use sov_rollup_interface::TxHash;
+use sov_shutdown::{BackgroundHandle, PrimaryShutdownController};
 use tokio::sync::{broadcast, mpsc, oneshot};
-
-use crate::common::{AcceptedTx, ForcedTxBatchNotification};
-use crate::metrics::{
-    MetricBatcher, NonceBufferMainQueueBlockedMetric, NonceBufferMainQueueDepthMetric,
-    NonceBufferTimeoutQueueMetric,
-};
-use crate::preferred::rate_limiter::IpAndCredentialId;
+use tokio::time::{Instant, Sleep};
 
 use super::block_executor::RollupBlockExecutorError;
 use super::sync_sequencer_state::{
     AcceptTxError, DoNewTxError, SequencerStateUpdator, SequencerStateUpdatorError,
 };
 use super::Confirmation;
+use crate::common::{AcceptedTx, ForcedTxBatchNotification};
+use crate::metrics::{
+    MetricBatcher, NonceBufferMainQueueBlockedMetric, NonceBufferMainQueueDepthMetric,
+};
+use crate::preferred::rate_limiter::IpAndCredentialId;
 
 // At 20_000, we should be able to cover 2s at 10k TPS if they're all out of order nonce
 // submissions.
@@ -80,15 +79,6 @@ pub(crate) type TransactionExecutorResult<S, Rt> =
 pub(crate) type TransactionReceiverResult<S, Rt> =
     Result<TransactionExecutorResult<S, Rt>, SequencerStateUpdatorError>;
 
-/// Request to schedule a timeout for a queued transaction.
-/// Sent from the main nonce buffer task to the dedicated timeout queue task.
-struct TimeoutRequest {
-    credential_id: CredentialId,
-    tx_nonce: u64,
-    tx_hash: TxHash,
-    queued_at: Instant,
-}
-
 struct QueuedTx<S: Spec, Rt: Runtime<S>> {
     pub baked_tx: FullyBakedTx,
     pub tx_hash: TxHash,
@@ -96,6 +86,7 @@ struct QueuedTx<S: Spec, Rt: Runtime<S>> {
     pub original_tx_queue_id: u64,
     pub nonce_when_queued: u64,
     pub queued_at: Instant,
+    deadline_id: u64,
     pub result_sender: oneshot::Sender<TransactionReceiverResult<S, Rt>>,
 }
 
@@ -120,8 +111,10 @@ impl NonPersistedTxs {
             .map(|n| n.checked_add(1).expect("Overflow adding 1 to user nonce"))
     }
 
-    /// If this is Some(), this nonce can be used as the starting point for pre-requisite checks.
-    /// I.e. if the queue contains contiguous transactions following this nonce up to some nonce N,
+    /// Returns the expected nonce accounting for in-flight execution. This is used for reporting and cleanup.
+    /// Note that this method never extends the deadline of any buffered transactions.
+    ///
+    /// If the queue contains contiguous transactions following this nonce up to some nonce N,
     /// then transactions up to N should not be evicted on timeout.
     fn user_nonce_to_use_as_prerequisite_start(&self) -> Option<u64> {
         match self.has_in_flight {
@@ -247,69 +240,6 @@ enum NonceBufferInput<S: Spec, Rt: Runtime<S>> {
         credential_id: CredentialId,
         tx_nonce: u64,
     },
-    // Tx has been waiting in the queue until the timeout has hit. If the pre-requisite nonces have
-    // not been queued yet, it may get evicted now.
-    TxTimedOut {
-        credential_id: CredentialId,
-        tx_nonce: u64,
-        tx_hash: TxHash,
-    },
-}
-
-/// Time out transactions using an mpsc channel as a FIFO queue.
-struct TimeoutQueueTask<S: Spec, Rt: Runtime<S>> {
-    /// Receives timeout requests from the main nonce buffer task.
-    input: mpsc::Receiver<TimeoutRequest>,
-    /// Sends TxTimedOut notifications back to the main nonce buffer task.
-    output: mpsc::Sender<NonceBufferInput<S, Rt>>,
-    /// The timeout duration for all transactions.
-    timeout_duration: Duration,
-    /// Shutdown notification.
-    primary_shutdown: PrimaryShutdownController,
-}
-
-impl<S: Spec, Rt: Runtime<S>> TimeoutQueueTask<S, Rt> {
-    async fn run(mut self) {
-        loop {
-            let req = match self
-                .primary_shutdown
-                .future_or_shutdown(self.input.recv())
-                .await
-            {
-                FutureOrShutdownOutput::Shutdown | FutureOrShutdownOutput::Output(None) => return,
-                FutureOrShutdownOutput::Output(Some(req)) => req,
-            };
-            let elapsed = req.queued_at.elapsed();
-            let remaining = self.timeout_duration.saturating_sub(elapsed);
-
-            // Sleep until timeout is due
-            if !remaining.is_zero() {
-                match self
-                    .primary_shutdown
-                    .future_or_shutdown(tokio::time::sleep(remaining))
-                    .await
-                {
-                    FutureOrShutdownOutput::Shutdown => return,
-                    FutureOrShutdownOutput::Output(()) => {}
-                }
-            }
-
-            // Send timeout notification to main task
-            // If the channel is closed (main task shut down), exit the loop
-            if self
-                .output
-                .send(NonceBufferInput::TxTimedOut {
-                    credential_id: req.credential_id,
-                    tx_nonce: req.tx_nonce,
-                    tx_hash: req.tx_hash,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    }
 }
 
 /// This trait encodes the functionality that the buffer task needs for handling submission of
@@ -396,9 +326,11 @@ pub struct NonceBufferTask<E: TxExecutionBackend<S, Rt>, S: Spec, Rt: Runtime<S>
     input_sender: NonceBufferInputSender<E, S, Rt>,
     execution_backend: E,
     maximum_future_nonce_delta: u64,
-    timeout_sender: mpsc::Sender<TimeoutRequest>,
-    /// Batches metrics for the timeout queue (sender side, combined blocked time + depth).
-    timeout_metrics_batcher: MetricBatcher<NonceBufferTimeoutQueueMetric>,
+    // All timeouts have the same duration, so enqueue IDs are in deadline order.
+    // Cancel by ID on removal, even if the same hash is immediately resubmitted.
+    deadlines: BTreeMap<u64, (Instant, CredentialId, u64)>,
+    next_deadline_id: u64,
+    timeout: Duration,
     /// Batches metrics for main queue depth (receiver side, only depth - block time is tracked by sender).
     main_queue_depth_batcher: MetricBatcher<NonceBufferMainQueueDepthMetric>,
 }
@@ -426,46 +358,6 @@ fn determine_action(tx_nonce: u64, user_nonce: u64, maximum_future_nonce_delta: 
 impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: Runtime<S>>
     NonceBufferTask<E, S, Rt>
 {
-    /// Schedule a timeout for a queued transaction.
-    /// Sends to the timeout queue with metrics tracking.
-    async fn schedule_timeout(
-        &mut self,
-        credential_id: CredentialId,
-        tx_nonce: u64,
-        tx_hash: TxHash,
-    ) {
-        let request = TimeoutRequest {
-            credential_id,
-            tx_nonce,
-            tx_hash,
-            queued_at: Instant::now(),
-        };
-
-        match send_and_measure_block_time(
-            &self.timeout_sender,
-            request,
-            "Nonce buffer timeout queue",
-        )
-        .await
-        {
-            Ok(blocked_for_us) => {
-                self.timeout_metrics_batcher
-                    .push(NonceBufferTimeoutQueueMetric {
-                        blocked_for_us,
-                        queue_depth: queue_depth(&self.timeout_sender),
-                    });
-            }
-            Err(_) => {
-                // Flush metrics on shutdown since we might not get another chance
-                self.timeout_metrics_batcher.flush();
-                tracing::warn!(
-                    "Nonce buffer timeout channel closed while scheduling timeout. \
-                     Shutdown likely in progress. tx_hash={tx_hash}"
-                );
-            }
-        }
-    }
-
     fn drain_and_reject_all_txs(
         &mut self,
         reject_error: impl Fn() -> TransactionReceiverResult<S, Rt>,
@@ -482,11 +374,6 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                 } => {
                     let _ = result_sender.send(tx_result);
                 }
-                NonceBufferInput::TxTimedOut {
-                    credential_id,
-                    tx_nonce,
-                    tx_hash,
-                } => self.handle_tx_timed_out(credential_id, tx_nonce, tx_hash),
                 NonceBufferInput::TxPersisted { .. } => (),
             }
         }
@@ -498,55 +385,86 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
             }
         }
 
+        self.deadlines.clear();
         // Flush metrics since we might not get another chance to report them.
-        self.timeout_metrics_batcher.flush();
         self.main_queue_depth_batcher.flush();
     }
 
-    fn handle_tx_timed_out(&mut self, credential_id: CredentialId, tx_nonce: u64, tx_hash: TxHash) {
-        let queue = self.buffers.entry(credential_id).or_default();
-        let user_nonce_for_prerequisites = queue
+    fn expire_first(&mut self) {
+        let Some((id, (_, credential_id, nonce))) = self.deadlines.pop_first() else {
+            return;
+        };
+        let context = (credential_id, nonce, id);
+        // Safety: We only remove account queues when they're empty. If there was a deadline referencing a credential,
+        // then its queue isn't empty. In other words, this is an accounting bug between `deadlines` and `buffers`.
+        let queue = self
+            .buffers
+            .get_mut(&credential_id)
+            .ok_or(context)
+            .expect("Missing account queue for (credential, nonce, deadline ID)");
+        // Safety: Replacing, releasing or evicting a transaction cancels its deadline. If a deadline
+        // references a nonce that isn't currently in the queue, that's a bug.
+        let tx = queue
+            .txs
+            .remove(&nonce)
+            .ok_or(context)
+            .expect("Missing queued transaction for (credential, nonce, deadline ID)");
+        // Even a contiguous sequence expires if execution hasn't released this tx yet.
+        let expected = queue
             .non_persisted
             .user_nonce_to_use_as_prerequisite_start()
             .unwrap_or_else(|| {
                 self.execution_backend
                     .get_current_nonce_for_user(&credential_id)
             });
-        // Pre-requisite checks have been disabled to simplify.
-        // See the comments in the methods on NonPersisted for extra improvements on
-        // transactions with identical nonces that will make pre-requisite checks work
-        // reliably; additionally a time bound on execution would be needed (e.g. retry
-        // limit).
-        //
-        // if queue.has_contiguity_between(user_nonce_for_prerequisites, tx_nonce) {
-        //     self.schedule_timeout(credential_id, tx_nonce, tx_hash);
-        // }
-        match queue.txs.entry(tx_nonce) {
-            // If the hash doesn't match, it means the tx has been replaced. The
-            // `result_sender` is for the new tx and we shouldn't notify it.
-            btree_map::Entry::Occupied(entry) if entry.get().tx_hash == tx_hash => {
-                let tx = entry.remove();
-                let _ = tx.result_sender.send(err_invalid_nonce::<S, Rt>(
-                    tx_hash,
-                    tx_nonce,
-                    user_nonce_for_prerequisites,
-                    tx.nonce_when_queued,
-                    tx.queued_at,
-                    credential_id,
-                    InvalidNonceReason::Timeout,
-                ));
-            }
-            _ => (),
+        // A mismatched ID means we would reject a different submission. This indicates a nonce accounting bug.
+        assert_eq!(
+            tx.deadline_id,
+            id,
+            "Stale nonce deadline {id} for credential {credential_id}, nonce {nonce}. \
+             Queued tx {} from {} has deadline ID {}, expected nonce at enqueue {}, \
+             expected nonce now {expected}, executor queue ID {}. This is a bug, please report it.",
+            tx.tx_hash,
+            tx.ip_addr_and_credential.address,
+            tx.deadline_id,
+            tx.nonce_when_queued,
+            tx.original_tx_queue_id,
+        );
+        let _ = tx.result_sender.send(err_invalid_nonce::<S, Rt>(
+            tx.tx_hash,
+            nonce,
+            expected,
+            tx.nonce_when_queued,
+            tx.queued_at,
+            credential_id,
+            InvalidNonceReason::Timeout,
+        ));
+    }
+
+    // Polled only when the input queue is idle. If a transaction left the queue,
+    // reuse its earlier wakeup and let the main loop recheck which deadlines are due.
+    async fn wait_for_deadline(mut timer: Pin<&mut Sleep>, next: Option<Instant>) {
+        let Some(deadline) = next else {
+            return std::future::pending().await;
+        };
+        if timer.is_elapsed() || timer.deadline() > deadline {
+            timer.as_mut().reset(deadline);
         }
+        timer.await;
     }
 
     async fn run(&mut self, primary_shutdown: &PrimaryShutdownController) {
         let mut input_closed = false;
         let mut wipe_closed = false;
+        let timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(timer);
         loop {
             if input_closed && wipe_closed {
                 return;
             }
+            let next = self.deadlines.first_key_value().map(|(_, entry)| entry.0);
+            // Prioritize due transactions even when input is continuously ready.
+            let due = next.is_some_and(|deadline| deadline <= Instant::now());
             tokio::select! {
                 // If shutdown and another branch are both ready, prioritize shutdown so queued
                 // messages are drained with shutdown semantics deterministically.
@@ -556,7 +474,9 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                     self.drain_and_reject_all_txs(shutdown_reject_error::<S, Rt>);
                     return;
                 }
-                input = self.buffer_input.recv(), if !input_closed => {
+                _ = std::future::ready(()), if due => self.expire_first(),
+                // Apply backpressure at capacity while still servicing shutdown, wipes and timers.
+                input = self.buffer_input.recv(), if !input_closed && self.deadlines.len() < MAX_BUFFERED_TXS => {
                     match input {
                         Some(input) => {
                             // Track main queue depth on receive side with batching
@@ -607,6 +527,7 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                                     continue;
                                                 } else {
                                                     let old_tx = old_entry.remove();
+                                                    self.deadlines.remove(&old_tx.deadline_id);
                                                     let _ = old_tx.result_sender.send(err_invalid_nonce::<S, Rt>(
                                                         old_tx.tx_hash,
                                                         tx_nonce,
@@ -618,6 +539,17 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                                     ));
                                                 }
                                             }
+                                            let queued_at = Instant::now();
+                                            let deadline_id = self.next_deadline_id;
+                                            // Safety: Even at a billion enqueues per second, exhausting
+                                            // u64 takes over 500 years.
+                                            self.next_deadline_id = deadline_id
+                                                .checked_add(1)
+                                                .expect("nonce deadline ID exhausted");
+                                            self.deadlines.insert(
+                                                deadline_id,
+                                                (queued_at + self.timeout, ip_addr_and_credential.credential_id, tx_nonce),
+                                            );
                                             queue.txs.insert(
                                                 tx_nonce,
                                                 QueuedTx {
@@ -626,16 +558,11 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                                     ip_addr_and_credential,
                                                     original_tx_queue_id,
                                                     nonce_when_queued: user_nonce,
-                                                    queued_at: Instant::now(),
+                                                    queued_at,
+                                                    deadline_id,
                                                     result_sender,
                                                 },
                                             );
-                                            self.schedule_timeout(
-                                                ip_addr_and_credential.credential_id,
-                                                tx_nonce,
-                                                tx_hash,
-                                            )
-                                            .await;
                                         }
                                         Action::Execute => {
                                             // The executor queue ID is incremented whenever the sequencer has
@@ -744,7 +671,7 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                                 // This should not normally happen either, but we handle it to avoid a deadlock
                                                 // if it does happen for any reason.
                                                 let msg = format!("The nonce buffer task evicted a stale transaction for user {} with nonce {}; the user's current nonce is believed to be {user_nonce}. Stale transactions should not exist in the nonce buffer. The user will see an EvictedBeforeExecution error.", credential_id, head_entry.key());
-                                                head_entry.remove();
+                                                self.deadlines.remove(&head_entry.remove().deadline_id);
                                                 tracing::error!(msg);
                                                 debug_assert!(false, "{msg}");
                                                 continue;
@@ -757,6 +684,7 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                                 // First transaction is the next expected nonce. Pop it and send
                                                 // as a NewTx.
                                                 let tx = head_entry.remove();
+                                                self.deadlines.remove(&tx.deadline_id);
                                                 queue.non_persisted.mark_inflight(user_nonce);
                                                 let _ = self
                                                     .input_sender
@@ -790,11 +718,6 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                         entry.remove();
                                     }
                                 }
-                                NonceBufferInput::TxTimedOut {
-                                    credential_id,
-                                    tx_nonce,
-                                    tx_hash,
-                                } => self.handle_tx_timed_out(credential_id, tx_nonce, tx_hash),
                             }
                         }
                         None => {
@@ -802,6 +725,7 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                         }
                     }
                 }
+                _ = Self::wait_for_deadline(timer.as_mut(), next) => continue,
                 forced_tx_batch = self.forced_tx_batch_receiver.recv(), if !wipe_closed => {
                     match forced_tx_batch {
                         Ok(notification) => {
@@ -833,15 +757,6 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
         primary_shutdown: PrimaryShutdownController,
     ) -> (BackgroundHandle<()>, NonceBufferInputSender<E, S, Rt>) {
         let (buffer_sender_channel, buffer_input) = mpsc::channel(MAX_BUFFER_INPUT_QUEUE);
-        let (timeout_sender, timeout_receiver) = mpsc::channel(MAX_BUFFERED_TXS);
-
-        let timeout_task = TimeoutQueueTask {
-            input: timeout_receiver,
-            output: buffer_sender_channel.clone(),
-            timeout_duration: Duration::from_millis(future_nonce_transaction_timeout_millis),
-            primary_shutdown: primary_shutdown.clone(),
-        };
-
         let input_sender = NonceBufferInputSender {
             buffer_sender_channel,
             execution_backend: execution_backend.clone(),
@@ -855,16 +770,14 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
             input_sender: input_sender.clone(),
             execution_backend,
             maximum_future_nonce_delta,
-            timeout_sender,
-            timeout_metrics_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
+            deadlines: BTreeMap::new(),
+            next_deadline_id: 0,
+            timeout: Duration::from_millis(future_nonce_transaction_timeout_millis),
             main_queue_depth_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
         };
 
         let handle = BackgroundHandle::spawn("nonce-buffer", async move {
-            tokio::select! {
-                _ = main_task.run(&primary_shutdown) => {}
-                _ = timeout_task.run() => {}
-            }
+            main_task.run(&primary_shutdown).await;
         });
         (handle, input_sender)
     }
@@ -964,8 +877,7 @@ impl<E: TxExecutionBackend<S, Rt> + Send + 'static, S: Spec, Rt: Runtime<S>>
 enum InvalidNonceReason {
     /// Nonce is in the past or beyond the queue limit. Tx rejected immediately when received.
     Invalid,
-    /// Tx was queued but the timeout was reached before pre-requisites were all received, so tx
-    /// was evicted from the queue.
+    /// The deadline passed while the transaction was still queued.
     Timeout,
     /// Tx was queued but executor oneshot was dropped. This happens on sequencer shutdown OR if
     /// the queue enters an inconsistent state and internally evicts stale transactions (which
@@ -984,7 +896,7 @@ fn err_invalid_nonce<S: Spec, Rt: Runtime<S>>(
     tx_nonce: u64,
     expected_nonce: u64,
     nonce_when_queued: u64,
-    instant_queued: std::time::Instant,
+    instant_queued: Instant,
     credential_id: CredentialId,
     queue_rejection_reason: InvalidNonceReason,
 ) -> TransactionReceiverResult<S, Rt> {
@@ -1045,18 +957,20 @@ fn is_notready_error<S: Spec, Rt: Runtime<S>>(result: &TransactionReceiverResult
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::preferred::{DoNewTxError, RollupBlockExecutorError};
-    use crate::SequencerNotReadyDetails;
-    use sov_modules_api::{SkippedTxContents, TransactionReceipt, TxProcessingError};
-    use sov_test_utils::runtime::TestOptimisticRuntime;
-    use sov_test_utils::TestSpec;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
+
+    use sov_modules_api::{SkippedTxContents, TransactionReceipt, TxProcessingError};
+    use sov_test_utils::runtime::TestOptimisticRuntime;
+    use sov_test_utils::TestSpec;
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::preferred::{DoNewTxError, RollupBlockExecutorError};
+    use crate::SequencerNotReadyDetails;
 
     type TestRuntime = TestOptimisticRuntime<TestSpec>;
 
@@ -1087,6 +1001,7 @@ mod tests {
             },
             nonce_when_queued: 0,
             queued_at: Instant::now(),
+            deadline_id: 0,
             original_tx_queue_id: 0,
             result_sender: sender,
         }
@@ -1442,7 +1357,6 @@ mod tests {
 
     fn build_task_with_channels(backend: MockTxExecutionBackend) -> DrainTaskParts {
         let (buffer_sender_channel, buffer_input) = mpsc::channel(MAX_BUFFER_INPUT_QUEUE);
-        let (timeout_sender, _timeout_receiver) = mpsc::channel(MAX_BUFFERED_TXS);
         let primary_shutdown = PrimaryShutdownController::new();
         let (_forced_tx_batch_notifier, forced_tx_batch_receiver) = broadcast::channel(1);
         let input_sender = NonceBufferInputSender {
@@ -1457,8 +1371,9 @@ mod tests {
             input_sender,
             execution_backend: backend,
             maximum_future_nonce_delta: DEFAULT_TEST_MAX_QUEUE_SIZE,
-            timeout_sender,
-            timeout_metrics_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
+            deadlines: BTreeMap::new(),
+            next_deadline_id: 0,
+            timeout: Duration::from_millis(DEFAULT_TEST_QUEUE_TIMEOUT_MS),
             main_queue_depth_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
         };
         (task, buffer_sender_channel, primary_shutdown)
@@ -1502,27 +1417,6 @@ mod tests {
             .await
             .unwrap();
         result_receiver
-    }
-
-    fn insert_timed_out_tx(
-        task: &mut NonceBufferTask<MockTxExecutionBackend, TestSpec, TestRuntime>,
-        nonce: u8,
-        hash: [u8; 32],
-    ) -> (
-        oneshot::Receiver<TransactionReceiverResult<TestSpec, TestRuntime>>,
-        CredentialId,
-        TxHash,
-    ) {
-        let mut queued = create_mock_queued_tx_with_hash(nonce, hash);
-        let (result_sender, result_receiver) = oneshot::channel();
-        queued.result_sender = result_sender;
-        let credential_id = queued.ip_addr_and_credential.credential_id;
-        task.buffers
-            .entry(credential_id)
-            .or_default()
-            .txs
-            .insert(nonce.into(), queued);
-        (result_receiver, credential_id, TxHash::from(hash))
     }
 
     /// Spawns a transaction submission as a concurrent task.
@@ -2140,22 +2034,112 @@ mod tests {
         assert_eq!(backend.get_executed_nonces(), expected_nonces);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn resubmission_gets_a_fresh_deadline_but_duplicate_does_not() {
+        let (mut task, input, shutdown) = build_task_with_channels(MockTxExecutionBackend::new());
+        let first = push_new_tx_input(&input, 1, [1; 32]).await;
+        let second = push_new_tx_input(&input, 1, [2; 32]).await;
+        assert!(futures::poll!(Box::pin(task.run(&shutdown))).is_pending());
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let mut last = push_new_tx_input(&input, 1, [1; 32]).await;
+        assert!(futures::poll!(Box::pin(task.run(&shutdown))).is_pending());
+        assert_eq!(task.deadlines.len(), 1);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let duplicate = push_new_tx_input(&input, 1, [1; 32]).await;
+        let started = Instant::now();
+        let handle = tokio::spawn(async move { task.run(&shutdown).await });
+        assert_on_results(
+            vec![
+                first.await.unwrap(),
+                second.await.unwrap(),
+                duplicate.await.unwrap(),
+            ],
+            vec![
+                Outcome::Err(InvalidNonceReason::Replaced),
+                Outcome::Err(InvalidNonceReason::Replaced),
+                Outcome::Err(InvalidNonceReason::AlreadyQueued),
+            ],
+        )
+        .await;
+        assert!(last.try_recv().is_err());
+        assert_on_results(
+            vec![last.await.unwrap()],
+            vec![Outcome::Err(InvalidNonceReason::Timeout)],
+        )
+        .await;
+        // 50 ms remain on the resubmission. Allow for Tokio timer rounding.
+        assert!((50..=51).contains(&started.elapsed().as_millis()));
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_deadline_precedes_backlogged_replacements() {
+        let (mut task, input, shutdown) = build_task_with_channels(MockTxExecutionBackend::new());
+        let mut first = push_new_tx_input(&input, 1, [0; 32]).await;
+        assert!(futures::poll!(Box::pin(task.run(&shutdown))).is_pending());
+        for hash in 1..=200 {
+            drop(push_new_tx_input(&input, 1, [hash; 32]).await);
+        }
+        tokio::time::advance(Duration::from_millis(DEFAULT_TEST_QUEUE_TIMEOUT_MS + 1)).await;
+        assert!(futures::poll!(Box::pin(task.run(&shutdown))).is_pending());
+        assert_on_results(
+            vec![first.try_recv().unwrap()],
+            vec![Outcome::Err(InvalidNonceReason::Timeout)],
+        )
+        .await;
+        assert_eq!(task.deadlines.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_prerequisite_does_not_extend_equal_deadlines() {
+        let backend =
+            MockTxExecutionBackend::new().with_execution_delay(Duration::from_millis(200));
+        let (sender, shutdown) = test_buffer_task(&backend, Some(100));
+        let input = &sender.buffer_sender_channel;
+        let second = push_new_tx_input(input, 2, [2; 32]).await;
+        let first = push_new_tx_input(input, 1, [1; 32]).await;
+        let current = push_new_tx_input(input, 0, [0; 32]).await;
+        assert_on_results(
+            vec![
+                first.await.unwrap(),
+                second.await.unwrap(),
+                current.await.unwrap(),
+            ],
+            vec![
+                Outcome::Err(InvalidNonceReason::Timeout),
+                Outcome::Err(InvalidNonceReason::Timeout),
+                Outcome::Ok,
+            ],
+        )
+        .await;
+        shutdown.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gap_closure_cancels_deadline() {
+        let (mut task, input, shutdown) = build_task_with_channels(MockTxExecutionBackend::new());
+        let queued = push_new_tx_input(&input, 1, [1; 32]).await;
+        let current = push_new_tx_input(&input, 0, [0; 32]).await;
+        let mut run = Box::pin(task.run(&shutdown));
+        tokio::select! {
+            _ = &mut run => panic!("unexpected shutdown"),
+            _ = async {
+                assert_on_results(vec![current.await.unwrap(), queued.await.unwrap()], vec![Outcome::Ok; 2]).await;
+            } => {}
+        }
+        drop(run);
+        assert!(task.deadlines.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_shutdown_drains_pending_messages() {
         let backend = MockTxExecutionBackend::new();
         let (mut task, input_sender, primary_shutdown) = build_task_with_channels(backend);
 
+        let buffered = push_new_tx_input(&input_sender, 2, [9; 32]).await;
+        assert!(futures::poll!(Box::pin(task.run(&primary_shutdown))).is_pending());
+        assert_eq!(task.deadlines.len(), 1);
         let new_tx_receiver = push_new_tx_input(&input_sender, 1, [1; 32]).await;
-        let (timed_out_receiver, credential_id, timed_out_hash) =
-            insert_timed_out_tx(&mut task, 2, [9; 32]);
-        input_sender
-            .send(NonceBufferInput::TxTimedOut {
-                credential_id,
-                tx_nonce: 2,
-                tx_hash: timed_out_hash,
-            })
-            .await
-            .unwrap();
         let tx_result = Ok(Err(AcceptTxError::NotFullySynced(
             SequencerNotReadyDetails::Syncing {
                 target_da_height: 100,
@@ -2173,6 +2157,7 @@ mod tests {
             .await
             .unwrap();
         drop(input_sender);
+        tokio::time::advance(Duration::from_millis(DEFAULT_TEST_QUEUE_TIMEOUT_MS + 1)).await;
         primary_shutdown.shutdown();
 
         let run_handle = tokio::spawn(async move {
@@ -2181,36 +2166,29 @@ mod tests {
         run_handle.await.unwrap();
 
         let new_tx_result = new_tx_receiver.await.unwrap();
-        let timed_out_result = timed_out_receiver.await.unwrap();
+        let buffered_result = buffered.await.unwrap();
         let executed_result = executed_receiver.await.unwrap();
         assert_on_results(
-            vec![new_tx_result, timed_out_result, executed_result],
+            vec![new_tx_result, buffered_result, executed_result],
             vec![
                 Outcome::Shutdown,
-                Outcome::Err(InvalidNonceReason::Timeout),
+                Outcome::Shutdown,
                 Outcome::NotFullySynced,
             ],
         )
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_wipe_drains_pending_messages() {
         let backend = MockTxExecutionBackend::new().with_tx_queue_id(1);
         let (mut task, input_sender, primary_shutdown) = build_task_with_channels(backend);
 
+        let buffered = push_new_tx_input(&input_sender, 2, [7; 32]).await;
+        assert!(futures::poll!(Box::pin(task.run(&primary_shutdown))).is_pending());
+        assert_eq!(task.deadlines.len(), 1);
         let trigger_new_tx_receiver = push_new_tx_input(&input_sender, 0, [1; 32]).await;
         let queued_new_tx_receiver = push_new_tx_input(&input_sender, 1, [2; 32]).await;
-        let (timed_out_receiver, credential_id, timed_out_hash) =
-            insert_timed_out_tx(&mut task, 2, [7; 32]);
-        input_sender
-            .send(NonceBufferInput::TxTimedOut {
-                credential_id,
-                tx_nonce: 2,
-                tx_hash: timed_out_hash,
-            })
-            .await
-            .unwrap();
         let tx_result = Ok(Err(AcceptTxError::NotFullySynced(
             SequencerNotReadyDetails::Syncing {
                 target_da_height: 100,
@@ -2243,9 +2221,9 @@ mod tests {
             .await
             .expect("Timed out waiting for queued_result")
             .unwrap();
-        let timed_out_result = tokio::time::timeout(Duration::from_secs(2), timed_out_receiver)
+        let buffered_result = tokio::time::timeout(Duration::from_secs(2), buffered)
             .await
-            .expect("Timed out waiting for timed_out_result")
+            .expect("Timed out waiting for buffered_result")
             .unwrap();
         let executed_result = tokio::time::timeout(Duration::from_secs(2), executed_receiver)
             .await
@@ -2256,13 +2234,13 @@ mod tests {
             vec![
                 trigger_result,
                 queued_result,
-                timed_out_result,
+                buffered_result,
                 executed_result,
             ],
             vec![
                 Outcome::Invalidate503,
                 Outcome::Invalidate503,
-                Outcome::Err(InvalidNonceReason::Timeout),
+                Outcome::Invalidate503,
                 Outcome::NotFullySynced,
             ],
         )

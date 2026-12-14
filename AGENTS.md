@@ -93,6 +93,13 @@ This codebase will outlive you. Avoid shortcuts that create long-term debt.
 - Use checked/saturating operations for balances, gas calculations, and memory-bound operations
 - No float arithmetic (lint denial)
 
+### Panics and Assertions
+
+- Avoid unwrap except in test code. Use `expect` when hitting the condition indicates a bug. Provide a comment // Safety: ... explaining why the condition is unreachable
+and use an error message which captures any context that maintainers will need to debug. 
+- When taking a particular branch indicates a bug, panicking is usually the correct response
+- If you're tempted to add a debug assert, ask yourself why it should be debug only. If the check is cheap, consider converting it to a regular assertion.
+
 ### Feature Gates
 
 - `native` feature: Code not executed in zk proofs
