@@ -46,6 +46,7 @@ toml = { workspace = true }
 [features]
 default = []
 gas-constant-estimation = ["chrono"]
+test-utils = ["native"]
 risc0 = [
     "dep:risc0-zkvm",
     "dep:risc0-zkvm-platform",

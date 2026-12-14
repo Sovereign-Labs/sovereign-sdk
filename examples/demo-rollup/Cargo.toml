@@ -111,6 +111,7 @@ sov-evm = { workspace = true, features = ["native"] }
 sov-hyperlane-integration = { workspace = true, features = ["evm"] }
 sov-modules-macros = { workspace = true }
 sov-test-utils = { workspace = true }
+sov-metrics = { workspace = true, features = ["test-utils"] }
 sov-evm-test-utils = { workspace = true }
 sov-chain-state = { workspace = true }
 sov-blob-storage = { workspace = true }
