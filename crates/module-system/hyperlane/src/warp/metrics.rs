@@ -22,7 +22,7 @@ impl std::fmt::Display for RateLimiterDirection {
 }
 
 /// Core capacity metrics for a rate limiter.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RateLimiterCapacityMetrics {
     /// The maximum capacity of tokens that can be transferred.
     pub max_capacity: Amount,
@@ -34,15 +34,19 @@ pub struct RateLimiterCapacityMetrics {
     pub direction: RateLimiterDirection,
     /// The route ID for tagging specific routes.
     pub route_id: WarpRouteId,
-    /// The remote domain for tagging specific destinations.
-    pub remote_domain: u32,
     /// Operator-supplied human-readable name of the route.
     pub route_name: String,
     /// Decimals of the route's local token, used to scale the raw capacities.
     pub decimals: u8,
 }
 
-impl sov_metrics::Metric for RateLimiterCapacityMetrics {
+#[derive(Debug)]
+struct DestinationCapacityMetrics {
+    capacity: RateLimiterCapacityMetrics,
+    remote_domain: u32,
+}
+
+impl sov_metrics::Metric for DestinationCapacityMetrics {
     fn measurement_name(&self) -> &'static str {
         "sov_hyperlane_rate_limiter_capacity"
     }
@@ -53,25 +57,38 @@ impl sov_metrics::Metric for RateLimiterCapacityMetrics {
             buffer,
             "{},direction={},route_id={},remote_domain={},route_name={}",
             self.measurement_name(),
-            self.direction,
-            self.route_id,
+            self.capacity.direction,
+            self.capacity.route_id,
             self.remote_domain,
-            sov_metrics::safe_telegraf_string(&self.route_name),
+            sov_metrics::safe_telegraf_string(&self.capacity.route_name),
         )?;
 
         // fields
         write!(
             buffer,
             " max_capacity={},current_capacity={},replenishment_per_slot={}",
-            scale(self.max_capacity, self.decimals),
-            scale(self.current_capacity, self.decimals),
-            scale(self.replenishment_per_slot, self.decimals),
+            scale(self.capacity.max_capacity, self.capacity.decimals),
+            scale(self.capacity.current_capacity, self.capacity.decimals),
+            scale(self.capacity.replenishment_per_slot, self.capacity.decimals),
         )?;
 
         Ok(())
     }
+}
 
-    // Routes and destinations come from the operator's monitoring config, so the labels are bounded.
+impl RateLimiterCapacityMetrics {
+    pub(super) fn submit(&self, remote_domains: &[u32]) {
+        self.track_in_prometheus();
+        sov_metrics::track_metrics(|tracker| {
+            for &remote_domain in remote_domains {
+                tracker.submit(DestinationCapacityMetrics {
+                    capacity: self.clone(),
+                    remote_domain,
+                });
+            }
+        });
+    }
+
     fn track_in_prometheus(&self) {
         static CAPACITY: std::sync::LazyLock<[sov_metrics::prometheus::GaugeVec; 3]> =
             std::sync::LazyLock::new(|| {
@@ -93,7 +110,7 @@ impl sov_metrics::Metric for RateLimiterCapacityMetrics {
                     sov_metrics::prometheus::register_gauge_vec!(
                         format!("sov_hyperlane_rate_limiter_capacity_{field}"),
                         help,
-                        &["direction", "route_id", "remote_domain", "route_name"]
+                        &["direction", "route_id", "route_name"]
                     )
                     .unwrap()
                 })
@@ -101,7 +118,6 @@ impl sov_metrics::Metric for RateLimiterCapacityMetrics {
         let labels = [
             self.direction.to_string(),
             self.route_id.to_string(),
-            self.remote_domain.to_string(),
             self.route_name.clone(),
         ];
         for (gauge, amount) in CAPACITY.iter().zip([
@@ -140,7 +156,6 @@ mod tests {
             replenishment_per_slot: Amount(11_500),
             direction: RateLimiterDirection::Inbound,
             route_id: WarpRouteId::from([0xab; 32]),
-            remote_domain: 0x1234,
             route_name: route_name.to_string(),
             decimals,
         }
@@ -148,7 +163,12 @@ mod tests {
 
     fn serialize(metrics: &RateLimiterCapacityMetrics) -> String {
         let mut buffer = Vec::new();
-        metrics.serialize_for_telegraf(&mut buffer).unwrap();
+        DestinationCapacityMetrics {
+            capacity: metrics.clone(),
+            remote_domain: 0x1234,
+        }
+        .serialize_for_telegraf(&mut buffer)
+        .unwrap();
         String::from_utf8(buffer).unwrap()
     }
 
@@ -167,14 +187,17 @@ mod tests {
         let line = serialize(&sample("USDC eth,v2", 0));
 
         assert!(
-            line.contains(r"route_name=USDC\ eth\,v2"),
+            line.contains(r"remote_domain=4660,route_name=USDC\ eth\,v2"),
             "spaces and commas in tag values must be escaped: {line}"
         );
     }
 
     #[test]
     fn capacity_is_tracked_per_route_and_direction() {
-        sample("USDC", 6).track_in_prometheus();
+        let mut capacity = sample("USDC", 6);
+        capacity.submit(&[0x1234, 0x5678]);
+        capacity.current_capacity = Amount(500_000_000);
+        capacity.submit(&[]);
 
         let exposition = sov_metrics::prometheus::TextEncoder::new()
             .encode_to_string(&sov_metrics::prometheus::gather())
@@ -188,7 +211,7 @@ mod tests {
         assert_eq!(
             samples,
             [format!(
-                r#"sov_hyperlane_rate_limiter_capacity_current_capacity{{direction="inbound",remote_domain="4660",route_id="{}",route_name="USDC"}} 742.5"#,
+                r#"sov_hyperlane_rate_limiter_capacity_current_capacity{{direction="inbound",route_id="{}",route_name="USDC"}} 500"#,
                 WarpRouteId::from([0xab; 32])
             )]
         );
