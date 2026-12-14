@@ -25,6 +25,29 @@ impl<Da: DaSpec> Metric for InFlightBlobInfo<Da> {
         write_escaped_field_value(buffer, &last_known_state_json)?;
         buffer.write_all(b"\"")
     }
+
+    // Sampled every snapshot, so each blob is observed once per snapshot while in flight.
+    fn track_in_prometheus(&self) {
+        static AGE: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_rollup_in_flight_blobs_snapshot_age_seconds",
+                    "Age of each in-flight blob, sampled at every snapshot",
+                    &["kind", "was_resurrected"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        AGE.with_label_values(&[
+            if self.is_batch { "batch" } else { "proof" },
+            if self.was_resurrected {
+                "true"
+            } else {
+                "false"
+            },
+        ])
+        .observe(self.start_time.elapsed().as_secs_f64());
+    }
 }
 
 /// Gauge of in-flight blobs, split by batch vs proof. Emitted as
@@ -71,6 +94,7 @@ impl Metric for InFlightBlobsCount {
 /// of their own, so we emit a constant marker field.
 const MARKER_FIELD: &str = "marker=1i";
 
+// No Prometheus counterpart: the markers only delimit snapshots in InfluxDB.
 #[derive(Debug)]
 struct BlobScopeMarker {
     measurement_name: &'static str,
@@ -96,4 +120,34 @@ pub(super) fn submit_blobs_exit_scope_marker(tracker: &sov_metrics::MetricsTrack
     tracker.submit(BlobScopeMarker {
         measurement_name: "sov_rollup_blobs_exit_scope",
     });
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use sov_metrics::Metric;
+
+    #[test]
+    fn in_flight_blob_counts_are_tracked_by_kind() {
+        crate::in_flight_blob::InFlightBlobsCount {
+            batch: 0x1234,
+            proof: 0x5678,
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let mut samples: Vec<_> = exposition
+            .lines()
+            .filter(|line| line.starts_with("sov_rollup_num_of_in_flight_blobs{"))
+            .collect();
+        samples.sort_unstable();
+        assert_eq!(
+            samples,
+            [
+                r#"sov_rollup_num_of_in_flight_blobs{kind="batch"} 4660"#,
+                r#"sov_rollup_num_of_in_flight_blobs{kind="proof"} 22136"#,
+            ]
+        );
+    }
 }

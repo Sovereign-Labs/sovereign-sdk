@@ -90,6 +90,76 @@ impl Metric for NomtDbMetric {
 
         Ok(())
     }
+
+    fn track_in_prometheus(&self) {
+        static HASH_TABLE: std::sync::LazyLock<[sov_metrics::prometheus::IntGaugeVec; 2]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("ht_capacity", "Buckets in the NOMT hash table"),
+                    ("ht_occupied", "Occupied buckets in the NOMT hash table"),
+                ]
+                .map(|(field, help)| {
+                    sov_metrics::prometheus::register_int_gauge_vec!(
+                        format!("sov_nomt_db_stats_{field}"),
+                        help,
+                        &["db"]
+                    )
+                    .unwrap()
+                })
+            });
+        static PAGES: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 2]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("page_requests", "NOMT page requests"),
+                    (
+                        "page_cache_misses",
+                        "NOMT page requests that missed the page cache",
+                    ),
+                ]
+                .map(|(field, help)| {
+                    sov_metrics::prometheus::register_int_counter_vec!(
+                        format!("sov_nomt_db_stats_{field}_total"),
+                        help,
+                        &["db"]
+                    )
+                    .unwrap()
+                })
+            });
+        static FETCH_TIME: std::sync::LazyLock<sov_metrics::prometheus::GaugeVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_gauge_vec!(
+                    "sov_nomt_db_stats_avg_fetch_time_seconds",
+                    "Mean NOMT fetch time since the database was opened",
+                    &["db", "kind"]
+                )
+                .unwrap()
+            });
+        let db = [self.db];
+        HASH_TABLE[0]
+            .with_label_values(&db)
+            .set(self.hash_table_capacity as i64);
+        HASH_TABLE[1]
+            .with_label_values(&db)
+            .set(self.hash_table_occupied as i64);
+        // NOMT keeps these counts since the database was opened; add what is new since the last sample.
+        for (counter, total) in PAGES
+            .iter()
+            .zip([self.page_requests, self.page_cache_misses])
+        {
+            let counter = counter.with_label_values(&db);
+            counter.inc_by(total.saturating_sub(counter.get()));
+        }
+        for (kind, mean_ns) in [
+            ("page", self.avg_page_fetch_time_ns),
+            ("value", self.avg_value_fetch_time_ns),
+        ] {
+            if let Some(mean_ns) = mean_ns {
+                FETCH_TIME
+                    .with_label_values(&[self.db, kind])
+                    .set(mean_ns as f64 / 1e9);
+            }
+        }
+    }
 }
 
 /// Per-slot cost of opening a NOMT session and the unfinalized-overlay depth at that moment.
@@ -132,6 +202,34 @@ impl Metric for NomtBeginSessionMetric {
             self.overlays,
             self.init_time.as_micros(),
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static OVERLAYS: std::sync::LazyLock<sov_metrics::prometheus::IntGaugeVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge_vec!(
+                    "sov_nomt_begin_session_overlays",
+                    "Overlays a NOMT session was started on",
+                    &["db"]
+                )
+                .unwrap()
+            });
+        static INIT_TIME: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_nomt_begin_session_init_time_seconds",
+                    "Time to begin a NOMT session",
+                    &["db"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        OVERLAYS
+            .with_label_values(&[self.db])
+            .set(self.overlays as i64);
+        INIT_TIME
+            .with_label_values(&[self.db])
+            .observe(self.init_time.as_secs_f64());
     }
 }
 
@@ -178,6 +276,30 @@ impl Metric for StorageManagerFinalizationMetric {
         }
 
         Ok(())
+    }
+
+    fn track_in_prometheus(&self) {
+        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_storage_manager_finalization_seconds",
+                    "Time spent in each stage of storage manager finalization",
+                    &["stage"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        for (stage, time) in [
+            ("prep", Some(self.preparation_time)),
+            ("commit", Some(self.commit_time)),
+            ("pruning_commit", self.pruning_commit_time),
+        ] {
+            if let Some(time) = time {
+                TIMES
+                    .with_label_values(&[stage])
+                    .observe(time.as_secs_f64());
+            }
+        }
     }
 }
 
@@ -231,6 +353,42 @@ impl Metric for PrunerMetric {
             self.time.as_micros(),
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static KEYS: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 2]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("keys_inspected", "Keys inspected by the pruner"),
+                    ("keys_to_prune", "Keys the pruner selected for removal"),
+                ]
+                .map(|(field, help)| {
+                    sov_metrics::prometheus::register_int_counter_vec!(
+                        format!("sov_db_pruner_{field}_total"),
+                        help,
+                        &["db"]
+                    )
+                    .unwrap()
+                })
+            });
+        static TIME: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_db_pruner_time_seconds",
+                    "Time of one pruner pass",
+                    &["db"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        let db = [self.db];
+        KEYS[0]
+            .with_label_values(&db)
+            .inc_by(self.keys_inspected as u64);
+        KEYS[1]
+            .with_label_values(&db)
+            .inc_by(self.keys_to_prune as u64);
+        TIME.with_label_values(&db).observe(self.time.as_secs_f64());
+    }
 }
 
 /// Wall-clock cost of the post-prune RocksDB compaction that rewrites the pruned column
@@ -271,6 +429,25 @@ impl Metric for CompactionMetric {
             self.kernel_time.as_micros(),
             (self.accessory_time + self.user_time + self.kernel_time).as_micros(),
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::GaugeVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_gauge_vec!(
+                    "sov_db_compaction_seconds",
+                    "Duration of the startup compaction of each database",
+                    &["db"]
+                )
+                .unwrap()
+            });
+        for (db, time) in [
+            ("accessory", self.accessory_time),
+            ("user", self.user_time),
+            ("kernel", self.kernel_time),
+        ] {
+            TIMES.with_label_values(&[db]).set(time.as_secs_f64());
+        }
     }
 }
 

@@ -24,6 +24,18 @@ impl Metric for CurrentSequenceNumberMetric {
             self.sequence_number,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static SEQUENCE_NUMBER: std::sync::LazyLock<sov_metrics::prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge!(
+                    "sov_rollup_current_sequence_number",
+                    "Latest sequence number produced by the sequencer"
+                )
+                .unwrap()
+            });
+        SEQUENCE_NUMBER.set(self.sequence_number as i64);
+    }
 }
 
 /// Gauge of the transaction count in the currently-open batch.
@@ -47,6 +59,18 @@ impl Metric for InProgressBatchSizeMetric {
             self.measurement_name(),
             self.num_txs,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static NUM_TXS: std::sync::LazyLock<sov_metrics::prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge!(
+                    "sov_rollup_in_progress_batch_size_num_txs",
+                    "Transactions in the currently open batch"
+                )
+                .unwrap()
+            });
+        NUM_TXS.set(self.num_txs as i64);
     }
 }
 
@@ -128,6 +152,59 @@ impl Metric for PreferredSequencerUpdateStateMetrics {
             self.transactions_count,
             self.in_progress_batch
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_rollup_preferred_sequencer_update_state_seconds",
+                    "Time spent in each stage of a preferred sequencer state update",
+                    &["stage"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        static COUNTS: std::sync::LazyLock<[sov_metrics::prometheus::IntCounter; 2]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    (
+                        "batches",
+                        "Batches replayed by preferred sequencer state updates",
+                    ),
+                    (
+                        "transactions",
+                        "Transactions replayed by preferred sequencer state updates",
+                    ),
+                ]
+                .map(|(field, help)| {
+                    sov_metrics::prometheus::register_int_counter!(
+                        format!("sov_rollup_preferred_sequencer_update_state_{field}_total"),
+                        help
+                    )
+                    .unwrap()
+                })
+            });
+        static IN_PROGRESS_BATCH: std::sync::LazyLock<sov_metrics::prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge!(
+                    "sov_rollup_preferred_sequencer_update_state_in_progress_batch",
+                    "1 if the last state update left a batch open, else 0"
+                )
+                .unwrap()
+            });
+        for (stage, time) in [
+            ("total", self.duration),
+            ("message_processing", self.total_message_processing_duration),
+            ("fetch_batches", self.time_spent_fetching_batches),
+        ] {
+            TIMES
+                .with_label_values(&[stage])
+                .observe(time.as_secs_f64());
+        }
+        COUNTS[0].inc_by(self.batches_count);
+        COUNTS[1].inc_by(self.transactions_count);
+        IN_PROGRESS_BATCH.set(self.in_progress_batch as i64);
     }
 }
 
@@ -386,6 +463,19 @@ impl Metric for PreferredSequencerPruneMetrics {
             self.duration_ms,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static DURATION: std::sync::LazyLock<sov_metrics::prometheus::Histogram> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram!(
+                    "sov_rollup_preferred_sequencer_prune_duration_seconds",
+                    "Time to prune the preferred sequencer's database",
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        DURATION.observe(std::time::Duration::from_millis(self.duration_ms).as_secs_f64());
+    }
 }
 
 #[derive(Debug, Default)]
@@ -452,6 +542,19 @@ impl Metric for NonceBufferMainQueueBlockedMetric {
             self.blocked_for_us,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static BLOCKED: std::sync::LazyLock<sov_metrics::prometheus::Histogram> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram!(
+                "sov_rollup_nonce_buffer_main_queue_blocked_seconds",
+                "Time a send to the nonce buffer main queue was blocked, for blocked sends only",
+                sov_metrics::duration_buckets()
+            )
+                .unwrap()
+            });
+        BLOCKED.observe(std::time::Duration::from_micros(self.blocked_for_us).as_secs_f64());
+    }
 }
 
 /// Metric for main queue depth, meant to be used batched.
@@ -473,6 +576,18 @@ impl Metric for NonceBufferMainQueueDepthMetric {
             self.measurement_name(),
             self.queue_depth,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static QUEUE_DEPTH: std::sync::LazyLock<sov_metrics::prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge!(
+                    "sov_rollup_nonce_buffer_main_queue_depth",
+                    "Items in the nonce buffer main queue"
+                )
+                .unwrap()
+            });
+        QUEUE_DEPTH.set(self.queue_depth as i64);
     }
 }
 
@@ -498,6 +613,27 @@ impl Metric for NonceBufferTimeoutQueueMetric {
             self.blocked_for_us,
             self.queue_depth,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static BLOCKED: std::sync::LazyLock<sov_metrics::prometheus::Counter> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_counter!(
+                    "sov_rollup_nonce_buffer_timeout_queue_blocked_seconds_total",
+                    "Time spent blocked sending to the nonce buffer timeout queue"
+                )
+                .unwrap()
+            });
+        static QUEUE_DEPTH: std::sync::LazyLock<sov_metrics::prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge!(
+                    "sov_rollup_nonce_buffer_timeout_queue_queue_depth",
+                    "Items in the nonce buffer timeout queue"
+                )
+                .unwrap()
+            });
+        BLOCKED.inc_by(std::time::Duration::from_micros(self.blocked_for_us).as_secs_f64());
+        QUEUE_DEPTH.set(self.queue_depth as i64);
     }
 }
 
