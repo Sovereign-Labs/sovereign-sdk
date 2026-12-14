@@ -2,7 +2,13 @@
 
 use std::fmt::Debug;
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
+
+use prometheus::{
+    register_counter, register_histogram, register_histogram_vec, register_int_counter,
+    register_int_counter_vec, register_int_gauge, register_int_gauge_vec, Counter, Histogram,
+    HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+};
 
 use crate::influxdb::KnownMetric;
 use crate::influxdb::{
@@ -360,23 +366,21 @@ impl Metric for RunnerDaMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static SYNC_DISTANCE: std::sync::LazyLock<prometheus::IntGauge> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_gauge!(
-                    "sov_rollup_runner_da_sync_distance",
-                    "Distance in DA blocks between the processed DA height and the DA head"
-                )
-                .unwrap()
-            });
-        static GET_BLOCK_TIME: std::sync::LazyLock<prometheus::Histogram> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram!(
-                    "sov_rollup_runner_da_get_block_time_seconds",
-                    "Time to fetch a block from the DA layer",
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static SYNC_DISTANCE: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_runner_da_sync_distance",
+                "Distance in DA blocks between the processed DA height and the DA head"
+            )
+            .unwrap()
+        });
+        static GET_BLOCK_TIME: LazyLock<Histogram> = LazyLock::new(|| {
+            register_histogram!(
+                "sov_rollup_runner_da_get_block_time_seconds",
+                "Time to fetch a block from the DA layer",
+                super::duration_buckets()
+            )
+            .unwrap()
+        });
         SYNC_DISTANCE.set(self.sync_distance);
         GET_BLOCK_TIME.observe(self.get_block_time.as_secs_f64());
     }
@@ -402,36 +406,31 @@ impl Metric for RunnerCountMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static COUNTERS: std::sync::LazyLock<[prometheus::IntCounter; 4]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("batches", "Batches processed by the runner"),
-                    ("transactions", "Transactions processed by the runner"),
-                    (
-                        "batch_bytes",
-                        "Bytes of batch blobs processed by the runner",
-                    ),
-                    (
-                        "proof_bytes",
-                        "Bytes of proof blobs processed by the runner",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    prometheus::register_int_counter!(
-                        format!("sov_rollup_runner_counts_{field}_total"),
-                        help
-                    )
+        static COUNTERS: LazyLock<[IntCounter; 4]> = LazyLock::new(|| {
+            [
+                ("batches", "Batches processed by the runner"),
+                ("transactions", "Transactions processed by the runner"),
+                (
+                    "batch_bytes",
+                    "Bytes of batch blobs processed by the runner",
+                ),
+                (
+                    "proof_bytes",
+                    "Bytes of proof blobs processed by the runner",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_counter!(format!("sov_rollup_runner_counts_{field}_total"), help)
                     .unwrap()
-                })
-            });
-        static LAST_TIMESTAMP: std::sync::LazyLock<prometheus::IntGauge> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_gauge!(
-                    "sov_rollup_runner_counts_last_timestamp_seconds",
-                    "Unix time of the last runner iteration"
-                )
-                .unwrap()
-            });
+            })
+        });
+        static LAST_TIMESTAMP: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_runner_counts_last_timestamp_seconds",
+                "Unix time of the last runner iteration"
+            )
+            .unwrap()
+        });
         let [batches, transactions, batch_bytes, proof_bytes] = &*COUNTERS;
         batches.inc_by(self.batches);
         transactions.inc_by(self.transactions);
@@ -445,26 +444,24 @@ fn unix_seconds() -> i64 {
     (timestamp() / 1_000_000_000) as i64
 }
 
-static SLOT_EXECUTION_TIME: std::sync::LazyLock<prometheus::HistogramVec> =
-    std::sync::LazyLock::new(|| {
-        prometheus::register_histogram_vec!(
-            "sov_rollup_slot_execution_time_seconds",
-            "Time spent in each stage of slot execution",
-            &["context", "stage"],
-            super::duration_buckets()
-        )
-        .unwrap()
-    });
+static SLOT_EXECUTION_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        "sov_rollup_slot_execution_time_seconds",
+        "Time spent in each stage of slot execution",
+        &["context", "stage"],
+        super::duration_buckets()
+    )
+    .unwrap()
+});
 
-static SLOT_GAS_USED: std::sync::LazyLock<prometheus::IntCounterVec> =
-    std::sync::LazyLock::new(|| {
-        prometheus::register_int_counter_vec!(
-            "sov_rollup_slot_execution_gas_used_total",
-            "Gas used during slot execution, by gas dimension",
-            &["context", "kind"]
-        )
-        .unwrap()
-    });
+static SLOT_GAS_USED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "sov_rollup_slot_execution_gas_used_total",
+        "Gas used during slot execution, by gas dimension",
+        &["context", "kind"]
+    )
+    .unwrap()
+});
 
 impl Metric for RunnerTimeMetrics {
     fn measurement_name(&self) -> &'static str {
@@ -487,16 +484,15 @@ impl Metric for RunnerTimeMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram_vec!(
-                    "sov_rollup_runner_times_seconds",
-                    "Time spent in each stage of the runner loop",
-                    &["stage"],
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_runner_times_seconds",
+                "Time spent in each stage of the runner loop",
+                &["stage"],
+                super::duration_buckets()
+            )
+            .unwrap()
+        });
         for (stage, time) in [
             ("process_slot", self.process_slot_time),
             ("apply_slot", self.apply_slot_time),
@@ -540,16 +536,15 @@ impl Metric for RunnerProcessStfChangesMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram_vec!(
-                    "sov_runner_process_stf_changes_seconds",
-                    "Time spent in each stage of processing STF changes after a slot",
-                    &["stage"],
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_runner_process_stf_changes_seconds",
+                "Time spent in each stage of processing STF changes after a slot",
+                &["stage"],
+                super::duration_buckets()
+            )
+            .unwrap()
+        });
         for (stage, time) in [
             ("total_time", self.total_time),
             (
@@ -606,16 +601,15 @@ impl Metric for TransactionProcessingMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static EXECUTION_TIME: std::sync::LazyLock<prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram_vec!(
-                    "sov_rollup_transaction_execution_seconds",
-                    "Time to execute a transaction",
-                    &["context", "status", "call_message"],
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static EXECUTION_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_transaction_execution_seconds",
+                "Time to execute a transaction",
+                &["context", "status", "call_message"],
+                super::duration_buckets()
+            )
+            .unwrap()
+        });
         let status = match self.tx_effect {
             TransactionEffect::Skipped => "Skipped",
             TransactionEffect::Reverted => "Reverted",
@@ -752,15 +746,14 @@ impl Metric for BatchMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static TRANSACTIONS: std::sync::LazyLock<prometheus::Histogram> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram!(
-                    "sov_rollup_batch_processing_transactions",
-                    "Transactions processed per batch",
-                    prometheus::exponential_buckets(1.0, 2.0, 17).unwrap()
-                )
-                .unwrap()
-            });
+        static TRANSACTIONS: LazyLock<Histogram> = LazyLock::new(|| {
+            register_histogram!(
+                "sov_rollup_batch_processing_transactions",
+                "Transactions processed per batch",
+                prometheus::exponential_buckets(1.0, 2.0, 17).unwrap()
+            )
+            .unwrap()
+        });
         TRANSACTIONS.observe(self.transactions_count as f64);
     }
 }
@@ -801,16 +794,15 @@ impl Metric for RpcMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static PROCESSING_TIME: std::sync::LazyLock<prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram_vec!(
-                    "sov_rollup_rpc_handlers_processing_time_seconds",
-                    "Time the JSON-RPC handler took to process a request",
-                    &["request_name", "status"],
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static PROCESSING_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_rpc_handlers_processing_time_seconds",
+                "Time the JSON-RPC handler took to process a request",
+                &["request_name", "status"],
+                super::duration_buckets()
+            )
+            .unwrap()
+        });
         let error_status;
         let status = if self.status == 0 {
             "0"
@@ -834,14 +826,13 @@ impl Metric for RpcMetrics {
     }
 }
 
-static LAST_ACCEPTED_TX_TIMESTAMP: std::sync::LazyLock<prometheus::IntGauge> =
-    std::sync::LazyLock::new(|| {
-        prometheus::register_int_gauge!(
-            "sov_rollup_last_accepted_tx_timestamp_seconds",
-            "Unix time of the last transaction the sequencer accepted over REST or Ethereum RPC"
-        )
-        .unwrap()
-    });
+static LAST_ACCEPTED_TX_TIMESTAMP: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "sov_rollup_last_accepted_tx_timestamp_seconds",
+        "Unix time of the last transaction the sequencer accepted over REST or Ethereum RPC"
+    )
+    .unwrap()
+});
 
 impl KnownMetric for RpcMetrics {
     fn to_known_submittable(self) -> SubmittableMetric {
@@ -890,16 +881,15 @@ impl Metric for HttpMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static PROCESSING_TIME: std::sync::LazyLock<prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram_vec!(
-                    "sov_rollup_http_handlers_processing_time_seconds",
-                    "Time the HTTP handler took to process a request",
-                    &["req_method", "resp_status", "path"],
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static PROCESSING_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_http_handlers_processing_time_seconds",
+                "Time the HTTP handler took to process a request",
+                &["req_method", "resp_status", "path"],
+                super::duration_buckets()
+            )
+            .unwrap()
+        });
         let method = match self.request_method.as_str() {
             method @ ("GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS"
             | "TRACE" | "PATCH") => method,
@@ -985,45 +975,38 @@ impl Metric for ZkVmExecutionChunk {
     }
 
     fn track_in_prometheus(&self) {
-        static CALLS: std::sync::LazyLock<prometheus::IntCounterVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_counter_vec!(
-                    "sov_rollup_zkvm_calls_total",
-                    "Executions of a cycle-tracked function in the zkVM",
-                    &["name"]
-                )
-                .unwrap()
-            });
-        static CYCLES: std::sync::LazyLock<prometheus::IntCounterVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_counter_vec!(
-                    "sov_rollup_zkvm_cycles_total",
-                    "zkVM cycles spent in a cycle-tracked function",
-                    &["name"]
-                )
-                .unwrap()
-            });
-        static BYTES: std::sync::LazyLock<[prometheus::IntGaugeVec; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    (
-                        "free_heap_bytes",
-                        "Free heap after the last execution of a cycle-tracked function",
-                    ),
-                    (
-                        "memory_used_bytes",
-                        "Memory kept by the last execution of a cycle-tracked function",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    prometheus::register_int_gauge_vec!(
-                        format!("sov_rollup_zkvm_{field}"),
-                        help,
-                        &["name"]
-                    )
+        static CALLS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+            register_int_counter_vec!(
+                "sov_rollup_zkvm_calls_total",
+                "Executions of a cycle-tracked function in the zkVM",
+                &["name"]
+            )
+            .unwrap()
+        });
+        static CYCLES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+            register_int_counter_vec!(
+                "sov_rollup_zkvm_cycles_total",
+                "zkVM cycles spent in a cycle-tracked function",
+                &["name"]
+            )
+            .unwrap()
+        });
+        static BYTES: LazyLock<[IntGaugeVec; 2]> = LazyLock::new(|| {
+            [
+                (
+                    "free_heap_bytes",
+                    "Free heap after the last execution of a cycle-tracked function",
+                ),
+                (
+                    "memory_used_bytes",
+                    "Memory kept by the last execution of a cycle-tracked function",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge_vec!(format!("sov_rollup_zkvm_{field}"), help, &["name"])
                     .unwrap()
-                })
-            });
+            })
+        });
         let name = [self.name.as_str()];
         CALLS.with_label_values(&name).inc();
         CYCLES.with_label_values(&name).inc_by(self.cycles_count);
@@ -1071,16 +1054,16 @@ impl Metric for ZkProvingTime {
     }
 
     fn track_in_prometheus(&self) {
-        static PROVING_TIME: std::sync::LazyLock<prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_histogram_vec!(
-                    "sov_rollup_zkvm_proving_time_seconds",
-                    "Wall-clock time to run the prover",
-                    &["is_success", "circuit"],
-                    super::duration_buckets()
-                )
-                .unwrap()
-            });
+        static PROVING_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_zkvm_proving_time_seconds",
+                "Wall-clock time to run the prover",
+                &["is_success", "circuit"],
+                // Proofs take minutes, past the 42 s of `duration_buckets()`: 1 s to 4.5 h.
+                prometheus::exponential_buckets(1.0, 2.0, 15).unwrap()
+            )
+            .unwrap()
+        });
         let circuit = match self.zk_circuit {
             ZkCircuit::Inner => "Inner",
             ZkCircuit::Outer => "Outer",
@@ -1113,14 +1096,13 @@ impl Metric for DroppedMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static DROPPED: std::sync::LazyLock<prometheus::IntCounter> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_counter!(
-                    "sov_rollup_dropped_metrics_total",
-                    "Metrics dropped because the telegraf publisher queue was full"
-                )
-                .unwrap()
-            });
+        static DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+            register_int_counter!(
+                "sov_rollup_dropped_metrics_total",
+                "Metrics dropped because the telegraf publisher queue was full"
+            )
+            .unwrap()
+        });
         DROPPED.inc_by(self.dropped_metrics as u64);
     }
 }
@@ -1168,32 +1150,29 @@ impl Metric for tokio_metrics::RuntimeMetrics {
 
     // Each value describes one sampling interval: counts are deltas, depths are current.
     fn track_in_prometheus(&self) {
-        static WORKERS: std::sync::LazyLock<prometheus::IntGauge> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_gauge!(
-                    "sov_rollup_tokio_runtime_workers",
-                    "Worker threads of the tokio runtime"
-                )
-                .unwrap()
-            });
-        static GLOBAL_QUEUE_DEPTH: std::sync::LazyLock<prometheus::IntGauge> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_gauge!(
-                    "sov_rollup_tokio_runtime_global_queue_depth",
-                    "Tasks in the runtime's global queue"
-                )
-                .unwrap()
-            });
-        static PARKS: std::sync::LazyLock<prometheus::IntCounter> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_counter!(
-                    "sov_rollup_tokio_runtime_parks_total",
-                    "Times worker threads parked"
-                )
-                .unwrap()
-            });
-        static BUSY: std::sync::LazyLock<prometheus::Counter> = std::sync::LazyLock::new(|| {
-            prometheus::register_counter!(
+        static WORKERS: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_tokio_runtime_workers",
+                "Worker threads of the tokio runtime"
+            )
+            .unwrap()
+        });
+        static GLOBAL_QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_tokio_runtime_global_queue_depth",
+                "Tasks in the runtime's global queue"
+            )
+            .unwrap()
+        });
+        static PARKS: LazyLock<IntCounter> = LazyLock::new(|| {
+            register_int_counter!(
+                "sov_rollup_tokio_runtime_parks_total",
+                "Times worker threads parked"
+            )
+            .unwrap()
+        });
+        static BUSY: LazyLock<Counter> = LazyLock::new(|| {
+            register_counter!(
                 "sov_rollup_tokio_runtime_busy_seconds_total",
                 "Time worker threads spent busy, summed over workers"
             )
@@ -1346,15 +1325,14 @@ impl Metric for RateLimiterMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static COUNT: std::sync::LazyLock<prometheus::IntGaugeVec> =
-            std::sync::LazyLock::new(|| {
-                prometheus::register_int_gauge_vec!(
-                    "sov_rollup_rate_limiter_count",
-                    "Items held in a rate limiter's cache",
-                    &["limiter_type"]
-                )
-                .unwrap()
-            });
+        static COUNT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+            register_int_gauge_vec!(
+                "sov_rollup_rate_limiter_count",
+                "Items held in a rate limiter's cache",
+                &["limiter_type"]
+            )
+            .unwrap()
+        });
         COUNT
             .with_label_values(&[self.limiter_type])
             .set(self.count as i64);

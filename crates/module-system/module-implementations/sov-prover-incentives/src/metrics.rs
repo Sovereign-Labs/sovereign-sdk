@@ -53,7 +53,11 @@ pub(crate) fn track_admin_upgrade_failure(
 #[cfg(feature = "native")]
 mod implementation {
     use std::io::Write;
+    use std::sync::LazyLock;
 
+    use sov_metrics::prometheus::{
+        register_int_counter_vec, register_int_gauge_vec, IntCounterVec, IntGaugeVec,
+    };
     use sov_metrics::Metric;
     use sov_modules_api::ExecutionContext;
     use sov_rollup_interface::common::SlotNumber;
@@ -83,15 +87,14 @@ mod implementation {
         }
 
         fn track_in_prometheus(&self) {
-            static FINAL_SLOT: std::sync::LazyLock<sov_metrics::prometheus::IntGaugeVec> =
-                std::sync::LazyLock::new(|| {
-                    sov_metrics::prometheus::register_int_gauge_vec!(
-                        "sov_prover_incentives_latest_verified_proof_final_slot_number",
-                        "Final slot of the latest verified proof",
-                        &["context"]
-                    )
-                    .unwrap()
-                });
+            static FINAL_SLOT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+                register_int_gauge_vec!(
+                    "sov_prover_incentives_latest_verified_proof_final_slot_number",
+                    "Final slot of the latest verified proof",
+                    &["context"]
+                )
+                .unwrap()
+            });
             FINAL_SLOT
                 .with_label_values(&[self.execution_context])
                 .set(self.final_slot_number as i64);
@@ -120,15 +123,14 @@ mod implementation {
         }
 
         fn track_in_prometheus(&self) {
-            static REJECTED: std::sync::LazyLock<sov_metrics::prometheus::IntCounterVec> =
-                std::sync::LazyLock::new(|| {
-                    sov_metrics::prometheus::register_int_counter_vec!(
-                        "sov_prover_incentives_rejected_proof_total",
-                        "Proofs rejected by the prover incentives module",
-                        &["context", "reason"]
-                    )
-                    .unwrap()
-                });
+            static REJECTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+                register_int_counter_vec!(
+                    "sov_prover_incentives_rejected_proof_total",
+                    "Proofs rejected by the prover incentives module",
+                    &["context", "reason"]
+                )
+                .unwrap()
+            });
             REJECTED
                 .with_label_values(&[self.execution_context, self.reason])
                 .inc();
@@ -190,24 +192,22 @@ mod implementation {
         }
 
         fn track_in_prometheus(&self) {
-            static UPGRADES: std::sync::LazyLock<sov_metrics::prometheus::IntCounterVec> =
-                std::sync::LazyLock::new(|| {
-                    sov_metrics::prometheus::register_int_counter_vec!(
-                        "sov_prover_incentives_admin_upgrade_total",
-                        "Admin upgrade attempts in the prover incentives module",
-                        &["context", "status", "reason"]
-                    )
-                    .unwrap()
-                });
-            static SLOT: std::sync::LazyLock<sov_metrics::prometheus::IntGaugeVec> =
-                std::sync::LazyLock::new(|| {
-                    sov_metrics::prometheus::register_int_gauge_vec!(
-                        "sov_prover_incentives_admin_upgrade_slot",
-                        "Slot of the latest admin upgrade attempt",
-                        &["context"]
-                    )
-                    .unwrap()
-                });
+            static UPGRADES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+                register_int_counter_vec!(
+                    "sov_prover_incentives_admin_upgrade_total",
+                    "Admin upgrade attempts in the prover incentives module",
+                    &["context", "status", "reason"]
+                )
+                .unwrap()
+            });
+            static SLOT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+                register_int_gauge_vec!(
+                    "sov_prover_incentives_admin_upgrade_slot",
+                    "Slot of the latest admin upgrade attempt",
+                    &["context"]
+                )
+                .unwrap()
+            });
             UPGRADES
                 .with_label_values(&[
                     self.execution_context,

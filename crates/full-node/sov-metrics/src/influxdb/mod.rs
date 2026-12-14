@@ -271,18 +271,81 @@ mod prometheus_tests {
             is_ws: true,
         });
 
+        assert!(
+            last_accepted_tx_timestamp() >= before,
+            "an accepted WS submission must move the last accepted tx timestamp"
+        );
+    }
+
+    #[test]
+    fn accepted_rest_submission_updates_last_accepted_tx_timestamp() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let before = super::timestamp() / 1_000_000_000;
+
+        super::MetricsTracker { sender }.submit_known_metric(super::HttpMetrics {
+            request_method: http::Method::POST,
+            request_path: "/sequencer/txs".to_owned(),
+            response_status: http::StatusCode::OK,
+            response_body_size: 0,
+            handler_processing_time: std::time::Duration::from_micros(1),
+            is_ws: false,
+        });
+
+        assert!(
+            last_accepted_tx_timestamp() >= before,
+            "an accepted REST submission must move the last accepted tx timestamp"
+        );
+    }
+
+    #[test]
+    fn accepted_eth_rpc_submission_updates_last_accepted_tx_timestamp() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let before = super::timestamp() / 1_000_000_000;
+
+        super::MetricsTracker { sender }.submit_known_metric(super::RpcMetrics {
+            request_name: "eth_sendRawTransaction",
+            handler_processing_time: std::time::Duration::from_micros(1),
+            status: 0,
+        });
+
+        assert!(
+            last_accepted_tx_timestamp() >= before,
+            "an accepted Ethereum RPC submission must move the last accepted tx timestamp"
+        );
+    }
+
+    fn last_accepted_tx_timestamp() -> u128 {
+        prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("sov_rollup_last_accepted_tx_timestamp_seconds "))
+            .expect("the gauge must be exported once a submission is accepted")
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn auth_and_process_stages_that_never_ran_are_not_observed() {
+        let mut timings = crate::AuthAndProcessTimings::new_with_defaults("Node");
+        timings.total_timer =
+            crate::MaybeTimer::Completed(std::time::Duration::from_micros(0x1234));
+
+        super::Metric::track_in_prometheus(&crate::AuthAndProcessMetrics::new([0; 32], timings));
+
         let exposition = prometheus::TextEncoder::new()
             .encode_to_string(&prometheus::gather())
             .unwrap();
-        let accepted_at: u128 = exposition
+        let observed: Vec<_> = exposition
             .lines()
-            .find_map(|l| l.strip_prefix("sov_rollup_last_accepted_tx_timestamp_seconds "))
-            .expect("the gauge must be exported once a WS submission is accepted")
-            .parse()
-            .unwrap();
-        assert!(
-            accepted_at >= before,
-            "an accepted WS submission must move the last accepted tx timestamp"
+            .filter(|l| {
+                l.starts_with(r#"sov_rollup_auth_and_process_seconds_count{context="Node""#)
+                    && !l.ends_with(" 0")
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [r#"sov_rollup_auth_and_process_seconds_count{context="Node",stage="total"} 1"#]
         );
     }
 
@@ -330,12 +393,13 @@ mod prometheus_tests {
             });
         };
 
+        // Paths no other test of this binary records: they all share the default registry.
         for i in 0..1_000 {
-            submit(&format!("CUSTOM{i}"), "/sequencer/txs", 405);
+            submit(&format!("CUSTOM{i}"), "/ledger/slots", 405);
         }
-        submit("POST", "/sequencer/txs", 200);
-        submit("POST", "/sequencer/txs", 400);
-        submit("GET", "/sequencer/txs/{tx_hash}/status", 200);
+        submit("POST", "/ledger/slots", 200);
+        submit("POST", "/ledger/slots", 400);
+        submit("GET", "/ledger/slots/{slot_id}", 200);
 
         let exposition = prometheus::TextEncoder::new()
             .encode_to_string(&prometheus::gather())
@@ -343,17 +407,19 @@ mod prometheus_tests {
         let mut counts: Vec<_> = exposition
             .lines()
             .filter(|line| {
-                line.starts_with("sov_rollup_http_handlers_processing_time_seconds_count")
+                line.starts_with(
+                    r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots"#,
+                )
             })
             .collect();
         counts.sort_unstable();
         assert_eq!(
             counts,
             [
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/sequencer/txs",req_method="OTHER",resp_status="405"} 1000"#,
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/sequencer/txs",req_method="POST",resp_status="200"} 1"#,
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/sequencer/txs",req_method="POST",resp_status="400"} 1"#,
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/sequencer/txs/{tx_hash}/status",req_method="GET",resp_status="200"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="OTHER",resp_status="405"} 1000"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="POST",resp_status="200"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="POST",resp_status="400"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots/{slot_id}",req_method="GET",resp_status="200"} 1"#,
             ]
         );
     }

@@ -5,8 +5,13 @@ use crate::metrics::RollupNamespace;
 use crate::verifier::address::CelestiaAddress;
 use crate::CompressOnSubmit;
 use celestia_types::namespace_data::NamespaceData;
+use sov_metrics::prometheus::{
+    register_gauge, register_histogram_vec, register_int_counter_vec, register_int_gauge, Gauge,
+    HistogramVec, IntCounterVec, IntGauge,
+};
 use sov_metrics::Metric;
 use std::io::Write;
+use std::sync::LazyLock;
 
 /// High level metrics about fetching full block data: header and data.
 #[derive(Debug)]
@@ -45,54 +50,48 @@ impl Metric for GetBlockMeasurement {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_celestia_adapter_get_block_seconds",
-                    "Time spent in each stage of fetching a Celestia block",
-                    &["stage"],
-                    sov_metrics::duration_buckets()
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_celestia_adapter_get_block_seconds",
+                "Time spent in each stage of fetching a Celestia block",
+                &["stage"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        static BLOCK: LazyLock<[IntGauge; 2]> = LazyLock::new(|| {
+            [
+                ("height", "Height of the last fetched Celestia block"),
+                (
+                    "square_width",
+                    "Square width of the last fetched Celestia block",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge!(format!("sov_celestia_adapter_get_block_{field}"), help)
+                    .unwrap()
+            })
+        });
+        static NAMESPACE_DATA: LazyLock<[IntCounterVec; 2]> = LazyLock::new(|| {
+            [
+                (
+                    "rows",
+                    "Rows holding rollup namespace data in fetched blocks",
+                ),
+                (
+                    "shares",
+                    "Shares of rollup namespace data in fetched blocks",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_counter_vec!(
+                    format!("sov_celestia_adapter_get_block_{field}_total"),
+                    help,
+                    &["namespace"]
                 )
                 .unwrap()
-            });
-        static BLOCK: std::sync::LazyLock<[sov_metrics::prometheus::IntGauge; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("height", "Height of the last fetched Celestia block"),
-                    (
-                        "square_width",
-                        "Square width of the last fetched Celestia block",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_gauge!(
-                        format!("sov_celestia_adapter_get_block_{field}"),
-                        help
-                    )
-                    .unwrap()
-                })
-            });
-        static NAMESPACE_DATA: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    (
-                        "rows",
-                        "Rows holding rollup namespace data in fetched blocks",
-                    ),
-                    (
-                        "shares",
-                        "Shares of rollup namespace data in fetched blocks",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_counter_vec!(
-                        format!("sov_celestia_adapter_get_block_{field}_total"),
-                        help,
-                        &["namespace"]
-                    )
-                    .unwrap()
-                })
-            });
+            })
+        });
         for (stage, time) in [
             ("futures", self.futures_time),
             ("build_data", self.build_relevant_data),
@@ -164,25 +163,23 @@ impl Metric for BlobSubmitMeasurement {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_celestia_adapter_submit_blob_seconds",
-                    "Time spent in each stage of submitting a blob to Celestia",
-                    &["namespace", "stage"],
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
-        static BYTES: std::sync::LazyLock<sov_metrics::prometheus::IntCounterVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_int_counter_vec!(
-                    "sov_celestia_adapter_submit_blob_bytes_total",
-                    "Bytes of blobs submitted to Celestia",
-                    &["namespace"]
-                )
-                .unwrap()
-            });
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_celestia_adapter_submit_blob_seconds",
+                "Time spent in each stage of submitting a blob to Celestia",
+                &["namespace", "stage"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        static BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+            register_int_counter_vec!(
+                "sov_celestia_adapter_submit_blob_bytes_total",
+                "Bytes of blobs submitted to Celestia",
+                &["namespace"]
+            )
+            .unwrap()
+        });
         let namespace = self.namespace.as_str();
         // `lock_acquisition_time` is left out: it is always zero.
         for (stage, time) in [("submit", self.submit_time), ("total", self.total_time)] {
@@ -242,21 +239,20 @@ impl Metric for BlobCompressionMeasurement {
     }
 
     fn track_in_prometheus(&self) {
-        static BYTES: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("rollup_bytes", "Batch blob bytes before DA encoding"),
-                    ("da_bytes", "Batch blob bytes after DA encoding"),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_counter_vec!(
-                        format!("sov_celestia_adapter_compress_blob_{field}_total"),
-                        help,
-                        &["mode"]
-                    )
-                    .unwrap()
-                })
-            });
+        static BYTES: LazyLock<[IntCounterVec; 2]> = LazyLock::new(|| {
+            [
+                ("rollup_bytes", "Batch blob bytes before DA encoding"),
+                ("da_bytes", "Batch blob bytes after DA encoding"),
+            ]
+            .map(|(field, help)| {
+                register_int_counter_vec!(
+                    format!("sov_celestia_adapter_compress_blob_{field}_total"),
+                    help,
+                    &["mode"]
+                )
+                .unwrap()
+            })
+        });
         let mode = [self.mode.to_string()];
         BYTES[0]
             .with_label_values(&mode)
@@ -296,24 +292,20 @@ impl Metric for CelestiaAdapterStateMeasurement {
 
     // The signer is left out: one node has one signer, and the address would be an unbounded label.
     fn track_in_prometheus(&self) {
-        static GAUGES: std::sync::LazyLock<[sov_metrics::prometheus::Gauge; 3]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("balance", "Balance of the node's Celestia signer, in utia"),
-                    ("gas_price", "Estimated Celestia gas price, in utia"),
-                    (
-                        "sync_distance",
-                        "Blocks the Celestia node is behind the network head",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_gauge!(
-                        format!("sov_celestia_adapter_periodic_data_{field}"),
-                        help
-                    )
+        static GAUGES: LazyLock<[Gauge; 3]> = LazyLock::new(|| {
+            [
+                ("balance", "Balance of the node's Celestia signer, in utia"),
+                ("gas_price", "Estimated Celestia gas price, in utia"),
+                (
+                    "sync_distance",
+                    "Blocks the Celestia node is behind the network head",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_gauge!(format!("sov_celestia_adapter_periodic_data_{field}"), help)
                     .unwrap()
-                })
-            });
+            })
+        });
         GAUGES[0].set(self.balance as f64);
         GAUGES[1].set(self.gas_price);
         GAUGES[2].set(self.sync_distance as f64);

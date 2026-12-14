@@ -37,29 +37,40 @@ impl Metric for EvmTxMetrics {
         Ok(())
     }
 
+    // Recorded once per EVM transaction, so the labelled children are resolved once up front.
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+        static TIMES: std::sync::LazyLock<[sov_metrics::prometheus::Histogram; 8]> =
             std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
+                let times = sov_metrics::prometheus::register_histogram_vec!(
                     "sov_evm_tx_seconds",
                     "Time spent in each stage of processing an EVM transaction",
                     &["stage"],
                     sov_metrics::duration_buckets()
                 )
-                .unwrap()
+                .unwrap();
+                [
+                    "total_time",
+                    "fetch_prestate_time",
+                    "execution_time",
+                    "state_commit_time",
+                    "receipt_time",
+                    "set_state_time",
+                    "get_head_time",
+                    "set_accessory_state_time",
+                ]
+                .map(|stage| times.with_label_values(&[stage]))
             });
-        for (stage, time) in [
-            ("fetch_prestate_time", self.fetch_state_time),
-            ("execution_time", self.execution_time),
-            ("state_commit_time", self.state_commit_time),
-            ("receipt_time", self.receipt_time),
-            ("set_state_time", self.set_state_time),
-            ("get_head_time", self.get_head_time),
-            ("set_accessory_state_time", self.set_accessory_state_time),
-        ] {
-            TIMES
-                .with_label_values(&[stage])
-                .observe(time.as_secs_f64());
+        for (histogram, time) in TIMES.iter().zip([
+            self.total_time,
+            self.fetch_state_time,
+            self.execution_time,
+            self.state_commit_time,
+            self.receipt_time,
+            self.set_state_time,
+            self.get_head_time,
+            self.set_accessory_state_time,
+        ]) {
+            histogram.observe(time.as_secs_f64());
         }
     }
 }
@@ -100,6 +111,7 @@ mod tests {
                 r#"sov_evm_tx_seconds_sum{stage="set_accessory_state_time"} 0.004103"#,
                 r#"sov_evm_tx_seconds_sum{stage="set_state_time"} 0.004101"#,
                 r#"sov_evm_tx_seconds_sum{stage="state_commit_time"} 0.004099"#,
+                r#"sov_evm_tx_seconds_sum{stage="total_time"} 0.004096"#,
             ]
         );
     }
