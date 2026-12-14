@@ -375,8 +375,12 @@ impl Metric for AuthAndProcessMetrics {
         fn resolve(context: &str) -> Children {
             Children {
                 stages: STAGE_NAMES.map(|stage| STAGES.with_label_values(&[context, stage])),
-                counts: [0, 1, 2, 3].map(|i| COUNTS[i].with_label_values(&[context])),
-                seconds: [0, 1].map(|i| SECONDS[i].with_label_values(&[context])),
+                counts: COUNTS
+                    .each_ref()
+                    .map(|counter| counter.with_label_values(&[context])),
+                seconds: SECONDS
+                    .each_ref()
+                    .map(|counter| counter.with_label_values(&[context])),
             }
         }
         static KNOWN: std::sync::LazyLock<[Children; 3]> =
@@ -391,33 +395,33 @@ impl Metric for AuthAndProcessMetrics {
                 &unknown
             }
         };
-        for (histogram, timer) in children.stages.iter().zip([
-            &t.total_timer,
-            &t.auth,
-            &t.resolve_context_timer,
-            &t.check_uniqueness_timer,
-            &t.mark_tx_attempted_timer,
-            &t.attempt_tx_timer,
-            &t.reserve_gas_timer,
-            &t.refund_remaining_gas_timer,
-            &t.reward_prover_timer,
-        ]) {
+        let [total, auth, resolve_context, check_uniqueness, mark_tx_attempted, attempt_tx, reserve_gas, refund_remaining_gas, reward_prover] =
+            &children.stages;
+        for (histogram, timer) in [
+            (total, &t.total_timer),
+            (auth, &t.auth),
+            (resolve_context, &t.resolve_context_timer),
+            (check_uniqueness, &t.check_uniqueness_timer),
+            (mark_tx_attempted, &t.mark_tx_attempted_timer),
+            (attempt_tx, &t.attempt_tx_timer),
+            (reserve_gas, &t.reserve_gas_timer),
+            (refund_remaining_gas, &t.refund_remaining_gas_timer),
+            (reward_prover, &t.reward_prover_timer),
+        ] {
             // A stage that never ran must not count as a zero-length sample.
             if !matches!(timer, MaybeTimer::None) {
                 histogram.observe(timer.elapsed().as_secs_f64());
             }
         }
         let access = &t.attempt_tx_access_metrics;
-        for (counter, value) in children.counts.iter().zip([
-            access.total_reads,
-            access.total_read_misses,
-            access.total_read_bytes,
-            access.total_deserialize_bytes,
-        ]) {
-            counter.inc_by(value);
-        }
-        children.seconds[0].inc_by(access.total_read_timing.as_secs_f64());
-        children.seconds[1].inc_by(access.total_deserialize_timing.as_secs_f64());
+        let [reads, read_misses, read_bytes, deserialize_bytes] = &children.counts;
+        reads.inc_by(access.total_reads);
+        read_misses.inc_by(access.total_read_misses);
+        read_bytes.inc_by(access.total_read_bytes);
+        deserialize_bytes.inc_by(access.total_deserialize_bytes);
+        let [read, deserialize] = &children.seconds;
+        read.inc_by(access.total_read_timing.as_secs_f64());
+        deserialize.inc_by(access.total_deserialize_timing.as_secs_f64());
     }
 }
 

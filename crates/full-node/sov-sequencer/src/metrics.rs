@@ -255,35 +255,7 @@ impl Metric for PreferredSequencerChannelMetrics {
     }
 }
 
-#[derive(Debug)]
-pub struct PreferredSequencerChannelMetricsBatch {
-    pub metrics: Vec<PreferredSequencerChannelMetrics>,
-}
-
-impl Metric for PreferredSequencerChannelMetricsBatch {
-    fn measurement_name(&self) -> &'static str {
-        "sov_rollup_preferred_sequencer_channel"
-    }
-
-    fn track_in_prometheus(&self) {
-        for metric in &self.metrics {
-            metric.track_in_prometheus();
-        }
-    }
-
-    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        if self.metrics.is_empty() {
-            return Ok(());
-        }
-        for (i, metric) in self.metrics.iter().enumerate() {
-            metric.serialize_for_telegraf(buffer)?;
-            if i != (self.metrics.len() - 1) {
-                buffer.push(b'\n');
-            }
-        }
-        Ok(())
-    }
-}
+pub type PreferredSequencerChannelMetricsBatch = MetricBatch<PreferredSequencerChannelMetrics>;
 
 #[derive(Debug)]
 pub struct PreferredSequencerExecutorEventMetrics {
@@ -611,7 +583,7 @@ impl Metric for NonceBufferTimeoutQueueMetric {
         });
         static QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
             register_int_gauge!(
-                "sov_rollup_nonce_buffer_timeout_queue_queue_depth",
+                "sov_rollup_nonce_buffer_timeout_queue_depth",
                 "Items in the nonce buffer timeout queue"
             )
             .unwrap()
@@ -630,10 +602,7 @@ pub struct MetricBatch<M: Metric> {
 
 impl<M: Metric> Metric for MetricBatch<M> {
     fn measurement_name(&self) -> &'static str {
-        // Return empty string since each metric has its own name
-        // TODO: in practice measurement names are usually static, if this is always the case then
-        // we could refactor it to not take `&self` and use `M::measurement_name()` here. #2264
-        ""
+        self.metrics.first().map_or("", Metric::measurement_name)
     }
 
     fn track_in_prometheus(&self) {
@@ -694,6 +663,21 @@ impl<M: Metric + 'static> MetricBatcher<M> {
 #[cfg(test)]
 mod tests {
     use sov_metrics::Metric;
+
+    #[test]
+    fn channel_batch_uses_the_first_measurement_name() {
+        let mut batch = super::PreferredSequencerChannelMetricsBatch { metrics: vec![] };
+        assert_eq!(batch.measurement_name(), "");
+        batch.metrics.push(super::PreferredSequencerChannelMetrics {
+            reason: "test",
+            duration: std::time::Duration::ZERO,
+            channel_size: 1,
+        });
+        assert_eq!(
+            batch.measurement_name(),
+            "sov_rollup_preferred_sequencer_channel"
+        );
+    }
 
     #[test]
     fn slot_numbers_are_tracked_in_matching_gauges() {
