@@ -34,7 +34,7 @@ risc0-zkvm-platform = { workspace = true, features = ["export-syscalls"], option
 sp1-lib = { workspace = true, default-features = false, optional = true }
 
 chrono = { workspace = true, optional = true }
-prometheus = { version = "0.14", default-features = false, optional = true }
+prometheus = { workspace = true, optional = true }
 
 [dev-dependencies]
 sov-metrics = { path = ".", features = ["native"] }

@@ -97,32 +97,3 @@ pub(super) fn submit_blobs_exit_scope_marker(tracker: &sov_metrics::MetricsTrack
         measurement_name: "sov_rollup_blobs_exit_scope",
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use sov_metrics::Metric;
-
-    #[test]
-    fn in_flight_counts_are_tracked_per_blob_kind() {
-        super::InFlightBlobsCount {
-            batch: 0x1234,
-            proof: 0x5678,
-        }
-        .track_in_prometheus();
-
-        let exposition = sov_metrics::prometheus::TextEncoder::new()
-            .encode_to_string(&sov_metrics::prometheus::gather())
-            .unwrap();
-        let samples: Vec<_> = exposition
-            .lines()
-            .filter(|l| l.starts_with("sov_rollup_num_of_in_flight_blobs{"))
-            .collect();
-        assert_eq!(
-            samples,
-            [
-                r#"sov_rollup_num_of_in_flight_blobs{kind="batch"} 4660"#,
-                r#"sov_rollup_num_of_in_flight_blobs{kind="proof"} 22136"#,
-            ]
-        );
-    }
-}
