@@ -176,6 +176,60 @@ impl Metric for AggregatedRpcMetrics {
         }
         Ok(())
     }
+
+    // The per-window latency buckets are not exported: their bounds differ from
+    // `duration_buckets()`. The duration sum and call count give the mean.
+    fn track_in_prometheus(&self) {
+        static COUNTERS: std::sync::LazyLock<[prometheus::IntCounterVec; 6]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    (
+                        "calls",
+                        "Individually timed JSON-RPC calls (batches count once)",
+                    ),
+                    ("errors", "Timed JSON-RPC calls that returned an error"),
+                    ("batched_entries", "JSON-RPC calls made inside a batch"),
+                    (
+                        "failed_entries",
+                        "Batch entries whose response was an error",
+                    ),
+                    ("cancelled", "JSON-RPC calls dropped before completion"),
+                    ("notifications", "JSON-RPC notifications received"),
+                ]
+                .map(|(field, help)| {
+                    prometheus::register_int_counter_vec!(
+                        format!("sov_rollup_rpc_aggregated_{field}_total"),
+                        help,
+                        &["method", "is_ws"]
+                    )
+                    .unwrap()
+                })
+            });
+        static DURATION: std::sync::LazyLock<prometheus::CounterVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_counter_vec!(
+                    "sov_rollup_rpc_aggregated_duration_seconds_total",
+                    "Total time spent in timed JSON-RPC calls",
+                    &["method", "is_ws"]
+                )
+                .unwrap()
+            });
+        let labels = [self.method, if self.is_ws { "true" } else { "false" }];
+        let stats = &self.stats;
+        for (counter, value) in COUNTERS.iter().zip([
+            stats.calls,
+            stats.errors,
+            stats.batched_entries,
+            stats.failed_entries,
+            stats.cancelled,
+            stats.notifications,
+        ]) {
+            counter.with_label_values(&labels).inc_by(value);
+        }
+        DURATION
+            .with_label_values(&labels)
+            .inc_by(stats.total_duration_us as f64 / 1e6);
+    }
 }
 
 /// An individual RPC call that exceeded
@@ -213,6 +267,28 @@ impl Metric for SlowRpcCallMetrics {
             self.cancelled,
             self.duration.as_micros(),
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static DURATION: std::sync::LazyLock<prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_histogram_vec!(
+                    "sov_rollup_rpc_slow_calls_duration_seconds",
+                    "Duration of JSON-RPC calls slower than the slow-call threshold",
+                    &["method", "is_ws", "status", "cancelled"],
+                    super::duration_buckets()
+                )
+                .unwrap()
+            });
+        let status = self.error_code.unwrap_or(0).to_string();
+        DURATION
+            .with_label_values(&[
+                self.method,
+                if self.is_ws { "true" } else { "false" },
+                &status,
+                if self.cancelled { "true" } else { "false" },
+            ])
+            .observe(self.duration.as_secs_f64());
     }
 }
 

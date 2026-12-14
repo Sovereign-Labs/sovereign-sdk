@@ -318,4 +318,16 @@ impl Metric for CacheWarmUpMetrics {
             self.tx_channel_size,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static TX_CHANNEL_SIZE: std::sync::LazyLock<sov_metrics::prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_gauge!(
+                    "sov_sequencer_cache_warmup_tx_channel_size",
+                    "Transactions waiting in the cache warm-up channel"
+                )
+                .unwrap()
+            });
+        TX_CHANNEL_SIZE.set(self.tx_channel_size as i64);
+    }
 }

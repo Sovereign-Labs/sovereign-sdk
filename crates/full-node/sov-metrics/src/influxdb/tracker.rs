@@ -983,6 +983,57 @@ impl Metric for ZkVmExecutionChunk {
         )?;
         write_metadata_fields_for_telegraf(buffer, &self.metadata)
     }
+
+    fn track_in_prometheus(&self) {
+        static CALLS: std::sync::LazyLock<prometheus::IntCounterVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_counter_vec!(
+                    "sov_rollup_zkvm_calls_total",
+                    "Executions of a cycle-tracked function in the zkVM",
+                    &["name"]
+                )
+                .unwrap()
+            });
+        static CYCLES: std::sync::LazyLock<prometheus::IntCounterVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_counter_vec!(
+                    "sov_rollup_zkvm_cycles_total",
+                    "zkVM cycles spent in a cycle-tracked function",
+                    &["name"]
+                )
+                .unwrap()
+            });
+        static BYTES: std::sync::LazyLock<[prometheus::IntGaugeVec; 2]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    (
+                        "free_heap_bytes",
+                        "Free heap after the last execution of a cycle-tracked function",
+                    ),
+                    (
+                        "memory_used_bytes",
+                        "Memory kept by the last execution of a cycle-tracked function",
+                    ),
+                ]
+                .map(|(field, help)| {
+                    prometheus::register_int_gauge_vec!(
+                        format!("sov_rollup_zkvm_{field}"),
+                        help,
+                        &["name"]
+                    )
+                    .unwrap()
+                })
+            });
+        let name = [self.name.as_str()];
+        CALLS.with_label_values(&name).inc();
+        CYCLES.with_label_values(&name).inc_by(self.cycles_count);
+        BYTES[0]
+            .with_label_values(&name)
+            .set(self.free_heap_bytes as i64);
+        BYTES[1]
+            .with_label_values(&name)
+            .set(self.memory_used as i64);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1017,6 +1068,26 @@ impl Metric for ZkProvingTime {
             self.zk_circuit,
             self.proving_time.as_millis()
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static PROVING_TIME: std::sync::LazyLock<prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_histogram_vec!(
+                    "sov_rollup_zkvm_proving_time_seconds",
+                    "Wall-clock time to run the prover",
+                    &["is_success", "circuit"],
+                    super::duration_buckets()
+                )
+                .unwrap()
+            });
+        let circuit = match self.zk_circuit {
+            ZkCircuit::Inner => "Inner",
+            ZkCircuit::Outer => "Outer",
+        };
+        PROVING_TIME
+            .with_label_values(&[if self.is_success { "true" } else { "false" }, circuit])
+            .observe(self.proving_time.as_secs_f64());
     }
 }
 
@@ -1094,6 +1165,132 @@ impl Metric for tokio_metrics::RuntimeMetrics {
 
         Ok(())
     }
+
+    // Each value describes one sampling interval: counts are deltas, depths are current.
+    fn track_in_prometheus(&self) {
+        static WORKERS: std::sync::LazyLock<prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_gauge!(
+                    "sov_rollup_tokio_runtime_workers",
+                    "Worker threads of the tokio runtime"
+                )
+                .unwrap()
+            });
+        static GLOBAL_QUEUE_DEPTH: std::sync::LazyLock<prometheus::IntGauge> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_gauge!(
+                    "sov_rollup_tokio_runtime_global_queue_depth",
+                    "Tasks in the runtime's global queue"
+                )
+                .unwrap()
+            });
+        static PARKS: std::sync::LazyLock<prometheus::IntCounter> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_counter!(
+                    "sov_rollup_tokio_runtime_parks_total",
+                    "Times worker threads parked"
+                )
+                .unwrap()
+            });
+        static BUSY: std::sync::LazyLock<prometheus::Counter> = std::sync::LazyLock::new(|| {
+            prometheus::register_counter!(
+                "sov_rollup_tokio_runtime_busy_seconds_total",
+                "Time worker threads spent busy, summed over workers"
+            )
+            .unwrap()
+        });
+        WORKERS.set(self.workers_count as i64);
+        GLOBAL_QUEUE_DEPTH.set(self.global_queue_depth as i64);
+        PARKS.inc_by(self.total_park_count);
+        BUSY.inc_by(self.total_busy_duration.as_secs_f64());
+
+        #[cfg(tokio_unstable)]
+        {
+            static COUNTERS: std::sync::LazyLock<[prometheus::IntCounter; 6]> =
+                std::sync::LazyLock::new(|| {
+                    [
+                        ("noops", "Times worker threads unparked without work"),
+                        (
+                            "remote_schedules",
+                            "Tasks scheduled from outside the runtime",
+                        ),
+                        (
+                            "local_schedules",
+                            "Tasks scheduled onto a worker's local queue",
+                        ),
+                        ("polls", "Task polls"),
+                        (
+                            "budget_forced_yields",
+                            "Tasks forced to yield by the cooperative budget",
+                        ),
+                        (
+                            "io_driver_ready_events",
+                            "Ready events processed by the I/O driver",
+                        ),
+                    ]
+                    .map(|(field, help)| {
+                        prometheus::register_int_counter!(
+                            format!("sov_rollup_tokio_runtime_{field}_total"),
+                            help
+                        )
+                        .unwrap()
+                    })
+                });
+            static GAUGES: std::sync::LazyLock<[prometheus::IntGauge; 6]> =
+                std::sync::LazyLock::new(|| {
+                    [
+                        ("local_queue_depth", "Tasks in all workers' local queues"),
+                        (
+                            "max_local_queue_depth",
+                            "Tasks in the fullest worker's local queue",
+                        ),
+                        (
+                            "blocking_queue_depth",
+                            "Tasks waiting for a blocking thread",
+                        ),
+                        ("blocking_threads", "Blocking threads"),
+                        ("idle_blocking_threads", "Idle blocking threads"),
+                        ("live_tasks", "Tasks alive in the runtime"),
+                    ]
+                    .map(|(field, help)| {
+                        prometheus::register_int_gauge!(
+                            format!("sov_rollup_tokio_runtime_{field}"),
+                            help
+                        )
+                        .unwrap()
+                    })
+                });
+            static MEAN_POLL_DURATION: std::sync::LazyLock<prometheus::Gauge> =
+                std::sync::LazyLock::new(|| {
+                    prometheus::register_gauge!(
+                        "sov_rollup_tokio_runtime_mean_poll_duration_seconds",
+                        "Mean task poll duration in the last interval"
+                    )
+                    .unwrap()
+                });
+            for (counter, value) in COUNTERS.iter().zip([
+                self.total_noop_count,
+                self.num_remote_schedules,
+                self.total_local_schedule_count,
+                self.total_polls_count,
+                self.budget_forced_yield_count,
+                self.io_driver_ready_count,
+            ]) {
+                counter.inc_by(value);
+            }
+            for (gauge, value) in GAUGES.iter().zip([
+                self.total_local_queue_depth,
+                self.max_local_queue_depth,
+                self.blocking_queue_depth,
+                self.blocking_threads_count,
+                self.idle_blocking_threads_count,
+                self.live_tasks_count,
+            ]) {
+                gauge.set(value as i64);
+            }
+            MEAN_POLL_DURATION.set(self.mean_poll_duration.as_secs_f64());
+        }
+    }
 }
 
 /// Spawns a task to monitor tokio runtime metrics and submit them to the metrics tracker.
@@ -1146,5 +1343,20 @@ impl Metric for RateLimiterMetrics {
         )?;
 
         Ok(())
+    }
+
+    fn track_in_prometheus(&self) {
+        static COUNT: std::sync::LazyLock<prometheus::IntGaugeVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_gauge_vec!(
+                    "sov_rollup_rate_limiter_count",
+                    "Items held in a rate limiter's cache",
+                    &["limiter_type"]
+                )
+                .unwrap()
+            });
+        COUNT
+            .with_label_values(&[self.limiter_type])
+            .set(self.count as i64);
     }
 }

@@ -70,6 +70,50 @@ impl sov_metrics::Metric for RateLimiterCapacityMetrics {
 
         Ok(())
     }
+
+    // Routes and destinations come from the operator's monitoring config, so the labels are bounded.
+    fn track_in_prometheus(&self) {
+        static CAPACITY: std::sync::LazyLock<[sov_metrics::prometheus::GaugeVec; 3]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    (
+                        "max_capacity",
+                        "Maximum tokens the rate limiter lets through",
+                    ),
+                    (
+                        "current_capacity",
+                        "Tokens the rate limiter currently lets through",
+                    ),
+                    (
+                        "replenishment_per_slot",
+                        "Tokens added to the rate limiter's capacity per slot",
+                    ),
+                ]
+                .map(|(field, help)| {
+                    sov_metrics::prometheus::register_gauge_vec!(
+                        format!("sov_hyperlane_rate_limiter_capacity_{field}"),
+                        help,
+                        &["direction", "route_id", "remote_domain", "route_name"]
+                    )
+                    .unwrap()
+                })
+            });
+        let labels = [
+            self.direction.to_string(),
+            self.route_id.to_string(),
+            self.remote_domain.to_string(),
+            self.route_name.clone(),
+        ];
+        for (gauge, amount) in CAPACITY.iter().zip([
+            self.max_capacity,
+            self.current_capacity,
+            self.replenishment_per_slot,
+        ]) {
+            gauge
+                .with_label_values(&labels)
+                .set(scale(amount, self.decimals));
+        }
+    }
 }
 
 /// Scales a raw token amount to whole-token units using the token's decimals
@@ -125,6 +169,28 @@ mod tests {
         assert!(
             line.contains(r"route_name=USDC\ eth\,v2"),
             "spaces and commas in tag values must be escaped: {line}"
+        );
+    }
+
+    #[test]
+    fn capacity_is_tracked_per_route_and_direction() {
+        sample("USDC", 6).track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let samples: Vec<_> = exposition
+            .lines()
+            .filter(|line| {
+                line.starts_with("sov_hyperlane_rate_limiter_capacity_current_capacity{")
+            })
+            .collect();
+        assert_eq!(
+            samples,
+            [format!(
+                r#"sov_hyperlane_rate_limiter_capacity_current_capacity{{direction="inbound",remote_domain="4660",route_id="{}",route_name="USDC"}} 742.5"#,
+                WarpRouteId::from([0xab; 32])
+            )]
         );
     }
 }
