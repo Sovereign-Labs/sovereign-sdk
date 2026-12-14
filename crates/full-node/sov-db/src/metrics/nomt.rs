@@ -1,7 +1,12 @@
 use std::io::Write;
+use std::sync::LazyLock;
 
 use nomt::hasher::BinaryHasher;
 use nomt::Nomt;
+use sov_metrics::prometheus::{
+    register_gauge_vec, register_histogram_vec, register_int_counter_vec, register_int_gauge_vec,
+    GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec,
+};
 use sov_metrics::Metric;
 use sov_rollup_interface::reexports::digest;
 
@@ -92,48 +97,37 @@ impl Metric for NomtDbMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static HASH_TABLE: std::sync::LazyLock<[sov_metrics::prometheus::IntGaugeVec; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("ht_capacity", "Buckets in the NOMT hash table"),
-                    ("ht_occupied", "Occupied buckets in the NOMT hash table"),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_gauge_vec!(
-                        format!("sov_nomt_db_stats_{field}"),
-                        help,
-                        &["db"]
-                    )
+        static HASH_TABLE: LazyLock<[IntGaugeVec; 2]> = LazyLock::new(|| {
+            [
+                ("ht_capacity", "Buckets in the NOMT hash table"),
+                ("ht_occupied", "Occupied buckets in the NOMT hash table"),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge_vec!(format!("sov_nomt_db_stats_{field}"), help, &["db"])
                     .unwrap()
-                })
-            });
-        static PAGES: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("page_requests", "NOMT page requests"),
-                    (
-                        "page_cache_misses",
-                        "NOMT page requests that missed the page cache",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_counter_vec!(
-                        format!("sov_nomt_db_stats_{field}_total"),
-                        help,
-                        &["db"]
-                    )
+            })
+        });
+        static PAGES: LazyLock<[IntCounterVec; 2]> = LazyLock::new(|| {
+            [
+                ("page_requests", "NOMT page requests"),
+                (
+                    "page_cache_misses",
+                    "NOMT page requests that missed the page cache",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_counter_vec!(format!("sov_nomt_db_stats_{field}_total"), help, &["db"])
                     .unwrap()
-                })
-            });
-        static FETCH_TIME: std::sync::LazyLock<sov_metrics::prometheus::GaugeVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_gauge_vec!(
-                    "sov_nomt_db_stats_avg_fetch_time_seconds",
-                    "Mean NOMT fetch time since the database was opened",
-                    &["db", "kind"]
-                )
-                .unwrap()
-            });
+            })
+        });
+        static FETCH_TIME: LazyLock<GaugeVec> = LazyLock::new(|| {
+            register_gauge_vec!(
+                "sov_nomt_db_stats_avg_fetch_time_seconds",
+                "Mean NOMT fetch time since the database was opened",
+                &["db", "kind"]
+            )
+            .unwrap()
+        });
         let db = [self.db];
         HASH_TABLE[0]
             .with_label_values(&db)
@@ -205,25 +199,23 @@ impl Metric for NomtBeginSessionMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static OVERLAYS: std::sync::LazyLock<sov_metrics::prometheus::IntGaugeVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_int_gauge_vec!(
-                    "sov_nomt_begin_session_overlays",
-                    "Overlays a NOMT session was started on",
-                    &["db"]
-                )
-                .unwrap()
-            });
-        static INIT_TIME: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_nomt_begin_session_init_time_seconds",
-                    "Time to begin a NOMT session",
-                    &["db"],
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
+        static OVERLAYS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+            register_int_gauge_vec!(
+                "sov_nomt_begin_session_overlays",
+                "Overlays a NOMT session was started on",
+                &["db"]
+            )
+            .unwrap()
+        });
+        static INIT_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_nomt_begin_session_init_time_seconds",
+                "Time to begin a NOMT session",
+                &["db"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
         OVERLAYS
             .with_label_values(&[self.db])
             .set(self.overlays as i64);
@@ -279,16 +271,15 @@ impl Metric for StorageManagerFinalizationMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_storage_manager_finalization_seconds",
-                    "Time spent in each stage of storage manager finalization",
-                    &["stage"],
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_storage_manager_finalization_seconds",
+                "Time spent in each stage of storage manager finalization",
+                &["stage"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
         for (stage, time) in [
             ("prep", Some(self.preparation_time)),
             ("commit", Some(self.commit_time)),
@@ -355,31 +346,25 @@ impl Metric for PrunerMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static KEYS: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    ("keys_inspected", "Keys inspected by the pruner"),
-                    ("keys_to_prune", "Keys the pruner selected for removal"),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_counter_vec!(
-                        format!("sov_db_pruner_{field}_total"),
-                        help,
-                        &["db"]
-                    )
+        static KEYS: LazyLock<[IntCounterVec; 2]> = LazyLock::new(|| {
+            [
+                ("keys_inspected", "Keys inspected by the pruner"),
+                ("keys_to_prune", "Keys the pruner selected for removal"),
+            ]
+            .map(|(field, help)| {
+                register_int_counter_vec!(format!("sov_db_pruner_{field}_total"), help, &["db"])
                     .unwrap()
-                })
-            });
-        static TIME: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_db_pruner_time_seconds",
-                    "Time of one pruner pass",
-                    &["db"],
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
+            })
+        });
+        static TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_db_pruner_time_seconds",
+                "Time of one pruner pass",
+                &["db"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
         let db = [self.db];
         KEYS[0]
             .with_label_values(&db)
@@ -432,15 +417,14 @@ impl Metric for CompactionMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::GaugeVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_gauge_vec!(
-                    "sov_db_compaction_seconds",
-                    "Duration of the startup compaction of each database",
-                    &["db"]
-                )
-                .unwrap()
-            });
+        static TIMES: LazyLock<GaugeVec> = LazyLock::new(|| {
+            register_gauge_vec!(
+                "sov_db_compaction_seconds",
+                "Duration of the startup compaction of each database",
+                &["db"]
+            )
+            .unwrap()
+        });
         for (db, time) in [
             ("accessory", self.accessory_time),
             ("user", self.user_time),
@@ -512,16 +496,15 @@ impl Metric for CommitDetailedMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static TIMES: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_nomt_commit_detailed_seconds",
-                    "Time spent in each stage of committing state",
-                    &["stage"],
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_nomt_commit_detailed_seconds",
+                "Time spent in each stage of committing state",
+                &["stage"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
         for (stage, time) in [
             ("merklized_write_user", self.merklized_commit.write_user),
             ("merklized_write_kernel", self.merklized_commit.write_kernel),

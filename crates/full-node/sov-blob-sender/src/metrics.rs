@@ -1,5 +1,9 @@
 use std::io::Write;
+use std::sync::LazyLock;
 
+use sov_metrics::prometheus::{
+    register_histogram_vec, register_int_gauge_vec, HistogramVec, IntGaugeVec,
+};
 use sov_metrics::{write_escaped_field_value, Metric};
 use sov_modules_api::DaSpec;
 
@@ -28,16 +32,15 @@ impl<Da: DaSpec> Metric for InFlightBlobInfo<Da> {
 
     // Sampled every snapshot, so each blob is observed once per snapshot while in flight.
     fn track_in_prometheus(&self) {
-        static AGE: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram_vec!(
-                    "sov_rollup_in_flight_blobs_snapshot_age_seconds",
-                    "Age of each in-flight blob, sampled at every snapshot",
-                    &["kind", "was_resurrected"],
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
+        static AGE: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_in_flight_blobs_snapshot_age_seconds",
+                "Age of each in-flight blob, sampled at every snapshot",
+                &["kind", "was_resurrected"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
         AGE.with_label_values(&[
             if self.is_batch { "batch" } else { "proof" },
             if self.was_resurrected {
@@ -72,15 +75,14 @@ impl Metric for InFlightBlobsCount {
     }
 
     fn track_in_prometheus(&self) {
-        static IN_FLIGHT: std::sync::LazyLock<sov_metrics::prometheus::IntGaugeVec> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_int_gauge_vec!(
-                    "sov_rollup_num_of_in_flight_blobs",
-                    "Blobs submitted to DA and not yet finalized, by blob kind",
-                    &["kind"]
-                )
-                .unwrap()
-            });
+        static IN_FLIGHT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+            register_int_gauge_vec!(
+                "sov_rollup_num_of_in_flight_blobs",
+                "Blobs submitted to DA and not yet finalized, by blob kind",
+                &["kind"]
+            )
+            .unwrap()
+        });
         IN_FLIGHT
             .with_label_values(&["batch"])
             .set(self.batch as i64);

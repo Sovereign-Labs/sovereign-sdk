@@ -402,7 +402,10 @@ impl Metric for AuthAndProcessMetrics {
             &t.refund_remaining_gas_timer,
             &t.reward_prover_timer,
         ]) {
-            histogram.observe(timer.elapsed().as_secs_f64());
+            // A stage that never ran must not count as a zero-length sample.
+            if !matches!(timer, MaybeTimer::None) {
+                histogram.observe(timer.elapsed().as_secs_f64());
+            }
         }
         let access = &t.attempt_tx_access_metrics;
         for (counter, value) in children.counts.iter().zip([

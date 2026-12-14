@@ -1,5 +1,7 @@
 use std::io::Write;
+use std::sync::LazyLock;
 
+use sov_metrics::prometheus::{register_histogram, register_int_gauge, Histogram, IntGauge};
 use sov_metrics::Metric;
 
 /// Metrics tracking the depth of the STF info channel between the state manager and the ZK prover.
@@ -28,26 +30,22 @@ impl Metric for ZkStfInfoChannelMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static GAUGES: std::sync::LazyLock<[sov_metrics::prometheus::IntGauge; 2]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    (
-                        "channel_depth",
-                        "Items in the STF info channel to the ZK prover",
-                    ),
-                    (
-                        "channel_capacity",
-                        "Capacity of the STF info channel to the ZK prover",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_gauge!(
-                        format!("sov_rollup_zk_stf_info_channel_{field}"),
-                        help
-                    )
+        static GAUGES: LazyLock<[IntGauge; 2]> = LazyLock::new(|| {
+            [
+                (
+                    "channel_depth",
+                    "Items in the STF info channel to the ZK prover",
+                ),
+                (
+                    "channel_capacity",
+                    "Capacity of the STF info channel to the ZK prover",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge!(format!("sov_rollup_zk_stf_info_channel_{field}"), help)
                     .unwrap()
-                })
-            });
+            })
+        });
         GAUGES[0].set(self.channel_depth as i64);
         GAUGES[1].set(self.channel_capacity as i64);
     }
@@ -87,34 +85,29 @@ impl Metric for ZkProofManagerMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static GAUGES: std::sync::LazyLock<[sov_metrics::prometheus::IntGauge; 4]> =
-            std::sync::LazyLock::new(|| {
-                [
-                    (
-                        "proving_lag",
-                        "Slots between the latest received slot and the first unproven one",
-                    ),
-                    (
-                        "proofs_to_create",
-                        "Blocks in the current aggregation batch",
-                    ),
-                    (
-                        "slot_number",
-                        "Slot of the most recently received state transition",
-                    ),
-                    (
-                        "pending_agg_metadata",
-                        "Aggregated-proof metadata items waiting for the aggregator",
-                    ),
-                ]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_gauge!(
-                        format!("sov_rollup_zk_proof_manager_{field}"),
-                        help
-                    )
-                    .unwrap()
-                })
-            });
+        static GAUGES: LazyLock<[IntGauge; 4]> = LazyLock::new(|| {
+            [
+                (
+                    "proving_lag",
+                    "Slots between the latest received slot and the first unproven one",
+                ),
+                (
+                    "proofs_to_create",
+                    "Blocks in the current aggregation batch",
+                ),
+                (
+                    "slot_number",
+                    "Slot of the most recently received state transition",
+                ),
+                (
+                    "pending_agg_metadata",
+                    "Aggregated-proof metadata items waiting for the aggregator",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge!(format!("sov_rollup_zk_proof_manager_{field}"), help).unwrap()
+            })
+        });
         GAUGES[0].set(self.proving_lag as i64);
         GAUGES[1].set(self.proofs_to_create as i64);
         GAUGES[2].set(self.slot_number as i64);
@@ -144,15 +137,15 @@ impl Metric for ZkAggregatedProofMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static DURATION: std::sync::LazyLock<sov_metrics::prometheus::Histogram> =
-            std::sync::LazyLock::new(|| {
-                sov_metrics::prometheus::register_histogram!(
-                    "sov_rollup_zk_aggregated_proof_aggregation_duration_seconds",
-                    "Wall-clock time of a full aggregated proof cycle",
-                    sov_metrics::duration_buckets()
-                )
-                .unwrap()
-            });
+        static DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+            register_histogram!(
+                "sov_rollup_zk_aggregated_proof_aggregation_duration_seconds",
+                "Wall-clock time of a full aggregated proof cycle",
+                // Proofs take minutes, past the 42 s of `duration_buckets()`: 1 s to 4.5 h.
+                sov_metrics::prometheus::exponential_buckets(1.0, 2.0, 15).unwrap()
+            )
+            .unwrap()
+        });
         DURATION.observe(self.aggregation_duration_ms as f64 / 1e3);
     }
 }
@@ -180,21 +173,14 @@ impl Metric for PendingProverTasksMetric {
     }
 
     fn track_in_prometheus(&self) {
-        static GAUGES: std::sync::LazyLock<[sov_metrics::prometheus::IntGauge; 1]> =
-            std::sync::LazyLock::new(|| {
-                [(
-                    "count",
-                    "Proving tasks in flight in the parallel prover service",
-                )]
-                .map(|(field, help)| {
-                    sov_metrics::prometheus::register_int_gauge!(
-                        format!("sov_prover_service_pending_tasks_{field}"),
-                        help
-                    )
-                    .unwrap()
-                })
-            });
-        GAUGES[0].set(self.pending_tasks_count as i64);
+        static COUNT: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_prover_service_pending_tasks_count",
+                "Proving tasks in flight in the parallel prover service"
+            )
+            .unwrap()
+        });
+        COUNT.set(self.pending_tasks_count as i64);
     }
 }
 
