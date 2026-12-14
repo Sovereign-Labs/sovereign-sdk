@@ -298,7 +298,7 @@ impl Metric for CelestiaAdapterStateMeasurement {
                 ("gas_price", "Estimated Celestia gas price, in utia"),
                 (
                     "sync_distance",
-                    "Blocks the Celestia node is behind the network head",
+                    "Blocks remaining until the Celestia node reaches its sync target",
                 ),
             ]
             .map(|(field, help)| {
