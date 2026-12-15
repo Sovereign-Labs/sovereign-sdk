@@ -80,14 +80,27 @@ impl LedgerDb {
         cutoff: SlotNumber,
         max_slots: u64,
     ) -> anyhow::Result<LedgerPruneStats> {
+        let (batch, stats) = Self::collect_prune_batch(db.clone(), cutoff, max_slots)?;
+        db.write_schemas(&batch)?;
+        Ok(stats)
+    }
+
+    /// The read-only half of [`Self::prune_up_to`]: gathers the deletes without applying them,
+    /// so a caller can do the reads away from a latency-sensitive thread and write the batch
+    /// itself. An empty batch means there was nothing to prune.
+    pub fn collect_prune_batch(
+        db: Arc<DB>,
+        cutoff: SlotNumber,
+        max_slots: u64,
+    ) -> anyhow::Result<(SchemaBatch, LedgerPruneStats)> {
         anyhow::ensure!(max_slots > 0, "max_slots must be at least 1");
-        let reader = DeltaReader::new(db.clone(), Vec::new());
+        let reader = DeltaReader::new(db, Vec::new());
 
         let Some((oldest, _)) = reader.get_smallest::<SlotByNumber>()? else {
-            return Ok(LedgerPruneStats::default());
+            return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
         };
         if cutoff <= oldest {
-            return Ok(LedgerPruneStats::default());
+            return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
         }
         let target = cutoff.min(SlotNumber::new(oldest.get().saturating_add(max_slots)));
 
@@ -95,7 +108,7 @@ impl LedgerDb {
             Self::resolve_cutoffs(&reader, oldest)?,
             Self::resolve_cutoffs(&reader, target)?,
         ) else {
-            return Ok(LedgerPruneStats::default());
+            return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
         };
 
         let mut batch = SchemaBatch::new();
@@ -131,15 +144,15 @@ impl LedgerDb {
         }
 
         batch.put::<crate::schema::tables::StfInfoMetadata>(&LEDGER_PRUNED_UP_TO_ID, &to.slot)?;
-        db.write_schemas(&batch)?;
 
-        Ok(LedgerPruneStats {
+        let stats = LedgerPruneStats {
             slots: to.slot.get() - from.slot.get(),
             batches: to.batch.0 - from.batch.0,
             transactions: to.tx.0 - from.tx.0,
             events: to.event.0 - from.event.0,
             more_to_prune: to.slot < cutoff,
-        })
+        };
+        Ok((batch, stats))
     }
 
     /// Every event key the ledger has ever seen. `EventCountByKey` holds one row per event
