@@ -218,6 +218,9 @@ struct CheckpointAndReadTxn<S: Spec> {
     event_frontier: Option<EventFrontier>,
 }
 
+// Exempt from the crate-wide `unsafe_code` denial: see the soundness argument on
+// `lengthen_lifetime`.
+#[allow(unsafe_code)]
 impl<S: Spec> CheckpointAndReadTxn<S> {
     pub fn new(state_checkpoint: Arc<ConcurrentStateCheckpoint<S>>) -> Self {
         let (event_frontier, read_txn) = state_checkpoint.event_frontier_with_read_txn();
