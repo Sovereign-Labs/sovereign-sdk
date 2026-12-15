@@ -127,8 +127,6 @@ struct AdminGate<'a, S: Spec> {
 }
 
 impl<S: Spec> InjectedControlFlow<S> for AdminGate<'_, S> {
-    fn try_warm_up_cache(&mut self, _scratchpad: &mut state::TxScratchpad<S, StateCheckpoint<S>>) {}
-
     fn pre_flight<RT: Runtime<S>>(
         &self,
         runtime: &RT,
