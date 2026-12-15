@@ -5,15 +5,12 @@
 //! Sovereign SDK rollups.
 use crypto::{Risc0PublicKey, Risc0Signature};
 use risc0_zkvm::sha::Digest;
-#[cfg(not(target_os = "zkvm"))]
-use risc0_zkvm::Journal;
-#[cfg(not(target_os = "zkvm"))]
-use risc0_zkvm::Receipt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "zkvm"))]
-use sov_rollup_interface::zk::Proof;
+use sov_rollup_interface::zk::aggregated_proof::common::SerializedPubValues;
+use sov_rollup_interface::zk::aggregated_proof::{CodeCommitmentDecodeError, CodeCommitmentHash};
+use sov_rollup_interface::zk::SerializedZkProof;
 use sov_rollup_interface::zk::{CryptoSpec, ZkVerifier};
 use thiserror::Error;
 
@@ -33,6 +30,16 @@ pub mod metrics;
 /// Use the [`ZkvmHost::code_commitment`](sov_rollup_interface::zk::ZkvmHost) method to get the MethodId for a given binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Risc0MethodId([u32; 8]);
+
+impl sov_rollup_interface::zk::CodeCommitmentTrait for Risc0MethodId {
+    fn to_hash(&self) -> CodeCommitmentHash {
+        CodeCommitmentHash::from_u32_array(self.0)
+    }
+
+    fn try_from_hash(hash: CodeCommitmentHash) -> Result<Self, CodeCommitmentDecodeError> {
+        Ok(Self(hash.to_u32_array()?))
+    }
+}
 
 impl PartialEq<Digest> for Risc0MethodId {
     fn eq(&self, other: &Digest) -> bool {
@@ -93,18 +100,36 @@ impl ZkVerifier for Risc0Verifier {
     type CryptoSpec = Risc0CryptoSpec;
     type Error = anyhow::Error;
 
-    fn verify<T: DeserializeOwned>(
-        serialized_proof: &[u8],
+    fn verify_with_pub_values<T: DeserializeOwned>(
+        _public_values: &SerializedPubValues,
+        _code_commitment: &Self::CodeCommitment,
+    ) -> Result<T, Self::Error> {
+        // Risc0's `verify_with_pub_values` is only meaningful inside the guest.
+        unimplemented!(
+            "Risc0Verifier::verify_with_pub_values is only available inside the zkvm guest"
+        )
+    }
+
+    fn verify_with_proof<T: DeserializeOwned>(
+        serialized_proof: &SerializedZkProof,
         code_commitment: &Self::CodeCommitment,
     ) -> Result<T, Self::Error> {
-        let proof: Proof<Receipt, Option<Journal>> = bincode::deserialize(serialized_proof)?;
-        match proof {
-            Proof::PublicData(_) => anyhow::bail!("Risc0Verifier supports only full proofs"),
-            Proof::Full(receipt) => {
-                receipt.verify(code_commitment.0)?;
-                Ok(bincode::deserialize(&receipt.journal.bytes)?)
-            }
-        }
+        let receipt: risc0_zkvm::Receipt =
+            sov_rollup_interface::common::strict_bincode_deserialize(&serialized_proof.raw_proof)?;
+        receipt.verify(code_commitment.0)?;
+        Ok(sov_rollup_interface::common::strict_bincode_deserialize(
+            &receipt.journal.bytes,
+        )?)
+    }
+
+    fn extract_public_data<T: DeserializeOwned>(
+        serialized_proof: &SerializedZkProof,
+    ) -> Result<T, Self::Error> {
+        let receipt: risc0_zkvm::Receipt =
+            sov_rollup_interface::common::strict_bincode_deserialize(&serialized_proof.raw_proof)?;
+        Ok(sov_rollup_interface::common::strict_bincode_deserialize(
+            &receipt.journal.bytes,
+        )?)
     }
 }
 
@@ -120,7 +145,7 @@ impl sov_rollup_interface::zk::Zkvm for Risc0 {
     type Host = crate::host::Risc0Host<'static>;
 
     #[cfg(feature = "native")]
-    type Network = sov_rollup_interface::zk::NoopZkvmNetwork<crate::guest::Risc0Guest>;
+    type OuterHost = crate::host::Risc0Host<'static>;
 }
 
 #[cfg(target_os = "zkvm")]
@@ -131,9 +156,24 @@ impl ZkVerifier for Risc0Verifier {
 
     type Error = anyhow::Error;
 
-    fn verify<T: DeserializeOwned>(
-        _serialized_proof: &[u8],
+    fn verify_with_pub_values<T: DeserializeOwned>(
+        _public_values: &SerializedPubValues,
         _code_commitment: &Self::CodeCommitment,
+    ) -> Result<T, Self::Error> {
+        // Implement this method once risc0 supports recursion: issue #633
+        todo!("Implement once risc0 supports recursion: https://github.com/Sovereign-Labs/sovereign-sdk/issues/633")
+    }
+
+    fn verify_with_proof<T: DeserializeOwned>(
+        _serialized_proof: &SerializedZkProof,
+        _code_commitment: &Self::CodeCommitment,
+    ) -> Result<T, Self::Error> {
+        // Implement this method once risc0 supports recursion: issue #633
+        todo!("Implement once risc0 supports recursion: https://github.com/Sovereign-Labs/sovereign-sdk/issues/633")
+    }
+
+    fn extract_public_data<T: DeserializeOwned>(
+        _serialized_proof: &SerializedZkProof,
     ) -> Result<T, Self::Error> {
         // Implement this method once risc0 supports recursion: issue #633
         todo!("Implement once risc0 supports recursion: https://github.com/Sovereign-Labs/sovereign-sdk/issues/633")

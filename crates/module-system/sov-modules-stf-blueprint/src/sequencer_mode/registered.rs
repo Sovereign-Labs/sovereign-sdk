@@ -455,25 +455,7 @@ where
 
     let mut clean_scratchpad = checkpoint.to_tx_scratchpad();
 
-    // Optimistically execute each transaction in the batch.
-    // We need...
-    // - A pool of threads that can "run ahead" of the main thread
-    // - To periodically update the checkpoint that the worker threads are using
-    // - For each worker...
-    //   - Grab the next tx from the queue
-    //   - Update state from the broadcast channel
-    //   - Run the tx
-    //   - Send the result back to the main thread.
-    //
-    // For the main thread:
-    //   - For each tx...
-    //     - Check if optimistic results are available
-    //     - If so, do a consistency check (each read needs to match the latest value)
-    //        - If the check passes, apply the tx to the state
-    //        - If the check fails, discard the result and execute the tx on the main thread
-    for (idx, (raw_tx, mut injected_control_flow)) in batch_with_id.enumerate() {
-        injected_control_flow.try_warm_up_cache(&mut clean_scratchpad);
-
+    for (idx, (raw_tx, injected_control_flow)) in batch_with_id.enumerate() {
         // Authorize and process the transaction, handling sequencer rewards/penalties internally.
         // The caller is responsible for maintaining the global gas limit.
         let AuthAndProcessOutput {
@@ -498,6 +480,20 @@ where
         );
 
         let provisional_outcome = match outcome {
+            AuthAndProcessOutcome::RejectedByPreFlight => {
+                // Pre-flight rejections depend on the sequencer's local configuration, so they
+                // must never happen outside the sequencer, or execution becomes non-deterministic.
+                assert!(
+                    execution_context.is_sequencer(),
+                    "Transactions can only be rejected by pre-flight checks in the sequencer. This is a bug, please report it."
+                );
+                // The pre-flight hook has already responded for this transaction, so we skip
+                // `post_tx` and drop the transaction without affecting the batch.
+                let mut new_checkpoint = dirty_scratchpad.revert();
+                new_checkpoint.discard_revertable_storage_cache();
+                clean_scratchpad = new_checkpoint.to_tx_scratchpad();
+                continue;
+            }
             AuthAndProcessOutcome::IllegalSequencer { reason } => {
                 tracing::warn!(%reason, "Transaction could not be attempted due to sequencer error. If this error persists, check that your sequencer has sufficient funds");
                 ProvisionalSequencerOutcome::out_of_funds(
@@ -524,10 +520,20 @@ where
             AuthAndProcessOutcome::Applied {
                 transaction_consumption,
                 receipt,
-            } => ProvisionalSequencerOutcome::reward(
-                transaction_consumption.priority_fee().0,
-                receipt,
-            ),
+                #[cfg(feature = "native")]
+                sequencing_scratchpad,
+            } => {
+                let outcome = ProvisionalSequencerOutcome::reward(
+                    transaction_consumption.priority_fee().0,
+                    receipt,
+                );
+                #[cfg(feature = "native")]
+                let outcome = ProvisionalSequencerOutcome {
+                    sequencing_scratchpad,
+                    ..outcome
+                };
+                outcome
+            }
         };
 
         let provisional_reward = provisional_outcome.reward;
@@ -642,6 +648,9 @@ where
 enum AuthAndProcessOutcome<S: Spec> {
     /// The sequencer was not allowed to process this transaction
     IllegalSequencer { reason: OutOfFundsReason<S> },
+    /// The injected control flow rejected the transaction in its pre-flight hook. The
+    /// transaction is dropped as if it had never been submitted, and `post_tx` is not called.
+    RejectedByPreFlight,
     /// The transaction failed before execution started
     Skipped {
         error: TxProcessingError,
@@ -652,6 +661,8 @@ enum AuthAndProcessOutcome<S: Spec> {
     Applied {
         transaction_consumption: TransactionConsumption<S::Gas>,
         receipt: TransactionReceipt<S>,
+        #[cfg(feature = "native")]
+        sequencing_scratchpad: sov_modules_api::SequencingScratchpadContents,
     },
 }
 
@@ -723,6 +734,7 @@ where
         }
     };
 
+    // If the sequencer isn't bonded enough, reject the input.
     if sequencer_bond.amount() < max_tx_check_value {
         return AuthAndProcessOutput {
             outcome: AuthAndProcessOutcome::IllegalSequencer {
@@ -750,18 +762,33 @@ where
         };
     }
 
-    // In the conditions above, we ensured that both the sequencer bond and the remaining gas in the slot gas meter exceed `max_tx_check_costs`.
+    // In the conditions above, we ensured that both the sequencer bond exceeds `max_tx_check_costs`, so it's safe to reserve up to the min of max_tx_check_costs or the slot gas limit.
     // Initialize `pre_exec_gas_meter` with `max_tx_check_costs` gas.
-    let pre_exec_gas_meter = BasicGasMeter::new_with_gas(max_tx_check_costs, gas_price);
+    let pre_exec_gas_meter = BasicGasMeter::new_with_gas(
+        GasArray::calculate_min(slot_gas, max_tx_check_costs),
+        gas_price,
+    );
 
     let mut pre_exec_working_set: PreExecWorkingSet<S, _> =
         scratchpad.to_pre_exec_working_set(pre_exec_gas_meter);
 
-    // Charge gas for all the checks in the `process_tx_and_reward_prover`.
-    // SAFETY: We can unwrap here because, we asserted that max_tx_check_costs > process_tx_pre_exec_checks_gas.
-    pre_exec_working_set
+    // Charge gas for all the checks in the `process_tx_and_reward_prover`. It this fails, it's because we couldn't reserve the full slot gas limit just.
+    if pre_exec_working_set
         .charge_gas(<S as GasSpec>::process_tx_pre_exec_checks_gas())
-        .expect("The gas meter should be able to charge the pre-execution checks");
+        .is_err()
+    {
+        let (scratchpad, _pre_exec_gas_meter) = pre_exec_working_set.to_scratchpad_and_gas_meter();
+        return AuthAndProcessOutput {
+            outcome: AuthAndProcessOutcome::IllegalSequencer {
+                reason: OutOfFundsReason::SlotGasLimitExhausted {
+                    max_tx_check_gas: max_tx_check_costs,
+                    remaining_slot_gas: slot_gas,
+                },
+            },
+            scratchpad,
+            gas_used: <S as Spec>::Gas::zero(),
+        };
+    }
 
     timings.auth.start();
     let authentication_result =
@@ -853,6 +880,13 @@ where
     let (tx_result, mut scratchpad, pre_exec_gas_meter) = process_tx_result;
 
     match tx_result {
+        // The pre-flight rejection is sequencer policy, not a property of the transaction, so
+        // the sequencer is not penalized and no receipt is created.
+        Err((TxProcessingError::RejectedByPreFlight, _)) => AuthAndProcessOutput {
+            outcome: AuthAndProcessOutcome::RejectedByPreFlight,
+            scratchpad,
+            gas_used: pre_exec_gas_meter.gas_info().gas_used,
+        },
         Err((error, raw_tx)) => {
             penalize_sequencer(
                 runtime,
@@ -876,6 +910,8 @@ where
         Ok(ApplyTxResult {
             transaction_consumption,
             receipt,
+            #[cfg(feature = "native")]
+            sequencing_scratchpad,
         }) => {
             // The gas_used in the receipt is the sum of pre_exec_gas_meter.gas_used and the gas consumed during transaction execution.
             let gas_used = get_gas_used(&receipt);
@@ -886,6 +922,8 @@ where
                 outcome: AuthAndProcessOutcome::Applied {
                     receipt,
                     transaction_consumption,
+                    #[cfg(feature = "native")]
+                    sequencing_scratchpad,
                 },
             }
         }

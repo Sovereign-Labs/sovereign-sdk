@@ -10,14 +10,14 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sov_address::{EthereumAddress, FromVmAddress};
+use sov_hyperlane_integration::HyperlaneAddress;
 use sov_modules_api::capabilities::{
     self, BatchFromUnregisteredSequencer, TransactionAuthenticator, UnregisteredAuthenticationError,
 };
-use sov_modules_api::macros::config_value;
 use sov_modules_api::Base58Address;
 use sov_modules_api::{
     DispatchCall, FullyBakedTx, GetGasPrice, ProvableStateReader, RawTx, Runtime, Spec,
-    VersionReader,
+    VersionReader, CHAIN_NAME,
 };
 use sov_state::User;
 use std::marker::PhantomData;
@@ -43,7 +43,7 @@ pub struct EvmAndSolanaOffchainAuthenticator<S, Rt>(PhantomData<(S, Rt)>);
 impl<S, Rt> TransactionAuthenticator<S> for EvmAndSolanaOffchainAuthenticator<S, Rt>
 where
     S: Spec,
-    S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address>,
+    S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
     Rt: Runtime<S> + DispatchCall<Spec = S>,
     <Rt as DispatchCall>::Decodable: Serialize + DeserializeOwned,
 {
@@ -75,7 +75,7 @@ where
         match input {
             EvmAndSolanaOffchainAuthenticatorInput::Evm(tx) => {
                 let (tx_and_raw_hash, auth_data, runtime_call) =
-                    sov_evm::authenticate::<_, _>(&tx.data, state)?;
+                    sov_evm::authenticate::<_, _>(&tx.data, &Rt::chain_hash(), state)?;
 
                 Ok((
                     tx_and_raw_hash,
@@ -87,8 +87,8 @@ where
                 let (tx_and_raw_hash, auth_data, runtime_call) =
                     sov_solana_offchain_auth::authentication::authenticate::<_, S, Rt>(
                         &tx.data,
-                        &Rt::CHAIN_HASH,
-                        config_value!("CHAIN_NAME"),
+                        &Rt::chain_hash(),
+                        CHAIN_NAME.as_str(),
                         state,
                     )?;
 
@@ -102,7 +102,7 @@ where
                 let (tx_and_raw_hash, auth_data, runtime_call) =
                     sov_modules_api::capabilities::authenticate::<_, S, Rt>(
                         &tx.data,
-                        &Rt::CHAIN_HASH,
+                        &Rt::chain_hash(),
                         state,
                     )?;
 
@@ -178,8 +178,8 @@ where
                 let (tx_and_raw_hash, auth_data, runtime_call) =
                     sov_solana_offchain_auth::authentication::authenticate::<Accessor, S, Rt>(
                         &tx.data,
-                        &Rt::CHAIN_HASH,
-                        config_value!("CHAIN_NAME"),
+                        &Rt::chain_hash(),
+                        CHAIN_NAME.as_str(),
                         state,
                     )?;
                 Ok((
@@ -190,7 +190,7 @@ where
             }
             Self::Input::Evm(tx) => {
                 let (tx_and_raw_hash, auth_data, runtime_call) =
-                    sov_evm::authenticate::<_, _>(&tx.data, state)?;
+                    sov_evm::authenticate::<_, _>(&tx.data, &Rt::chain_hash(), state)?;
                 Ok((
                     tx_and_raw_hash,
                     auth_data,

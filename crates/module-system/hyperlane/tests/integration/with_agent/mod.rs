@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use base64::prelude::BASE64_STANDARD;
@@ -39,11 +38,10 @@ use sov_modules_api::macros::config_value;
 use sov_modules_api::{
     CryptoSpec, DispatchCall, HexHash, HexString, RawTx, Runtime, SafeVec, Spec,
 };
-use sov_test_utils::docker::pull_image_with_retries;
+use sov_test_utils::docker::prepull_image_best_effort;
 use sov_test_utils::{default_test_signed_transaction, TestSpec, TestUser};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::GenericImage;
-use testcontainers::ImageExt;
 use testcontainers_modules::anvil::AnvilNode;
 use tokio_stream::StreamExt;
 
@@ -741,9 +739,7 @@ async fn regenerate_anvil_core_state() {
     let _ = std::fs::remove_file(&temp_state_path);
     let _ = std::fs::remove_file(&state_path);
 
-    pull_image_with_retries(GenericImage::new("ghcr.io/foundry-rs/foundry", "v1.3.6"))
-        .await
-        .expect("Failed to pull anvil image");
+    prepull_image_best_effort(GenericImage::new("ghcr.io/foundry-rs/foundry", "v1.3.6")).await;
 
     let anvil = AnvilNode::default()
         .with_chain_id(EVM_CHAIN_ID as u64)
@@ -806,7 +802,7 @@ fn encode_call(
         key,
         call_message,
         generation(),
-        &<TestRuntime<TestSpec> as Runtime<TestSpec>>::CHAIN_HASH,
+        &<TestRuntime<TestSpec> as Runtime<TestSpec>>::chain_hash(),
     );
 
     RawTx::new(borsh::to_vec(&tx).unwrap())
@@ -876,8 +872,15 @@ fn tx_set_relayer_config(relayer: &TestUser<TestSpec>) -> RawTx {
 }
 
 fn generation() -> u64 {
-    static GENERATION: AtomicU64 = AtomicU64::new(0);
-    GENERATION.fetch_add(1, Ordering::Relaxed)
+    // The dockerized Hyperlane agent uses Unix milliseconds for generations.
+    // Keep test-created transactions in the same range for shared credentials.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time should be after the Unix epoch");
+
+    now.as_secs()
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(now.subsec_millis()))
 }
 
 async fn anvil_rpc_value(port: u16, method: &str, params: Value) -> Value {

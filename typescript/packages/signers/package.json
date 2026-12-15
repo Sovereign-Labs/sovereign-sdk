@@ -1,6 +1,6 @@
 {
   "name": "@sovereign-sdk/signers",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Signer interface and default implementations for use with Sovereign SDK applications",
   "scripts": {
     "build": "tsup",
@@ -9,7 +9,10 @@
     "lint": "biome lint",
     "test": "vitest run"
   },
-  "repository": "github:Sovereign-Labs/sovereign-sdk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sovereign-Labs/sovereign-sdk.git"
+  },
   "files": ["dist", "README.md", "package.json"],
   "exports": {
     ".": {

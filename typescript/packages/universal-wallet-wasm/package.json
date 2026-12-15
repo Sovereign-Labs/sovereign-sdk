@@ -1,13 +1,16 @@
 {
   "name": "@sovereign-sdk/universal-wallet-wasm",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "scripts": {
     "build": "pnpm run compile:node && pnpm run compile:esm && ./scripts/ensure_module_types.sh",
     "compile:esm": "wasm-pack build --target bundler --release --out-dir dist/esm",
     "compile:node": "wasm-pack build --target nodejs --release --out-dir dist/node",
     "test": "vitest run --project unit"
   },
-  "repository": "github:Sovereign-Labs/sovereign-sdk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sovereign-Labs/sovereign-sdk.git"
+  },
   "files": [
     "dist/**/*",
     "!dist/**/.gitignore",

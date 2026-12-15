@@ -18,7 +18,7 @@ use sov_metrics::{track_metrics, HttpMetrics};
 use sov_modules_api::capabilities::TransactionAuthenticator;
 use sov_modules_api::macros::config_value;
 use sov_modules_api::runtime::Runtime;
-use sov_modules_api::{FullyBakedTx, RawTx, RuntimeEventProcessor, RuntimeEventResponse};
+use sov_modules_api::{CredentialId, RawTx, RuntimeEventProcessor, RuntimeEventResponse, Spec};
 use sov_rest_utils::handle_bad_ws_request;
 use sov_rest_utils::{
     errors, preconfigured_router_layers, serve_generic_ws_subscription,
@@ -29,11 +29,12 @@ use sov_rest_utils::{get_client_ip, WsMessage};
 use sov_rollup_interface::da::{DaBlobHash, DaSpec};
 use sov_rollup_interface::node::da::DaService;
 use sov_rollup_interface::TxHash;
-use tokio::sync::watch::Receiver;
+use sov_shutdown::PrimaryShutdownController;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::common::{error_not_fully_synced, AcceptedTx, Sequencer, SubscriptionStreamError};
+use crate::preferred::InvalidEventRange;
 use crate::TxStatus;
 
 /// Interval between ping frames sent to the client for keepalive.
@@ -41,6 +42,14 @@ const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Maximum time to wait for a pong response before considering the connection dead.
 const PONG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn list_events_error_response(error: anyhow::Error) -> axum::response::Response {
+    if error.is::<InvalidEventRange>() {
+        errors::bad_request_400("Invalid event range", error)
+    } else {
+        errors::database_error_500("Unable to retrieve events").into_response()
+    }
+}
 
 /// Emits HTTP metrics for a WebSocket message.
 fn emit_ws_metrics(
@@ -51,7 +60,7 @@ fn emit_ws_metrics(
     track_metrics(|tracker| {
         let point = HttpMetrics {
             request_method: http::Method::GET,
-            request_uri: http::Uri::from_static("/sequencer/txs/submit/ws"),
+            request_path: "/sequencer/txs/submit/ws".to_owned(),
             response_status,
             response_body_size,
             handler_processing_time,
@@ -131,30 +140,33 @@ impl CompressionQuery {
 #[derivative(Clone(bound = ""))]
 pub struct SequencerApis<Seq: Sequencer> {
     sequencer: Seq,
-    shutdown_receiver: Receiver<()>,
+    primary_shutdown: PrimaryShutdownController,
 }
 
 impl<Seq: Sequencer> SequencerApis<Seq> {
     /// Creates a new Axum router for this sequencer.
-    pub fn rest_api_server(sequencer: Seq, shutdown_receiver: Receiver<()>) -> axum::Router<()> {
+    pub fn rest_api_server(
+        sequencer: Seq,
+        primary_shutdown: PrimaryShutdownController,
+    ) -> axum::Router<()> {
         let state = Self {
             sequencer,
-            shutdown_receiver,
+            primary_shutdown,
         };
 
         let router = axum::Router::new()
             .route("/sequencer/txs", axum::routing::post(Self::axum_accept_tx))
             .route("/sequencer/ready", axum::routing::get(Self::axum_get_ready))
             .route(
-                "/sequencer/txs/:tx_hash/status",
+                "/sequencer/txs/{tx_hash}/status",
                 axum::routing::get(Self::axum_get_tx_status),
             )
             .route(
-                "/sequencer/txs/:tx_hash",
+                "/sequencer/txs/{tx_hash}",
                 axum::routing::get(Self::axum_get_tx),
             )
             .route(
-                "/sequencer/txs/:tx_hash/ws",
+                "/sequencer/txs/{tx_hash}/ws",
                 axum::routing::get(Self::axum_get_tx_ws),
             )
             .route(
@@ -170,7 +182,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                 axum::routing::get(Self::axum_ws_submit_tx),
             )
             .route(
-                "/sequencer/unstable/events/:eventId",
+                "/sequencer/unstable/events/{eventId}",
                 axum::routing::get(Self::axum_get_event),
             )
             .route(
@@ -209,10 +221,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
         // Send a message with the initial status of the transaction,
         // without waiting for it to change for the first time.
         let initial_status = self.sequencer.tx_status(&tx_hash).await?;
-        let ws_msg = ws::Message::Text(serde_json::to_string(&TxInfo {
-            id: tx_hash,
-            status: initial_status,
-        })?);
+        let ws_msg = ws::Message::Text(
+            serde_json::to_string(&TxInfo {
+                id: tx_hash,
+                status: initial_status,
+            })?
+            .into(),
+        );
         socket.send(ws_msg).await?;
 
         Ok(())
@@ -235,7 +250,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
         let ws = ws.max_message_size(config_value!("MAX_TX_SIZE") * 2);
 
         Ok(ws.on_upgrade(move |mut socket| async move {
-            let mut shutdown_receiver = state.shutdown_receiver.clone();
+            let shutdown_receiver = state.primary_shutdown.clone();
             // Channel sends pre-serialized JSON strings to avoid double serialization
             let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<String>(10);
             // Use interval_at to delay the first ping until after a full interval of inactivity
@@ -325,7 +340,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                                 break;
                             }
                             Some(Ok(ws::Message::Pong(data))) => {
-                                if awaiting_pong.is_some_and(|expected| data == expected) {
+                                if awaiting_pong.is_some_and(|expected| *data == expected) {
                                     awaiting_pong = None;
                                     ping_interval.reset();
                                     tracing::trace!("Received valid pong from client");
@@ -353,7 +368,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                         let Some(msg) = outbound_msg else {
                             break;
                         };
-                        if let Err(err) = socket.send(ws::Message::Text(msg)).await {
+                        if let Err(err) = socket.send(ws::Message::Text(msg.into())).await {
                             tracing::warn!(?err, ip_addr=%ip_addr, "Error sending ws message to client");
                             should_drain = false;
                             break;
@@ -371,7 +386,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
 
                         ping_counter = ping_counter.wrapping_add(1);
                         let ping_data = ping_counter.to_le_bytes();
-                        if let Err(err) = socket.send(ws::Message::Ping(ping_data.to_vec())).await {
+                        if let Err(err) = socket.send(ws::Message::Ping(ping_data.to_vec().into())).await {
                             tracing::warn!(?err, "Failed to send ping - disconnecting client");
                             should_drain = false;
                             break;
@@ -380,7 +395,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                         awaiting_pong = Some(ping_data);
                         tracing::trace!("Sent ping to client");
                     }
-                    _ = shutdown_receiver.changed() => break,
+                    _ = shutdown_receiver.wait_for_shutdown() => break,
                 }
             }
 
@@ -390,13 +405,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             // Wait up to 5 seconds for any remaining in-flight txs to return responses, forwarding them to the client.
             if should_drain {
                 while let Ok(Some(msg)) = tokio::time::timeout(std::time::Duration::from_secs(5), outbound_rx.recv()).await {
-                    if let Err(err) = socket.send(ws::Message::Text(msg)).await {
+                    if let Err(err) = socket.send(ws::Message::Text(msg.into())).await {
                         tracing::warn!(?err, ip_addr=%ip_addr, "Error sending ws message to client");
                         break;
                     }
                 }
             }
-            socket.close().await.ok();
+            socket.send(ws::Message::Close(None)).await.ok();
         }))
     }
 
@@ -453,7 +468,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                 .await
                 .ok();
 
-            serve_generic_ws_subscription(socket, subscription, state.shutdown_receiver.clone())
+            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
                 .await;
         })
     }
@@ -495,7 +510,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             errors::database_error_500("Unable to retrieve transaction").into_response()
         })?;
         if let Some(tx) = tx {
-            let tx: ApiAcceptedTx<_> = tx.into();
+            let tx = ApiAcceptedTx::<_>::from_accepted_tx::<Seq::Rt, Seq::Spec>(tx);
             Ok(tx.into())
         } else {
             Err(errors::not_found_404("Transaction", tx_hash.0))
@@ -559,7 +574,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             serve_generic_ws_subscription_with_config(
                 socket,
                 stream,
-                state.shutdown_receiver.clone(),
+                state.primary_shutdown.clone(),
                 config,
             )
             .await;
@@ -580,7 +595,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             serve_generic_ws_subscription_with_config(
                 socket,
                 stream,
-                state.shutdown_receiver.clone(),
+                state.primary_shutdown.clone(),
                 config,
             )
             .await;
@@ -615,13 +630,13 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             let stream = broadcast_to_subscription_stream(
                 state.sequencer.subscribe_blobs_from_blob_sender().await,
             );
-            serve_generic_ws_subscription(socket, stream, state.shutdown_receiver.clone()).await;
+            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
         })
     }
 
     #[cfg(feature = "test-utils")]
-    async fn axum_force_close_batch(state: State<Self>) -> ApiResult<()> {
-        state
+    async fn axum_force_close_batch(state: State<Self>) -> ApiResult<bool> {
+        let result = state
             .sequencer
             .force_close_current_batch()
             .await
@@ -630,8 +645,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
                 errors::internal_server_error_response_500("Unable to force close batch")
                     .into_response()
             })?;
-
-        Ok(().into())
+        Ok(result.into())
     }
 
     #[cfg(feature = "test-utils")]
@@ -643,7 +657,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             let stream = broadcast_to_subscription_stream(
                 state.sequencer.subscribe_state_updates_unstable().await,
             );
-            serve_generic_ws_subscription(socket, stream, state.shutdown_receiver.clone()).await;
+            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
         })
     }
 
@@ -656,7 +670,7 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
             let stream = broadcast_to_subscription_stream(
                 state.sequencer.subscribe_forced_tx_batches_unstable().await,
             );
-            serve_generic_ws_subscription(socket, stream, state.shutdown_receiver.clone()).await;
+            serve_generic_ws_subscription(socket, stream, state.primary_shutdown.clone()).await;
         })
     }
 
@@ -704,10 +718,11 @@ impl<Seq: Sequencer> SequencerApis<Seq> {
         // This is now fixed.
         let end = start.saturating_add(pagination.size as u64);
 
-        let events =
-            state.sequencer.list_events(start..end).await.map_err(|_| {
-                errors::database_error_500("Unable to retrieve events").into_response()
-            })?;
+        let events = state
+            .sequencer
+            .list_events(start..end)
+            .await
+            .map_err(list_events_error_response)?;
         let next_cursor = start + events.len() as u64;
         let response = PaginatedResponse {
             items: events,
@@ -756,19 +771,50 @@ pub struct TxInfoWithConfirmation<DaTransactionId, Confirmation> {
 pub struct ApiAcceptedTx<Confirmation> {
     /// The hex encoded transaction hash
     pub id: TxHash,
+    /// Credential identifier captured during sequencer ingress authentication.
+    /// Omitted when unavailable, including for transactions reconstructed from ledger history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<CredentialId>,
     /// Transaction body
-    pub tx: FullyBakedTx,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx: Option<serde_json::Value>,
     /// The confirmation data
     #[serde(flatten)]
     pub confirmation: Confirmation,
 }
 
-impl<C> From<AcceptedTx<C>> for ApiAcceptedTx<C> {
-    fn from(tx: AcceptedTx<C>) -> Self {
+impl<C> ApiAcceptedTx<C> {
+    /// Converts an [`AcceptedTx`] into an [`ApiAcceptedTx`].
+    pub fn from_accepted_tx<Rt: Runtime<S>, S: Spec>(tx: AcceptedTx<C>) -> Self {
+        let tx_json = Rt::Auth::decode_serialized_tx(&tx.tx).ok().map(|tx| {
+            serde_json::to_value(Rt::wrap_call(tx)).expect("Txs must be json serializable")
+        });
         Self {
             id: tx.tx_hash,
-            tx: tx.tx,
+            credential_id: tx.credential_id,
+            tx: tx_json,
             confirmation: tx.confirmation,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_event_range_maps_to_bad_request() {
+        let response = list_events_error_response(InvalidEventRange { start: 2, end: 1 }.into());
+
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["message"], "Invalid event range");
+        assert_eq!(
+            body["details"]["error"],
+            "Invalid event range 2..1: range start must not be greater than range end"
+        );
     }
 }

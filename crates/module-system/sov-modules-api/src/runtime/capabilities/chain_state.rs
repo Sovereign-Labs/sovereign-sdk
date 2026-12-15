@@ -56,6 +56,19 @@ pub trait ChainState {
         state: &mut KernelStateAccessor<'_, Self::Spec>,
     );
 
+    /// Updates the rollup's time oracle from the timestamp attached to a transaction by the
+    /// preferred sequencer.
+    ///
+    /// Invoked by the STF before dispatching every preferred-sequencer transaction that carries
+    /// a timestamp in its sequencing data. Implementations must be best-effort and deterministic:
+    /// invalid, overflowing, or regressing timestamps must be ignored rather than rejected, since
+    /// an error reverts the transaction.
+    fn update_oracle_time(
+        &mut self,
+        timestamp: crate::HDTimestamp,
+        state: &mut impl crate::TxState<Self::Spec>,
+    ) -> anyhow::Result<()>;
+
     /// Returns the base fee per gas accessible at the current *visible* slot.
     ///
     /// ## Note
@@ -80,16 +93,6 @@ pub trait ChainState {
         state: &mut Reader,
     ) -> bool;
 
-    /// Returns the slot gas limit accessible at the current *virtual* slot.
-    fn block_gas_limit<
-        Reader: VersionReader
-            + StateReader<User, Error = Infallible>
-            + StateReader<Kernel, Error = Infallible>,
-    >(
-        &self,
-        state: &mut Reader,
-    ) -> Option<<Self::Spec as Spec>::Gas>;
-
     /// Returns the visible root hash accessible at the requested rollup height
     ///
     /// ## Note
@@ -109,6 +112,24 @@ pub trait ChainState {
         &self,
         state: &mut Reader,
     ) -> OperatingMode;
+
+    /// Returns the DA height at which the rollup performed genesis, or `None`
+    /// if genesis has not yet been executed.
+    fn genesis_da_height<
+        Reader: VersionReader
+            + StateReader<User, Error = Infallible>
+            + StateReader<Kernel, Error = Infallible>,
+    >(
+        &self,
+        state: &mut Reader,
+    ) -> Option<u64>;
+
+    /// Returns the global on-chain state schema version.
+    #[cfg(feature = "native")]
+    fn state_version<Reader: StateReader<sov_state::Accessory, Error = Infallible>>(
+        &self,
+        state: &mut Reader,
+    ) -> u64;
 
     /// Returns the visible root hash accessible at the requested rollup height using the accessory state.
     ///

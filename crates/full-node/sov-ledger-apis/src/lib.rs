@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use sov_db::schema::types::{BatchNumber, EventNumber, TxNumber};
 use sov_modules_api::da::Time;
+use sov_modules_api::rpc::LedgerStateProviderExt;
 pub use sov_modules_api::ApiTxEffect as TxEffect;
 use sov_modules_api::{EventModuleName, FullyBakedTx, RuntimeEventResponse};
 use sov_rest_utils::errors::ReportableWsError;
@@ -23,7 +24,7 @@ use sov_rest_utils::errors::{
 };
 use sov_rest_utils::{
     json_obj, preconfigured_router_layers, serve_generic_ws_subscription, ApiResult, ErrorObject,
-    PageSelection, Pagination, Path, Query,
+    PageSelection, PaginatedResponse, Pagination, Path, Query,
 };
 use sov_rollup_interface::common::{HexHash, HexString, SlotNumber};
 use sov_rollup_interface::node::ledger_api::{
@@ -31,10 +32,16 @@ use sov_rollup_interface::node::ledger_api::{
     FinalityStatus, IncludeChildren, ItemOrHash, LedgerStateProvider, QueryMode, SlotIdAndOffset,
     SlotIdentifier, SlotResponse, TxIdAndOffset, TxIdentifier, TxResponse,
 };
-use sov_rollup_interface::stf::TxReceiptContents;
-use tokio::sync::watch;
+use sov_rollup_interface::stf::{EventKey, TxReceiptContents};
+use sov_shutdown::PrimaryShutdownController;
 
 type PathMap = Path<HashMap<String, NumberOrHash>>;
+
+/// Maximum value of `page[cursor]` accepted on the prefix path of `list_events`.
+/// Bounds per-request work since the current implementation re-reads everything
+/// from event 0 on every page. Until prefix iteration is pushed down into the
+/// storage layer, deeper cursors are rejected with 400.
+const PREFIX_MAX_START: u64 = 10_000;
 
 /// Error to be returned when our bespoke path captures parser fails.
 fn bad_path_error(key: &str) -> Response {
@@ -81,12 +88,12 @@ pub struct LedgerRoutes<T, B, Tx, E> {
 #[derive(Clone)]
 pub struct LedgerState<T: LedgerStateProvider + Clone + Send + Sync + 'static> {
     pub ledger: T,
-    pub shutdown_receiver: watch::Receiver<()>,
+    pub primary_shutdown: PrimaryShutdownController,
 }
 
 impl<T, B, TxReceipt, E> LedgerRoutes<T, B, TxReceipt, E>
 where
-    T: LedgerStateProvider + Clone + Send + Sync + 'static,
+    T: LedgerStateProviderExt + Clone + Send + Sync + 'static,
     B: serde::Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     TxReceipt: TxReceiptContents,
     E: EventModuleName
@@ -102,11 +109,11 @@ where
     /// Returns an [`axum::Router`] that exposes ledger data.
     pub fn axum_router(
         ledger: T,
-        shutdown_receiver: watch::Receiver<()>,
+        primary_shutdown: PrimaryShutdownController,
     ) -> axum::Router<LedgerState<T>> {
         let state = LedgerState {
             ledger,
-            shutdown_receiver,
+            primary_shutdown,
         };
         let routes = axum::Router::<LedgerState<T>>::new()
             .route(
@@ -138,31 +145,32 @@ where
                 )),
             )
             .nest(
-                "/slots/:slotId",
+                "/slots/{slotId}",
                 Self::router_slot(state.clone()).route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     Self::resolve_slot_id,
                 )),
             )
             .nest(
-                "/batches/:batchId",
+                "/batches/{batchId}",
                 Self::router_batch(state.clone()).route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     Self::resolve_batch_id,
                 )),
             )
             .nest(
-                "/txs/:txId",
+                "/txs/{txId}",
                 Self::router_tx(state.clone()).route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     Self::resolve_tx_id,
                 )),
             )
             .route("/events", get(Self::list_events))
+            .route("/events/by-key", get(Self::list_events_by_key))
             .route("/events/counts", get(Self::get_event_key_counts))
             .route("/events/latest", get(Self::get_latest_event))
             .nest(
-                "/events/:eventId",
+                "/events/{eventId}",
                 Self::router_event().route_layer(middleware::from_fn_with_state(
                     state,
                     Self::resolve_event_id,
@@ -186,7 +194,7 @@ where
         axum::Router::new()
             .route("/", get(Self::get_slot))
             .nest(
-                "/batches/:batchOffset",
+                "/batches/{batchOffset}",
                 Self::router_batch(state.clone()).layer(middleware::from_fn_with_state(
                     state.clone(),
                     Self::resolve_batch_offset,
@@ -197,7 +205,7 @@ where
 
     fn router_batch(state: LedgerState<T>) -> axum::Router<LedgerState<T>> {
         axum::Router::new().route("/", get(Self::get_batch)).nest(
-            "/txs/:txOffset",
+            "/txs/{txOffset}",
             Self::router_tx(state.clone()).layer(middleware::from_fn_with_state(
                 state.clone(),
                 Self::resolve_tx_offset,
@@ -210,7 +218,7 @@ where
             .route("/", get(Self::get_tx))
             .route("/events", get(Self::get_tx_events))
             .nest(
-                "/events/:eventOffset",
+                "/events/{eventOffset}",
                 Self::router_event().layer(middleware::from_fn_with_state(
                     state,
                     Self::resolve_event_offset,
@@ -343,6 +351,68 @@ where
         }
     }
 
+    /// Events for one exact event key, oldest first.
+    ///
+    /// `EventByKey` is stored as `(EventKey, TxNumber, EventNumber)`, so an
+    /// exact key is a contiguous range: this seeks once and reads only the page
+    /// it returns. The `prefix` filter on `list_events` cannot do that — a
+    /// string prefix is not a contiguous range, because the encoded key starts
+    /// with its length — which is why that path needs a cursor bound and this
+    /// one does not.
+    ///
+    /// `page[cursor]` is opaque: pass back the `next_cursor` of the previous
+    /// page. It is the storage position of the first row not yet served, so
+    /// resuming re-reads nothing and splits no transaction.
+    async fn list_events_by_key(
+        State(state): State<LedgerState<T>>,
+        Query(query): Query<EventsByKeyQuery>,
+    ) -> ApiResult<PaginatedResponse<RuntimeEventResponse<E>, String>> {
+        let EventsByKeyQuery { key, pagination } = query;
+        if key.is_empty() {
+            return Err(errors::bad_request_400(
+                "key must not be empty",
+                "pass the exact event key, e.g. key=Bank/TokenTransferred",
+            ));
+        }
+        let limit = pagination.size as usize;
+
+        let cursor = match pagination.selection {
+            PageSelection::First => None,
+            PageSelection::Last => return Err(errors::not_implemented_501()),
+            PageSelection::Next { cursor } => {
+                // The store reports an undecodable cursor as an internal error
+                // and answers a cursor issued for another key with an empty
+                // page, so check both here and reject with 400 instead.
+                const BAD_CURSOR: &str =
+                    "page[cursor] must be the next_cursor of a previous page for this key";
+                let bytes =
+                    hex::decode(&cursor).map_err(|e| errors::bad_request_400(BAD_CURSOR, e))?;
+                let (cursor_key, _, _): (EventKey, TxNumber, EventNumber) =
+                    BorshDeserialize::try_from_slice(&bytes)
+                        .map_err(|e| errors::bad_request_400(BAD_CURSOR, e))?;
+                if cursor_key.inner().as_slice() != key.as_bytes() {
+                    return Err(errors::bad_request_400(
+                        BAD_CURSOR,
+                        "the cursor was issued for a different key",
+                    ));
+                }
+                Some(cursor)
+            }
+        };
+
+        let page = state
+            .ledger
+            .get_events_by_key::<RuntimeEventResponse<E>>(&key, None, limit, cursor.as_deref())
+            .await
+            .map_err(errors::database_error_response_500)?;
+
+        Ok(PaginatedResponse {
+            items: page.events_response,
+            next_cursor: page.next,
+        }
+        .into())
+    }
+
     // TODO: we're going to want to start using range/iters
     // when retrieving events from ledger db.
     // With that in mind we're using cursor based pagination
@@ -363,8 +433,32 @@ where
             PageSelection::First => 0,
             PageSelection::Last => return Err(errors::not_implemented_501()),
         };
-        let end = start.saturating_add(pagination.size as u64);
-        let nums = (start..=end)
+        let limit = pagination.size as usize;
+
+        if let Some(prefix) = event_key_prefix_opt
+            .as_ref()
+            .map(|q| q.0.prefix.as_str())
+            .filter(|p| !p.is_empty())
+        {
+            // Bound the per-request work on the prefix path. Cost scales with
+            // `start + limit` per matching key (see list_events_by_prefix), so an
+            // unbounded cursor lets a client force the node to read and sort
+            // arbitrarily large windows. Reject deep cursors until the prefix
+            // iteration is pushed down into the storage layer.
+            if start > PREFIX_MAX_START {
+                return Err(errors::bad_request_400(
+                    "prefix queries cannot paginate past this offset",
+                    format!("page[cursor] must be <= {PREFIX_MAX_START} when prefix is set; use a more selective prefix to narrow results"),
+                ));
+            }
+            let events = Self::list_events_by_prefix(&state.ledger, prefix, start, limit)
+                .await
+                .map_err(errors::database_error_response_500)?;
+            return Ok(events.into());
+        }
+
+        let end = start.saturating_add(limit as u64);
+        let nums = (start..end)
             .map(EventIdentifier::Number)
             .collect::<Vec<_>>();
         let events = state
@@ -374,15 +468,46 @@ where
             .map_err(errors::database_error_response_500)?
             .into_iter()
             .flatten()
-            .filter(|event| {
-                if let Some(prefix) = &event_key_prefix_opt {
-                    event.key.starts_with(&prefix.prefix)
-                } else {
-                    true
-                }
-            })
             .collect::<Vec<_>>();
         Ok(events.into())
+    }
+
+    // Assumes the prefix selects a small number of distinct event keys (typically
+    // 1-5). Cost per page is O(M * (start + limit)) event reads where M is the
+    // number of matching keys, so deep pagination over a broad prefix gets
+    // expensive. If that ever becomes a real workload, push prefix iteration into
+    // LedgerStateProviderExt with an opaque cursor backed by a RocksDB prefix scan
+    // so the cost becomes proportional to the answer size.
+    async fn list_events_by_prefix(
+        ledger: &T,
+        prefix: &str,
+        start: u64,
+        limit: usize,
+    ) -> Result<Vec<RuntimeEventResponse<E>>, T::Error> {
+        let matching_keys = ledger
+            .get_event_key_counts()
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| key.starts_with(prefix))
+            .collect::<Vec<_>>();
+
+        let per_key_fetch = (start as usize).saturating_add(limit);
+
+        let mut events = Vec::new();
+        for event_key in matching_keys {
+            let mut response = ledger
+                .get_events_by_key::<RuntimeEventResponse<E>>(&event_key, None, per_key_fetch, None)
+                .await?
+                .events_response;
+            events.append(&mut response);
+        }
+
+        events.sort_by_key(|event| event.number);
+        let cut = events.partition_point(|event| event.number < start);
+        events.drain(..cut);
+        events.truncate(limit);
+        Ok(events)
     }
 
     async fn get_latest_event(
@@ -454,13 +579,11 @@ where
         next: Next,
     ) -> Result<Response, Response> {
         let identifier = match get_path_item(&path_values, "slotId")? {
-            NumberOrHash::Number(number) => {
-                SlotIdentifier::Number(SlotNumber::new_dangerous(number))
-            }
+            NumberOrHash::Number(number) => SlotIdentifier::Number(SlotNumber::new(number)),
             NumberOrHash::Hash(hash) => SlotIdentifier::Hash(hash.0),
         };
 
-        let rollup_height = state
+        let slot_number = state
             .ledger
             .resolve_slot_identifier(&identifier)
             .await
@@ -474,7 +597,7 @@ where
             // can remove this workaround and do the right thing.
             .ok_or_else(|| not_found_404("Slot", "unknown"))?;
 
-        request.extensions_mut().insert(rollup_height);
+        request.extensions_mut().insert(slot_number);
         Ok(next.run(request).await)
     }
 
@@ -665,14 +788,15 @@ where
                         };
 
                         Ok(SlotEvents {
-                            rollup_height: slot_num.get(),
+                            slot_number: slot_num.get(),
                             events,
                         })
                     }
                 })
                 .boxed();
 
-            serve_generic_ws_subscription(socket, subscription, state.shutdown_receiver).await;
+            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
+                .await;
         })
     }
 
@@ -690,7 +814,8 @@ where
                     WsLedgerError::AggregatedProofConvertFailed
                 })
             });
-            serve_generic_ws_subscription(socket, subscription, state.shutdown_receiver).await;
+            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
+                .await;
         })
     }
 
@@ -727,7 +852,8 @@ where
                 })
                 .boxed();
 
-            serve_generic_ws_subscription(socket, subscription, state.shutdown_receiver).await;
+            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone())
+                .await;
         })
     }
 
@@ -774,49 +900,56 @@ where
 
                         let ledger = ledger.clone();
                         async move {
-                            let capacity =
-                                incoming_slot_num.saturating_sub(old_last.get()).get() as usize;
-                            let mut slots = Vec::with_capacity(capacity);
                             tracing::trace!(
                                 from = %old_last,
                                 up_to_inc = %incoming_slot_num,
-                                "Going to notify about finalized slots"
+                                "Created lazy websocket notification stream for finalized slots"
                             );
-                            for slot_number in old_last.range_inclusive(incoming_slot_num) {
-                                let slot_result = match ledger
-                                    .get_slot_by_number::<B, TxReceipt, RuntimeEventResponse<E>>(
-                                        slot_number,
-                                        query_mode,
-                                    )
-                                    .await
-                                {
-                                    Ok(Some(slot)) => Ok(Slot::<B, TxReceipt, E>::new(slot)),
-                                    Ok(None) => Err(WsLedgerError::SlotNotFound { slot: slot_number.get() }),
-                                    Err(err) => {
-                                        tracing::error!(
-                                            error = %err,
-                                            "Database error while fetching slot by number"
-                                        );
-                                        Err(WsLedgerError::SlotFetchFailed { slot: slot_number.get() })},
-                                };
-                                tracing::trace!(%slot_number, "Preparing slot result for sending to websocket");
-                                slots.push(slot_result);
-                            }
-                            tracing::trace!(
-                                from = %old_last,
-                                up_to_inc = %incoming_slot_num,
-                                "Collected websocket notification about finalized slots"
-                            );
-                            // Returning `Some(...)` yields items to the *downstream*;
-                            // returning `None` would end the stream.
-                            Some(futures::stream::iter(slots))
+                            Some(
+                                futures::stream::iter(old_last.range_inclusive(incoming_slot_num))
+                                    .then(move |slot_number| {
+                                        let ledger = ledger.clone();
+                                        async move {
+                                            let slot_result = match ledger
+                                                .get_slot_by_number::<
+                                                    B,
+                                                    TxReceipt,
+                                                    RuntimeEventResponse<E>,
+                                                >(slot_number, query_mode)
+                                                .await
+                                            {
+                                                Ok(Some(slot)) => {
+                                                    Ok(Slot::<B, TxReceipt, E>::new(slot))
+                                                }
+                                                Ok(None) => Err(WsLedgerError::SlotNotFound {
+                                                    slot: slot_number.get(),
+                                                }),
+                                                Err(err) => {
+                                                    tracing::error!(
+                                                        error = %err,
+                                                        "Database error while fetching slot by number"
+                                                    );
+                                                    Err(WsLedgerError::SlotFetchFailed {
+                                                        slot: slot_number.get(),
+                                                    })
+                                                }
+                                            };
+                                            tracing::trace!(
+                                                %slot_number,
+                                                "Prepared slot result for sending to websocket"
+                                            );
+                                            slot_result
+                                        }
+                                    })
+                                    .boxed(),
+                            )
                         }
                     },
                 )
                 .flatten()
                 .boxed();
 
-            serve_generic_ws_subscription(socket, subscription, state.shutdown_receiver).await;
+            serve_generic_ws_subscription(socket, subscription, state.primary_shutdown.clone()).await;
         })
     }
 }
@@ -862,9 +995,41 @@ struct EventFilter {
     prefix: String,
 }
 
+/// Query string of `list_events_by_key`: the exact event key plus pagination.
+///
+/// Pagination is parsed only when a `page*` parameter is present, so a bare
+/// `?key=...` gets the default first page while a malformed `page[size]` or a
+/// `page=next` without a cursor is rejected. `Option<Query<Pagination>>` cannot
+/// make that distinction: it maps every parse failure to `None`.
+struct EventsByKeyQuery {
+    key: String,
+    pagination: Pagination<String>,
+}
+
+impl<'de> Deserialize<'de> for EventsByKeyQuery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IntoDeserializer};
+
+        let mut params = <HashMap<String, String> as Deserialize>::deserialize(deserializer)?;
+        let key = params
+            .remove("key")
+            .ok_or_else(|| D::Error::missing_field("key"))?;
+        let pagination = if params
+            .keys()
+            .any(|param| param == "page" || param.starts_with("page["))
+        {
+            <Pagination<String> as Deserialize>::deserialize(params.into_deserializer())
+                .map_err(|e: serde::de::value::Error| D::Error::custom(e))?
+        } else {
+            Pagination::default()
+        };
+        Ok(Self { key, pagination })
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SlotEvents<E> {
-    rollup_height: u64,
+    slot_number: u64,
     events: Vec<RuntimeEventResponse<E>>,
 }
 

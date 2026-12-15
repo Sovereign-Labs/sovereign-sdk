@@ -5,7 +5,7 @@ use futures::StreamExt;
 use sov_bank::event::Event as BankEvent;
 use sov_bank::TokenId;
 use sov_cli::NodeClient;
-use sov_demo_rollup::{mock_da_risc0_host_args, MockDemoRollup};
+use sov_demo_rollup::MockDemoRollup;
 use sov_full_node_configs::sequencer::{RecoveryStrategy, SequencerKindConfig};
 use sov_mock_zkvm::{MockCodeCommitment, MockZkVerifier};
 use sov_modules_api::transaction::Transaction;
@@ -107,7 +107,7 @@ pub(crate) fn build_create_token_tx_with_chain_hash_and_token_name(
         admins: SafeVec::new(),
         supply_cap: None,
     });
-    let chain_hash = chain_hash.unwrap_or(CHAIN_HASH);
+    let chain_hash = chain_hash.unwrap_or(*CHAIN_HASH);
     default_test_signed_transaction_with_nonce(key, &msg, nonce, &chain_hash)
 }
 
@@ -270,8 +270,8 @@ pub async fn start_test_rollup(
     operating_mode: OperatingMode,
 ) -> anyhow::Result<TestRollup<MockDemoRollup<Native>>> {
     let prover_config = match &operating_mode {
-        OperatingMode::Operator => None,
-        OperatingMode::Zk | OperatingMode::Optimistic => Some(RollupProverConfig::Skip),
+        OperatingMode::Operator => RollupProverConfig::Disabled,
+        OperatingMode::Zk | OperatingMode::Optimistic => RollupProverConfig::Prove,
     };
     let disable_state_root_consistency_check = match &operating_mode {
         OperatingMode::Operator => false,
@@ -283,19 +283,18 @@ pub async fn start_test_rollup(
         TEST_DEFAULT_MOCK_DA_PERIODIC_PRODUCING,
         test_case.finalization_blocks,
     )
-    .with_zkvm_host_args(mock_da_risc0_host_args())
     .set_config(|c| {
-        c.max_concurrent_blobs = 16777216;
+        c.max_concurrent_batch_blobs = 16777216;
         c.rollup_prover_config = prover_config;
         c.blob_processing_timeout_secs = 180;
         c.aggregated_proof_block_jump = 5;
+        c.max_concurrent_proof_blobs = 1024;
         if let SequencerKindConfig::Preferred(sequencer_config) = &mut c.sequencer_config {
             sequencer_config.batch_execution_time_limit_millis = TEST_DEFAULT_MOCK_DA_BLOCK_TIME_MS
                 * std::cmp::max(1, test_case.finalization_blocks as u64);
             sequencer_config.recovery_strategy = RecoveryStrategy::TryToSave;
             sequencer_config.disable_state_root_consistency_checks =
                 disable_state_root_consistency_check;
-            sequencer_config.num_cache_warmup_workers = 0;
             sequencer_config.ideal_lag_behind_finalized_slot = 3;
         }
     })

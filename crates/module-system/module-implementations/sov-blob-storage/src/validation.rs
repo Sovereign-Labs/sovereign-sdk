@@ -69,12 +69,12 @@ impl<S: Spec> BlobStorage<S> {
             return None;
         }
 
-        // If the blobs are being deferred, we store the balance per sequencer in separate derived accounts.
+        // If the blobs are being deferred, we store the balance per blob in separate derived escrow slots in the sequencer registry.
         if account_for_deferral {
-            let new_holder: DerivedHolder = self.compute_derived_holder(&blob, idx, state);
-            if let Err(e) = self.sequencer_registry.remove_part_of_the_stake(
+            let new_holder = self.compute_derived_holder(&blob, idx, state);
+            if let Err(e) = self.sequencer_registry.reserve_part_of_the_stake(
                 &sender,
-                new_holder.to_payable(),
+                &new_holder,
                 funds_needed,
                 state,
             ) {
@@ -120,10 +120,10 @@ impl<S: Spec> BlobStorage<S> {
 
         let gas_needed_for_pre_exec_checks = <S as GasSpec>::max_tx_check_costs();
         let funds_needed = gas_needed_for_pre_exec_checks.checked_value(best_gas_price_estimate)?;
+
         if funds_needed > available_balance {
             return None;
         }
-
         self.escrow_funds_for_preferred_sequencer(funds_needed, state)
             .ok()?;
 
@@ -211,12 +211,11 @@ impl<S: Spec> BlobStorage<S> {
                     WORST_CASE_GAS_PRICE_INCREASE as u64 * estimated_bytes_with_key_size,
                 )?,
             )?
-            // We also charge borsh deserialization cost because we need to deserialize the blob
+            // We also charge per-byte borsh decode cost because we need to deserialize the blob.
             .checked_combine(
-                <S as GasSpec>::gas_to_charge_per_byte_borsh_deserialization()
-                    .checked_scalar_product(
-                        WORST_CASE_GAS_PRICE_INCREASE as u64 * (estimated_bytes_to_store as u64),
-                    )?,
+                <S as GasSpec>::gas_to_charge_per_byte_borsh_read().checked_scalar_product(
+                    WORST_CASE_GAS_PRICE_INCREASE as u64 * (estimated_bytes_to_store as u64),
+                )?,
             )?
             .checked_value(current_gas_price)?;
         let tokens_needed_for_retrieval =

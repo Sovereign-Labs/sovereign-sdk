@@ -3,12 +3,12 @@ use std::path::Path;
 use demo_stf::genesis_config::GenesisPaths;
 use demo_stf::runtime::Runtime;
 use demo_stf::runtime::RuntimeCall;
-pub use demo_stf::runtime::CHAIN_HASH;
 use sov_address::EthereumAddress;
 use sov_address::FromVmAddress;
 use sov_bank::Coins;
 use sov_bank::TokenId;
 use sov_demo_rollup::MockDemoRollup;
+use sov_hyperlane_integration::HyperlaneAddress;
 use sov_modules_api::capabilities::UniquenessData;
 use sov_modules_api::execution_mode::Native;
 use sov_modules_api::transaction::Transaction;
@@ -22,9 +22,13 @@ use sov_test_utils::test_rollup::GenesisSource;
 use sov_test_utils::test_signed_transaction;
 pub type DemoRollupSpec = <MockDemoRollup<Native> as RollupBlueprint<Native>>::Spec;
 
+pub static CHAIN_HASH: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+    <Runtime<DemoRollupSpec> as sov_modules_stf_blueprint::Runtime<DemoRollupSpec>>::chain_hash()
+});
+
 pub fn test_genesis_source<S: Spec>(operating_mode: OperatingMode) -> GenesisSource<S, Runtime<S>>
 where
-    S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address>,
+    S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
 {
     GenesisSource::Paths(test_genesis_paths(operating_mode))
 }
@@ -52,7 +56,8 @@ pub fn build_transfer_token_tx_uniqueness_data<S>(
 ) -> Transaction<Runtime<S>, S>
 where
     S: Spec,
-    <S as Spec>::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address>,
+    <S as Spec>::Address:
+        FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
 {
     let msg = RuntimeCall::<S>::Bank(sov_bank::CallMessage::<S>::Transfer {
         to: recipient,
@@ -79,7 +84,8 @@ pub fn build_transfer_token_tx_with_generation<S>(
 ) -> Transaction<Runtime<S>, S>
 where
     S: Spec,
-    <S as Spec>::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address>,
+    <S as Spec>::Address:
+        FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
 {
     build_transfer_token_tx_uniqueness_data(
         key,
@@ -99,7 +105,8 @@ pub fn build_transfer_token_tx<S>(
 ) -> Transaction<Runtime<S>, S>
 where
     S: Spec,
-    <S as Spec>::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address>,
+    <S as Spec>::Address:
+        FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
 {
     build_transfer_token_tx_uniqueness_data(
         key,

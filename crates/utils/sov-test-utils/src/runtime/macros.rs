@@ -20,7 +20,9 @@ macro_rules! generate_runtime_without_capabilities {
         // `fn(&Self, &::sov_modules_api::FullyBakedTx) -> u32`
         // If not provided, defaults to 0 priority (via Runtime trait default).
         $(, transaction_priority_wrapper: $transaction_priority_wrapper_expr:expr)?
-        $(, populate_pinned_cache_fn: $populate_pinned_cache_fn_expr:expr)?
+        // Optional: A wrapper expression for custom transaction timelock policy logic.
+        // Expected signature for the expression: `fn(&Self::Decodable) -> Option<TimelockPolicy>`.
+        $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr:expr)?
         // optional final comma for the entire argument block
         $(,)?
     ) => {
@@ -37,6 +39,7 @@ macro_rules! generate_runtime_without_capabilities {
             ::sov_modules_api::macros::RuntimeRestApi,
             ::sov_modules_api::macros::UniversalWallet,
         )]
+        #[::sov_modules_api::macros::expose_rpc]
         pub struct $id<S: ::sov_modules_api::Spec>  where
         $($runtime_trait_impl_bounds)*
         {
@@ -118,7 +121,9 @@ macro_rules! generate_runtime_without_capabilities {
             <Self as ::sov_modules_api::DispatchCall>::Decodable: $crate::sov_universal_wallet::schema::UniversalWallet,
             $($runtime_trait_impl_bounds)*
         {
-            const CHAIN_HASH: [u8; 32] = [11; 32];
+            fn chain_hash() -> [u8; 32] {
+                [11; 32]
+            }
 
             type GenesisConfig = <Self as ::sov_modules_api::Genesis>::Config;
             type GenesisInput = ();
@@ -129,8 +134,7 @@ macro_rules! generate_runtime_without_capabilities {
                 use $crate::sov_rollup_apis::endpoints::dedup::{DeDupEndpoint, SovereignDeDupEndpoint};
                 use $crate::sov_rollup_apis::endpoints::schema::{SchemaEndpoint, StandardSchemaEndpoint};
                 use $crate::sov_universal_wallet::schema::{ChainData, Schema};
-                use ::sov_modules_api::macros::config_value;
-                use ::sov_modules_api::transaction::{Transaction, UnsignedTransaction};
+                use ::sov_modules_api::transaction::{Transaction, TransactionSigningPayload};
                 use ::sov_modules_api::rest::HasRestApi;
 
                 let axum_router = Self::default().rest_api(api_state.clone());
@@ -141,12 +145,12 @@ macro_rules! generate_runtime_without_capabilities {
 
                 let schema = Schema::of_rollup_types_with_chain_data::<
                 Transaction<Self, S>,
-                UnsignedTransaction<Self, S>,
+                TransactionSigningPayload<Self, S>,
                 <Self as ::sov_modules_api::DispatchCall>::Decodable,
                 S::Address,
                 >(ChainData {
-                    chain_id: config_value!("CHAIN_ID"),
-                    chain_name: config_value!("CHAIN_NAME").to_string(),
+                    chain_id: *::sov_modules_api::CHAIN_ID,
+                    chain_name: ::sov_modules_api::CHAIN_NAME.to_string(),
                 })
                 .unwrap();
 
@@ -154,7 +158,7 @@ macro_rules! generate_runtime_without_capabilities {
                 // This ensures wallets get the correct chain hash during chain hash transitions.
                 let schema_endpoint = StandardSchemaEndpoint::<S>::new(
                     &schema,
-                    Self::CHAIN_HASH.into(),
+                    Self::chain_hash().into(),
                     api_state.checkpoint_receiver(),
                 )
                 .expect("Failed to initialize StandardSchemaEndpoint");
@@ -163,18 +167,8 @@ macro_rules! generate_runtime_without_capabilities {
 
                 ::sov_modules_api::NodeEndpoints {
                     axum_router,
-                    jsonrpsee_module: ::sov_modules_api::prelude::jsonrpsee::RpcModule::new(()),
-                    background_handles: Vec::new(),
+                    jsonrpsee_module: get_rpc_methods(api_state),
                 }
-            }
-
-            fn resolve_address<ST: ::sov_modules_api::StateReader<::sov_modules_api::User>>(
-                &self,
-                default_address: &S::Address,
-                credential_id: &::sov_modules_api::CredentialId,
-                state: &mut ST,
-            ) -> ::std::result::Result<S::Address, ST::Error>{
-                self.accounts.resolve_sender_address_read_only(default_address, credential_id, state)
             }
 
             fn genesis_config(_input: &Self::GenesisInput) -> ::sov_modules_api::prelude::anyhow::Result<Self::GenesisConfig> {
@@ -206,10 +200,14 @@ macro_rules! generate_runtime_without_capabilities {
             )?
 
             $(
-                fn populate_pinned_cache(storage: &S::Storage) -> Option<::sov_state::pinned_cache::PinnedCache> {
-                    ($populate_pinned_cache_fn_expr)(storage)
+                fn timelock_for_callmessage(
+                    &self,
+                    call: &Self::Decodable,
+                ) -> Option<::sov_modules_api::capabilities::TimelockPolicy> {
+                    ($timelock_policy_wrapper_expr)(call)
                 }
             )?
+
         }
 
 
@@ -234,6 +232,17 @@ macro_rules! generate_runtime_without_capabilities {
     }
 }
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __impl_runtime_timelock_capability {
+    () => {};
+    ($timelock_capability_expr:expr) => {
+        fn timelock(&mut self) -> impl ::sov_modules_api::capabilities::TimelockCapability<S> {
+            ($timelock_capability_expr)(self)
+        }
+    };
+}
+
 /// Base for generating runtimes.
 /// Excludes the TransactionAuthenticator trait to allow custom runtimes like EVM to provide their own
 /// implementation.
@@ -250,7 +259,11 @@ macro_rules! generate_runtime {
         auth_type: $auth:ty,
         auth_call_wrapper: $auth_wrapper:expr
         $(, transaction_delay_ms_wrapper: $transaction_delay_ms_wrapper_expr:expr)?
-        $(, populate_pinned_cache_fn: $populate_pinned_cache_fn_expr:expr)?
+        $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr:expr)?
+        // Optional: An accessor for a concrete timelock capability.
+        // Expected signature for the expression: `fn(&mut Self) -> impl TimelockCapability<S>`.
+        // If not provided, the runtime uses the default no-op timelock capability.
+        $(, timelock_capability: $timelock_capability_expr:expr)?
         // optional final comma
         $(,)?
     ) => {
@@ -264,6 +277,7 @@ macro_rules! generate_runtime {
             auth_type: $auth,
             auth_call_wrapper: $auth_wrapper
             $(, transaction_delay_ms_wrapper: $transaction_delay_ms_wrapper_expr)?
+            $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr)?
         }
 
         impl<S> ::sov_modules_api::capabilities::HasCapabilities<S> for $id<S>
@@ -272,7 +286,6 @@ macro_rules! generate_runtime {
             $($runtime_trait_impl_bounds)*
         {
             type Capabilities<'a> = $crate::runtime::StandardProvenRollupCapabilities<'a, S, &'a mut $gas_enforcer_ty>;
-            type SequencingData = ::sov_modules_api::HDTimestamp;
 
             fn capabilities(&mut self) -> ::sov_modules_api::capabilities::Guard<Self::Capabilities<'_>> {
                 ::sov_modules_api::capabilities::Guard::new(
@@ -290,6 +303,15 @@ macro_rules! generate_runtime {
                 )
             }
 
+            $crate::__impl_runtime_timelock_capability!($($timelock_capability_expr)?);
+        }
+
+        impl<S> ::sov_modules_api::capabilities::HasSequencingData<S> for $id<S>
+        where
+            S: ::sov_modules_api::Spec,
+            $($runtime_trait_impl_bounds)*
+        {
+            type SequencingData = ();
         }
     };
     (
@@ -303,7 +325,11 @@ macro_rules! generate_runtime {
         auth_call_wrapper: $auth_wrapper:expr
         $(, transaction_delay_ms_wrapper: $transaction_delay_ms_wrapper_expr:expr)?
         $(, transaction_priority_wrapper: $transaction_priority_wrapper_expr:expr)?
-        $(, populate_pinned_cache_fn: $populate_pinned_cache_fn_expr:expr)?
+        $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr:expr)?
+        // Optional: An accessor for a concrete timelock capability.
+        // Expected signature for the expression: `fn(&mut Self) -> impl TimelockCapability<S>`.
+        // If not provided, the runtime uses the default no-op timelock capability.
+        $(, timelock_capability: $timelock_capability_expr:expr)?
         // optional final comma
         $(,)?
     ) => {
@@ -318,7 +344,7 @@ macro_rules! generate_runtime {
             auth_call_wrapper: $auth_wrapper
             $(, transaction_delay_ms_wrapper: $transaction_delay_ms_wrapper_expr)?
             $(, transaction_priority_wrapper: $transaction_priority_wrapper_expr)?
-            $(, populate_pinned_cache_fn: $populate_pinned_cache_fn_expr)?
+            $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr)?
         }
 
         impl<S> ::sov_modules_api::capabilities::HasCapabilities<S> for $id<S>
@@ -327,7 +353,6 @@ macro_rules! generate_runtime {
             $($runtime_trait_impl_bounds)*
         {
             type Capabilities<'a> = $crate::runtime::StandardProvenRollupCapabilities<'a, S>;
-            type SequencingData = ::sov_modules_api::HDTimestamp;
 
             fn capabilities(&mut self) -> ::sov_modules_api::capabilities::Guard<Self::Capabilities<'_>> {
                 ::sov_modules_api::capabilities::Guard::new(
@@ -345,6 +370,15 @@ macro_rules! generate_runtime {
                 )
             }
 
+            $crate::__impl_runtime_timelock_capability!($($timelock_capability_expr)?);
+        }
+
+        impl<S> ::sov_modules_api::capabilities::HasSequencingData<S> for $id<S>
+        where
+            S: ::sov_modules_api::Spec,
+            $($runtime_trait_impl_bounds)*
+        {
+            type SequencingData = ();
         }
     }
 }
@@ -375,7 +409,11 @@ macro_rules! generate_optimistic_runtime_with_kernel {
         modules: [$($module_name:ident : $module_ty:path),*]
         $(, transaction_delay_ms_wrapper: $transaction_delay_ms_wrapper_expr:expr)?
         $(, transaction_priority_wrapper: $transaction_priority_wrapper_expr:expr)?
-        $(, populate_pinned_cache_fn: $populate_pinned_cache_fn_expr:expr)?
+        $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr:expr)?
+        // Optional: An accessor for a concrete timelock capability.
+        // Expected signature for the expression: `fn(&mut Self) -> impl TimelockCapability<S>`.
+        // If not provided, the runtime uses the default no-op timelock capability.
+        $(, timelock_capability: $timelock_capability_expr:expr)?
         $(,)? // Optional trailing comma for the module list or wrapper
     ) => {
         $crate::generate_runtime! {
@@ -389,7 +427,8 @@ macro_rules! generate_optimistic_runtime_with_kernel {
             auth_call_wrapper: |auth_data| auth_data
             $(, transaction_delay_ms_wrapper: $transaction_delay_ms_wrapper_expr)?
             $(, transaction_priority_wrapper: $transaction_priority_wrapper_expr)?
-            $(, populate_pinned_cache_fn: $populate_pinned_cache_fn_expr)?
+            $(, timelock_policy_wrapper: $timelock_policy_wrapper_expr)?
+            $(, timelock_capability: $timelock_capability_expr)?
         }
     };
 }

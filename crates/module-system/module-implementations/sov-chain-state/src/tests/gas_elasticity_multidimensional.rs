@@ -13,10 +13,8 @@ const GAS_DELTA_FRACTION: u64 = 2;
 /// Helper function that initializes the gas elasticity tests for the multidimensional case. It computes the new base fee per gas
 /// given the amount of gas used, the initial gas limit and the initial base fee per gas.
 fn test_helper(gas_used: &<TestSpec as Spec>::Gas) -> <<TestSpec as Spec>::Gas as Gas>::Price {
-    let mut parent_gas_info = BlockGasInfo::new(
-        TestSpec::initial_gas_limit(),
-        INITIAL_BASE_FEE_PER_GAS.into(),
-    );
+    let mut parent_gas_info =
+        BlockGasInfo::new(TestSpec::block_gas_limit(), INITIAL_BASE_FEE_PER_GAS.into());
 
     parent_gas_info.update_gas_used(*gas_used);
 

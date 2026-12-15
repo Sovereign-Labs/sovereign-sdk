@@ -4,8 +4,10 @@
 use crate::historical_state::{HistoricalStateReader, STATE_ROOT_HASH_SINGLETON};
 use crate::metrics::nomt::FlatStateCommitMetric;
 use crate::{
+    config::{RocksDbKind, RollupDbConfigWithCustomizations},
     historical_state::StateChanges,
     namespaces::{KernelNamespace, UserNamespace},
+    rocks_db_config,
     schema::{namespace::NomtStateValues, tables::StateRootHashes},
     DbOptions,
 };
@@ -15,7 +17,7 @@ use rockbound::cache::delta_reader::DeltaReader;
 use rockbound::versioned_db::CacheForVersionedDB;
 use rockbound::versioned_db::SchemaWithVersion;
 use rockbound::{
-    default_cf_descriptor, rocksdb::ColumnFamilyDescriptor, versioned_db::VersionedDB,
+    default_cf_descriptor_with, rocksdb::ColumnFamilyDescriptor, versioned_db::VersionedDB,
 };
 use rockbound::{rocksdb, SchemaBatch, DB};
 use sov_rollup_interface::common::{IntoSlotNumber, SlotNumber};
@@ -37,39 +39,123 @@ impl FlatStateDb {
 
     /// Create a new [`FlatStateDb`] from a path.
     pub fn new(path: std::path::PathBuf, cache_size: usize) -> anyhow::Result<Self> {
-        let live_db = {
-            let mut live_columns = vec![default_cf_descriptor(StateRootHashes::table_name())];
+        Self::new_with_customizations(path, cache_size, None)
+    }
 
-            VersionedDB::<NomtStateValues<UserNamespace>, DbCache>::add_live_db_column_families(
+    /// Create a new [`FlatStateDb`] from a path using RocksDB customizations from
+    /// [`RollupDbConfigWithCustomizations`].
+    pub(crate) fn new_with_customizations(
+        path: std::path::PathBuf,
+        cache_size: usize,
+        custom_config: Option<&RollupDbConfigWithCustomizations>,
+    ) -> anyhow::Result<Self> {
+        let open_live_db = || -> anyhow::Result<Arc<DB>> {
+            let mut live_columns = vec![Self::default_cf_descriptor(
+                RocksDbKind::FlatStateLive,
+                StateRootHashes::table_name(),
+                custom_config,
+            )];
+
+            VersionedDB::<NomtStateValues<UserNamespace>, DbCache>::add_live_db_column_families_with(
                 &mut live_columns,
+                |cf_name, versioned_kind, builder| {
+                    Self::customize_cf(
+                        RocksDbKind::FlatStateLive,
+                        cf_name,
+                        Some(versioned_kind),
+                        builder,
+                        custom_config,
+                    );
+                },
             )?;
-            VersionedDB::<NomtStateValues<KernelNamespace>, DbCache>::add_live_db_column_families(
+            VersionedDB::<NomtStateValues<KernelNamespace>, DbCache>::add_live_db_column_families_with(
                 &mut live_columns,
+                |cf_name, versioned_kind, builder| {
+                    Self::customize_cf(
+                        RocksDbKind::FlatStateLive,
+                        cf_name,
+                        Some(versioned_kind),
+                        builder,
+                        custom_config,
+                    );
+                },
             )?;
 
-            let live = Self::get_rockbound_options(live_columns)
-                .setup_db_in_path_with_column_descriptors(path.clone())?;
-            Arc::new(live)
+            let live_db_options = custom_config
+                .map(|custom_config| custom_config.get_rocksdb_options(RocksDbKind::FlatStateLive))
+                .unwrap_or_else(|| {
+                    rocks_db_config::gen_rocksdb_options(&Default::default(), false)
+                });
+
+            let live_path = custom_config
+                .and_then(|config| config.config().live_db_path.clone())
+                .unwrap_or_else(|| path.join(Self::DB_PATH_SUFFIX));
+            let live =
+                DB::open_with_cfds(&live_db_options, live_path, Self::DB_NAME, live_columns)?;
+            Ok(Arc::new(live))
         };
 
-        let archival_db = {
+        let open_archival_db = || -> anyhow::Result<Arc<DB>> {
             let archival_path = path.join(Self::ARCHIVAL_DB_PATH_SUFFIX);
 
-            let mut archival_columns = vec![default_cf_descriptor(StateRootHashes::table_name())];
+            let mut archival_columns = vec![Self::default_cf_descriptor(
+                RocksDbKind::FlatStateArchival,
+                StateRootHashes::table_name(),
+                custom_config,
+            )];
 
-            VersionedDB::<NomtStateValues<UserNamespace>, DbCache>::add_archival_db_column_families(
+            VersionedDB::<NomtStateValues<UserNamespace>, DbCache>::add_archival_db_column_families_with(
                 &mut archival_columns,
+                |cf_name, versioned_kind, builder| {
+                    Self::customize_cf(
+                        RocksDbKind::FlatStateArchival,
+                        cf_name,
+                        Some(versioned_kind),
+                        builder,
+                        custom_config,
+                    );
+                },
             )?;
 
-            VersionedDB::<NomtStateValues<KernelNamespace>, DbCache>::add_archival_db_column_families(
+            VersionedDB::<NomtStateValues<KernelNamespace>, DbCache>::add_archival_db_column_families_with(
                 &mut archival_columns,
+                |cf_name, versioned_kind, builder| {
+                    Self::customize_cf(
+                        RocksDbKind::FlatStateArchival,
+                        cf_name,
+                        Some(versioned_kind),
+                        builder,
+                        custom_config,
+                    );
+                },
             )?;
+
+            let archival_db_options = custom_config
+                .map(|custom_config| {
+                    custom_config.get_rocksdb_options(RocksDbKind::FlatStateArchival)
+                })
+                .unwrap_or_else(|| {
+                    rocks_db_config::gen_rocksdb_options(&Default::default(), false)
+                });
 
             let archival = Self::get_rockbound_options(archival_columns)
-                .setup_db_in_path_with_column_descriptors(archival_path)?;
+                .setup_db_in_path_with_column_descriptors_with_options(
+                    archival_path,
+                    &archival_db_options,
+                )?;
 
-            Arc::new(archival)
+            Ok(Arc::new(archival))
         };
+
+        // The two RocksDB instances are independent, so open them concurrently.
+        // Opening can take seconds (e.g. WAL replay), and this is on the node startup path.
+        let (live_db, archival_db) = std::thread::scope(|s| {
+            let archival_db =
+                s.spawn(|| crate::timed_open("flat_state_archival", open_archival_db));
+            let live_db = crate::timed_open("flat_state_live", open_live_db);
+            (live_db, crate::join_scoped(archival_db))
+        });
+        let (live_db, archival_db) = (live_db?, archival_db?);
 
         let inner = Arc::new(RwLock::new(Inner {
             user_cache: rockbound::new_cache_for_schema::<NomtStateValues<UserNamespace>>(
@@ -105,6 +191,28 @@ impl FlatStateDb {
             live_db,
             archival_db,
         })
+    }
+
+    fn default_cf_descriptor(
+        db_kind: RocksDbKind,
+        cf_name: &'static str,
+        custom_config: Option<&RollupDbConfigWithCustomizations>,
+    ) -> ColumnFamilyDescriptor {
+        default_cf_descriptor_with(cf_name, |cf_name, builder| {
+            Self::customize_cf(db_kind, cf_name, None, builder, custom_config);
+        })
+    }
+
+    fn customize_cf(
+        db_kind: RocksDbKind,
+        cf_name: &str,
+        versioned_kind: Option<rockbound::VersionedColumnFamilyKind>,
+        builder: &mut rockbound::CfDescriptorBuilder,
+        custom_config: Option<&RollupDbConfigWithCustomizations>,
+    ) {
+        if let Some(custom_config) = custom_config {
+            custom_config.customize_rocksdb_cf(db_kind, cf_name, versioned_kind, builder);
+        }
     }
 
     pub(crate) fn root_hash_from_live_db(&self) -> anyhow::Result<Option<[u8; 64]>> {
@@ -315,7 +423,8 @@ impl FlatStateDb {
 
         // Write archival db batches.
         #[cfg(feature = "test-utils")]
-        crate::test_utils::CrashLocation::BeforeCommittingArchival.crash_if_env_set();
+        crate::test_utils::CommitFaultInjectionLocation::BeforeCommittingArchival
+            .inject_fault_if_configured();
         self.archival_db.write_db_batch(archival_db_batch)?;
 
         // rockbound requirement:  `store_committed_archival_version` has to be called before before writing `live_db_batch`.
@@ -325,7 +434,8 @@ impl FlatStateDb {
         // Write live db batch.
         if is_commit {
             #[cfg(feature = "test-utils")]
-            crate::test_utils::CrashLocation::BeforeCommittingLive.crash_if_env_set();
+            crate::test_utils::CommitFaultInjectionLocation::BeforeCommittingLive
+                .inject_fault_if_configured();
             self.live_db.write_db_batch(live_db_batch)?;
         }
 
@@ -500,7 +610,7 @@ impl CacheForVersionedDB<NomtStateValues<KernelNamespace>> for DbCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::CrashLocation;
+    use crate::test_utils::CommitFaultInjectionLocation;
     use sov_db_types::{SlotKey, SlotValue};
     use std::{collections::HashMap, panic::AssertUnwindSafe, vec};
     use tempfile::TempDir;
@@ -509,12 +619,12 @@ mod tests {
 
     #[test]
     fn test_rollback_crash_before_commiting_archival() -> anyhow::Result<()> {
-        test_rollback(CrashLocation::BeforeCommittingArchival, 0)
+        test_rollback(CommitFaultInjectionLocation::BeforeCommittingArchival, 0)
     }
 
     #[test]
     fn test_rollback_crash_before_committing_live() -> anyhow::Result<()> {
-        test_rollback(CrashLocation::BeforeCommittingLive, 1)
+        test_rollback(CommitFaultInjectionLocation::BeforeCommittingLive, 1)
     }
 
     fn assert_key_value(
@@ -538,7 +648,10 @@ mod tests {
 
     // This test commits data for version 0 of the rollup state and panics at various points during the commit for version 1.
     // Afterward, it checks whether the rollback logic correctly reverted the archival state.
-    fn test_rollback(crash_location: CrashLocation, archival_version: u64) -> anyhow::Result<()> {
+    fn test_rollback(
+        injection_location: CommitFaultInjectionLocation,
+        archival_version: u64,
+    ) -> anyhow::Result<()> {
         let tempdir = tempfile::tempdir().unwrap();
         let db_path = tempdir.path();
         let data = data_to_insert_per_version();
@@ -566,7 +679,7 @@ mod tests {
         }
 
         unlock_dbs(&tempdir);
-        crash_location.set_crash_env();
+        injection_location.set_crash_env();
 
         // Crash during commit of version 1.
         {
@@ -701,6 +814,120 @@ mod tests {
                 .unwrap();
 
             self.rollback_archival(current_version_archival)
+        }
+    }
+
+    /// Pruning (which removes the OLDEST versions) and archival rollback (which removes the NEWEST
+    /// version) must coexist without racing or corrupting each other. The pre-#2197/#2301 rollback
+    /// depended on a dedicated pruning-hint table that no longer exists — rockbound now owns the
+    /// pruning column families and `iter_pruning_keys_at_version`. This test commits several
+    /// versions, runs a real pruning batch (advancing the pruned floor), then rolls back the newest
+    /// archival version and asserts the result is self-consistent: no panic, pruned versions stay
+    /// pruned, the rolled-back version is gone, and the surviving window reads correctly.
+    #[test]
+    fn test_rollback_after_pruning_is_consistent() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let db_path = tempdir.path();
+
+        let user_hot = make_key("hot_user");
+        let kernel_hot = make_key("hot_kernel");
+        let last_version = 5u64;
+        let keep = 2u64;
+
+        // Commit the same keys at every version 0..=5 (a fresh handle per commit, mirroring the
+        // other rollback tests). After this the pruned floor will be `last_committed - keep`.
+        for version in 0..=last_version {
+            let flat_db = FlatStateDb::new(db_path.to_path_buf(), 1_000_000).unwrap();
+            let user_changes = vec![(user_hot.clone(), Some(make_value("hot_user", version)))];
+            let kernel_changes =
+                vec![(kernel_hot.clone(), Some(make_value("hot_kernel", version)))];
+            flat_db
+                .commit(make_change_set(user_changes, kernel_changes, version))
+                .unwrap();
+            assert_flat_state(version, version, &flat_db);
+            drop(flat_db);
+            unlock_dbs(&tempdir);
+        }
+
+        // Run a real pruning batch the same way the pruner does: collect for user + kernel, merge,
+        // and write into the archival DB.
+        {
+            let flat_db = FlatStateDb::new(db_path.to_path_buf(), 1_000_000).unwrap();
+            let user_out = flat_db.user.collect_pruning_batch(keep, None).unwrap();
+            let kernel_out = flat_db.kernel.collect_pruning_batch(keep, None).unwrap();
+            let mut pruning_batch = user_out.batch;
+            pruning_batch.merge(kernel_out.batch);
+            flat_db.archival_db.write_schemas(&pruning_batch).unwrap();
+            drop(flat_db);
+            unlock_dbs(&tempdir);
+        }
+
+        // With last_committed = 5 and keep = 2, the cutoff is 3, so the historical rows for
+        // versions 0,1,2 are physically deleted and versions 3,4,5 are retained. (The
+        // `PrunedVersion` *error* surfaced by the higher-level reader is covered separately by the
+        // sov-state and storage-manager tests; here we assert the physical effect on the archival
+        // DB so we can reason about its interaction with rollback.)
+        let oldest_available = last_version - keep; // = 3
+        {
+            let flat_db = FlatStateDb::new(db_path.to_path_buf(), 1_000_000).unwrap();
+
+            // Pruned versions: the historical row is gone, so an as-of read finds nothing.
+            for version in 0..oldest_available {
+                assert_eq!(
+                    flat_db
+                        .user
+                        .get_historical_value(&user_hot, version)
+                        .unwrap(),
+                    None,
+                    "user hot key at pruned version {version} should have no historical row",
+                );
+                assert_eq!(
+                    flat_db
+                        .kernel
+                        .get_historical_value(&kernel_hot, version)
+                        .unwrap(),
+                    None,
+                    "kernel hot key at pruned version {version} should have no historical row",
+                );
+            }
+            // Retained versions still read their exact value.
+            for version in oldest_available..=last_version {
+                assert_eq!(
+                    flat_db
+                        .user
+                        .get_historical_value(&user_hot, version)
+                        .unwrap(),
+                    Some(make_value("hot_user", version)),
+                    "retained user version {version} should read correctly after pruning",
+                );
+            }
+
+            // Roll back the NEWEST archival version — the opposite end from pruning.
+            flat_db.rollback_archival_one_slot().unwrap();
+            // Live stays at 5, archival rolls back to 4: proves the newest version was removed
+            // without panicking despite the pruned floor underneath.
+            assert_flat_state(last_version, last_version - 1, &flat_db);
+
+            // The new archival tip still reads correctly...
+            assert_eq!(
+                flat_db
+                    .user
+                    .get_historical_value(&user_hot, last_version - 1)
+                    .unwrap(),
+                Some(make_value("hot_user", last_version - 1)),
+                "the new archival tip should still read correctly after rollback",
+            );
+            // ...and the rollback did NOT resurrect the pruned versions.
+            for version in 0..oldest_available {
+                assert_eq!(
+                    flat_db
+                        .user
+                        .get_historical_value(&user_hot, version)
+                        .unwrap(),
+                    None,
+                    "after rollback, pruned version {version} must stay gone (not resurrected)",
+                );
+            }
         }
     }
 

@@ -15,11 +15,11 @@ use base64::Engine;
 use demo_stf::runtime::{Runtime, RuntimeCall};
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::SecretKey;
 use sov_api_spec::types as api_types;
 use sov_bank::config_gas_token_id;
 use sov_cli::NodeClient;
-use sov_demo_rollup::{mock_da_risc0_host_args, MockDemoRollup};
+use sov_demo_rollup::MockDemoRollup;
 use sov_eth_dev_signer::Signer;
 use sov_evm::{EthereumAuthenticator, RlpEvmTransaction};
 use sov_evm_test_utils::LegacySimpleStorage;
@@ -32,7 +32,6 @@ use sov_modules_api::PrivateKey;
 use sov_modules_api::PublicKey as _;
 use sov_modules_api::{Amount, CryptoSpec, OperatingMode, RawTx, Runtime as RuntimeT, Spec};
 use sov_modules_macros::config_value;
-use sov_risc0_adapter::crypto::private_key::Risc0PrivateKey;
 use sov_rollup_interface::node::da::DaService;
 use sov_sequencer::ForcedTxBatchNotification;
 use sov_synthetic_load::CallMessage as SyntheticLoadCall;
@@ -104,7 +103,6 @@ fn build_register_sequencer_tx(
             da_address: UNREGISTERED_SENDER,
             amount: MINIMUM_BOND,
         });
-    let chain_id = config_value!("CHAIN_ID");
     let max_priority_fee_bips = PriorityFeeBips::ZERO;
     let max_fee = MAX_TX_FEE;
     let gas_limit = None;
@@ -113,11 +111,12 @@ fn build_register_sequencer_tx(
         &CHAIN_HASH,
         UnsignedTransaction::new(
             msg,
-            chain_id,
+            *CHAIN_HASH,
             max_priority_fee_bips,
             max_fee,
             UniquenessData::Nonce(nonce),
             gas_limit,
+            None,
         ),
     )
 }
@@ -288,12 +287,8 @@ impl EvmAccount {
         Self(secret_key)
     }
 
-    fn public_key(&self) -> PublicKey {
-        PublicKey::from_secret_key(secp256k1::SECP256K1, &self.0)
-    }
-
     fn address(&self) -> Address {
-        reth_primitives::public_key_to_address(self.public_key())
+        Signer::new(self.0).address()
     }
 
     fn sign(&self, tx: TypedTransaction) -> RlpEvmTransaction {
@@ -357,11 +352,9 @@ async fn setup_with_block_producing(
         block_producing,
         FINALIZATION_BLOCKS,
     )
-    .with_zkvm_host_args(mock_da_risc0_host_args())
     .set_config(|c| {
-        c.max_concurrent_blobs = 65536;
+        c.max_concurrent_batch_blobs = 65536;
         c.automatic_batch_production = true;
-        c.rollup_prover_config = None;
         c.max_channel_size = 1;
         c.max_infos_in_db = 1;
         if let sov_sequencer::SequencerKindConfig::Preferred(ref mut seq) = c.sequencer_config {
@@ -493,7 +486,6 @@ fn build_state_heavy_tx(
         max_heavy_state_size: data_size,
         salt: 42,
     });
-    let chain_id = config_value!("CHAIN_ID");
     let max_priority_fee_bips = PriorityFeeBips::ZERO;
     let max_fee = MAX_TX_FEE;
     Transaction::<Runtime<TestSpec>, TestSpec>::new_signed_tx(
@@ -501,10 +493,11 @@ fn build_state_heavy_tx(
         &CHAIN_HASH,
         UnsignedTransaction::new(
             msg,
-            chain_id,
+            *CHAIN_HASH,
             max_priority_fee_bips,
             max_fee,
             UniquenessData::Nonce(nonce),
+            None,
             None,
         ),
     )
@@ -688,11 +681,11 @@ async fn forced_txs_resync_test_case(
     // - funded_key: has gas tokens, so its txs will succeed
     // - unfunded_key: no gas tokens, so its txs will fail (tests error handling)
     // - post_resync_recipient: separate recipient so post-resync txs don't affect main balance checks
-    let funded_key = Risc0PrivateKey::generate();
+    let funded_key = TestPrivateKey::generate();
     let funded_address = funded_key.pub_key().credential_id().into();
-    let unfunded_key = Risc0PrivateKey::generate();
+    let unfunded_key = TestPrivateKey::generate();
     let post_resync_recipient: <TestSpec as Spec>::Address =
-        Risc0PrivateKey::generate().pub_key().credential_id().into();
+        TestPrivateKey::generate().pub_key().credential_id().into();
 
     let preferred_transfer = 50u128;
     let forced_transfer = 5u128;

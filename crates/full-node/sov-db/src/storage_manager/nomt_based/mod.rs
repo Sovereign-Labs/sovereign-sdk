@@ -1,15 +1,16 @@
 //! Implementation of [`HierarchicalStorageManager`] based on NOMT
 
 mod groups;
+mod pruning;
 #[cfg(test)]
 mod tests;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, RwLock};
 
 pub use crate::flat_db::FlatStateDb;
+use anyhow::Context;
 use rockbound::cache::delta_reader::DeltaReader;
 use rockbound::SchemaBatch;
 #[cfg(feature = "migration-script")]
@@ -19,32 +20,27 @@ use sov_rollup_interface::reexports::digest;
 use sov_rollup_interface::storage::HierarchicalStorageManager;
 
 use crate::accessory_db::AccessoryDb;
-use crate::config::RollupDbConfig;
+use crate::config::{RollupDbConfig, RollupDbConfigWithCustomizations};
 use crate::historical_state::{HistoricalStateReader, StateChanges};
 use crate::metrics::nomt::StorageManagerFinalizationMetric;
 use crate::state_db_nomt::{NomtSessionBuilder, StateOverlay};
-use crate::storage_manager::nomt_based::groups::{CommitGroup, DbGroup, PrunerJob, SnapshotGroup};
+use crate::storage_manager::nomt_based::groups::{CommitGroup, DbGroup, SnapshotGroup};
+use crate::storage_manager::nomt_based::pruning::PruningController;
 pub use groups::PrunerJobOutput;
 pub(crate) use groups::DEFAULT_MAX_PRUNING_BATCH_SIZE;
 
-/// Controls witness generation and pinned cache for storage creation.
-///
-/// Witness generation and pinned cache are mutually exclusive: pinned cache
-/// serves reads from RAM, bypassing witness hint recording.
-pub enum WitnessMode<Cache = Box<dyn Any + Send + Sync>> {
-    /// Record witness hints for ZK proving. Pinned cache is not used.
+/// Controls witness generation for storage creation.
+pub enum WitnessMode {
+    /// Record witness hints for ZK proving.
     On,
-    /// No witness generation. May include a pinned cache for faster reads.
-    Off {
-        #[allow(missing_docs)]
-        pinned_cache: Option<Cache>,
-    },
+    /// No witness generation.
+    Off,
 }
 
-impl<Cache> WitnessMode<Cache> {
-    /// Creates a [`WitnessMode::Off`] variant with no pinned cache.
+impl WitnessMode {
+    /// Creates a [`WitnessMode::Off`] variant.
     pub fn off() -> Self {
-        Self::Off { pinned_cache: None }
+        Self::Off
     }
 
     /// Returns `true` if witness generation is enabled.
@@ -52,31 +48,12 @@ impl<Cache> WitnessMode<Cache> {
         matches!(self, Self::On)
     }
 
-    /// Takes the pinned cache out of the `Off` variant, leaving `None` in its place.
-    /// Returns `None` if witness mode is `On` or no cache is present.
-    pub fn take_pinned_cache(&mut self) -> Option<Cache> {
-        match self {
-            Self::Off { pinned_cache } => pinned_cache.take(),
-            Self::On => None,
-        }
-    }
-
-    /// Constructs a [`WitnessMode`] from separate `with_witness` and `pinned_cache` values.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `with_witness` is true and `pinned_cache` is `Some`, since pinned cache
-    /// serves reads from RAM, bypassing witness hint recording.
-    pub fn new_with_assert(with_witness: bool, pinned_cache: Option<Cache>) -> Self {
+    /// Constructs a [`WitnessMode`] from a witness flag.
+    pub fn from_bool(with_witness: bool) -> Self {
         if with_witness {
-            assert!(
-                pinned_cache.is_none(),
-                "Pinned cache is incompatible with witness generation: pinned cache serves reads \
-                 from RAM, bypassing witness hint recording."
-            );
             Self::On
         } else {
-            Self::Off { pinned_cache }
+            Self::Off
         }
     }
 }
@@ -108,9 +85,6 @@ pub struct NomtChangeSet {
     pub state: StateFinishedSession,
     pub historical_state: StateChanges,
     pub accessory: SchemaBatch,
-    /// Use type erasure because the `pinned_cache` type is defined in sov-state, which depends on this crate.
-    /// No type other than `PinnedCache` makes sense here.
-    pub pinned_cache: Option<Box<dyn Any + Send + Sync>>,
 }
 
 #[cfg(test)]
@@ -134,7 +108,6 @@ impl Default for NomtChangeSet {
             },
             historical_state: Default::default(),
             accessory: Default::default(),
-            pinned_cache: None,
         }
     }
 }
@@ -164,19 +137,13 @@ pub struct NomtStorageManager<Da: DaSpec, H, S: InitializableNativeNomtStorage<H
 
     rockbound_snapshots: HashMap<Da::SlotHash, SnapshotGroup>,
     nomt_snapshots: Arc<RwLock<HashMap<Da::SlotHash, StateOverlay>>>,
-    pinned_caches: HashMap<Da::SlotHash, Box<dyn Any + Send + Sync>>,
-
     db_group: DbGroup<H, Da::SlotHash>,
 
-    // If pruner is running.
-    pruner: Option<PrunerJob>,
-    last_pruner_finish_at_height: Option<u64>,
-    pruner_block_interval: Option<u64>,
-    pruner_versions_to_keep: usize,
-    pruner_max_batch_size: usize,
+    /// Owns the pruning schedule and runtime: the resolved policy, the in-flight background
+    /// pruner job, and test-only observability counters.
+    pruning: PruningController,
 
     /// When true, `create_state_for` will generate witness hints for ZK proving.
-    /// This disables pinned cache since it bypasses witness recording.
     witness_generation_enabled: bool,
 
     _phantom_s: PhantomData<S>,
@@ -191,31 +158,30 @@ where
     /// Create a new [` NomtStorageManager`].
     ///
     /// `witness_generation` controls whether `create_state_for` will generate witness hints
-    /// for ZK proving. When enabled, pinned cache is disabled since it bypasses witness
-    /// recording.
+    /// for ZK proving.
     pub fn new(config: RollupDbConfig, witness_generation: bool) -> anyhow::Result<Self> {
-        let pruner_block_interval = config.get_pruner_interval();
-        let pruner_versions_to_keep = config.get_pruner_versions_to_keep();
-        let pruner_max_batch_size = config.get_pruner_max_batch_size();
-        assert!(
-            pruner_versions_to_keep >= 1,
-            "Pruner versions to keep should be at least 1, got {pruner_versions_to_keep}",
-        );
-        let db_group = DbGroup::new(config)?;
+        Self::new_with_custom_config(config.into(), witness_generation)
+    }
+
+    /// Create a new [` NomtStorageManager`] with runtime-only RocksDB customization.
+    pub fn new_with_custom_config(
+        custom_config: RollupDbConfigWithCustomizations,
+        witness_generation: bool,
+    ) -> anyhow::Result<Self> {
+        let mut pruning = PruningController::new(custom_config.config().pruner());
+        let mut db_group = DbGroup::new(custom_config)?;
         db_group.update_ledger_finalized_height()?;
+        // Run the one-time startup prune now (a no-op unless `PrunerConfig::OnceAtStartup`), before
+        // any state access, while there is no live read/write traffic to compete with.
+        pruning.run_startup_prune(&mut db_group)?;
 
         Ok(Self {
             chain_forks: Default::default(),
             blocks_to_parent: Default::default(),
             rockbound_snapshots: Default::default(),
             nomt_snapshots: Arc::new(Default::default()),
-            pinned_caches: Default::default(),
             db_group,
-            pruner: None,
-            last_pruner_finish_at_height: None,
-            pruner_block_interval,
-            pruner_versions_to_keep,
-            pruner_max_batch_size,
+            pruning,
             witness_generation_enabled: witness_generation,
             _phantom_s: Default::default(),
         })
@@ -314,7 +280,6 @@ where
             state,
             historical_state,
             accessory,
-            pinned_cache: _,
         } = stf_change_set;
 
         let state_overlay = state.into_state_overlay();
@@ -354,6 +319,37 @@ where
     pub(crate) fn blocks_to_parent_count(&self) -> usize {
         self.blocks_to_parent.len()
     }
+
+    /// Number of pruning batches committed so far. Test-only observability hook.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pruning_commits_count(&self) -> u64 {
+        self.pruning.commits_count()
+    }
+
+    /// Whether the most recently committed pruning batch hit the size limit. Test-only observability hook.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn last_pruning_hit_size_limit(&self) -> bool {
+        self.pruning.last_hit_size_limit()
+    }
+
+    /// Whether a pruner thread is currently in flight. Test-only observability hook.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn is_pruner_running(&self) -> bool {
+        self.pruning.is_running()
+    }
+
+    /// `None` if no pruner job is in flight, otherwise `Some(finished)`. Test-only observability hook.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pruner_in_flight_finished(&self) -> Option<bool> {
+        self.pruning.in_flight_finished()
+    }
+
+    /// Blocks the current thread until any in-flight pruner thread has finished. Does NOT commit
+    /// the resulting batch (that happens on the next `finalize`). Test-only observability hook.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn wait_for_pruner_to_finish(&self) {
+        self.pruning.wait_for_finish();
+    }
 }
 
 impl<Da, H, S> HierarchicalStorageManager<Da> for NomtStorageManager<Da, H, S>
@@ -387,9 +383,7 @@ where
         // Storage created "for" a block implies node context,
         // and we expect a change set from this storage to be saved.
         // That's why it is created in strict mode.
-        let pinned_cache = self.pinned_caches.remove(&block_header.prev_hash());
-        let witness_mode =
-            WitnessMode::new_with_assert(self.witness_generation_enabled, pinned_cache);
+        let witness_mode = WitnessMode::from_bool(self.witness_generation_enabled);
         let state = self.create_state_up_to(block_header.prev_hash(), true, witness_mode)?;
 
         Ok(state)
@@ -442,7 +436,6 @@ where
             state,
             historical_state,
             accessory,
-            pinned_cache,
         } = stf_change_set;
 
         let state_overlay = state.into_state_overlay();
@@ -459,9 +452,6 @@ where
             .write()
             .expect("Failed to lock snapshots");
         nomt_snapshots.insert(block_hash.clone(), state_overlay);
-        if let Some(pinned_cache) = pinned_cache {
-            self.pinned_caches.insert(block_hash.clone(), pinned_cache);
-        }
         self.rockbound_snapshots
             .insert(block_hash, rockbound_snapshot);
 
@@ -600,44 +590,16 @@ where
             ?apply_time,
             "Finalization complete");
 
-        let is_pruner_ready = self
-            .pruner
-            .as_ref()
-            .map(|p| p.is_finished())
-            .unwrap_or(false);
-        let mut pruning_commit_time = None;
-
-        if is_pruner_ready {
-            // UNWRAP: Checked above.
-            let pruner = std::mem::take(&mut self.pruner).unwrap();
-            let prune_group = pruner.join()?;
-            let start = std::time::Instant::now();
-            let hit_size_limit = prune_group.hit_size_limit();
-            self.db_group.commit_pruning(prune_group)?;
-            pruning_commit_time = Some(start.elapsed());
-            // If the pruner didn't hit the size limit, we're done. Mark that the pruner finished at the current height.
-            // Otherwise, we don't mark the run as finished, so the pruner will spawn another iteration.
-            if !hit_size_limit {
-                self.last_pruner_finish_at_height = Some(block_header.height());
-            }
-        }
-
-        if let Some(pruner_block_interval) = self.pruner_block_interval {
-            let should_run_pruner = self.pruner.is_none()
-                && self
-                    .last_pruner_finish_at_height
-                    .map(|last_run_at_height| {
-                        block_header.height().saturating_sub(last_run_at_height)
-                            > pruner_block_interval
-                    })
-                    .unwrap_or(true);
-            if should_run_pruner {
-                let pruner = self
-                    .db_group
-                    .start_pruner(self.pruner_versions_to_keep, self.pruner_max_batch_size);
-                self.pruner = Some(pruner);
-            }
-        }
+        let pruning_commit_time = self
+            .pruning
+            .on_finalize(&mut self.db_group, block_header.height())
+            .with_context(|| {
+                format!(
+                    "periodic pruning failed while finalizing block height={} hash={}",
+                    block_header.height(),
+                    block_header.hash()
+                )
+            })?;
 
         sov_metrics::track_metrics(|tracker| {
             tracker.submit(StorageManagerFinalizationMetric {

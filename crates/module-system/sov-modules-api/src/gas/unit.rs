@@ -28,6 +28,7 @@ where
 {
     fn scaffold() -> Item<IndexLinking> {
         Item::Container(Container::Tuple(Tuple {
+            type_name: Some("GasUnit".to_string()),
             template: None,
             peekable: false,
             fields: vec![UnnamedField {
@@ -40,6 +41,17 @@ where
 
     fn get_child_links(schema: &mut Schema) -> Vec<Link> {
         vec![<[u64; N]>::make_linkable(schema)]
+    }
+}
+
+impl<const N: usize> GasUnit<N> {
+    /// Creates a new [`GasUnit`] from an array of [`u64`].
+    pub fn from_dimensions(dimensions: [u64; N]) -> Self {
+        Self {
+            value: dimensions,
+            #[cfg(feature = "gas-constant-estimation")]
+            name: None,
+        }
     }
 }
 

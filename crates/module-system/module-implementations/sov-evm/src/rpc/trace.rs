@@ -15,16 +15,20 @@ use sov_address::{EthereumAddress, FromVmAddress};
 use sov_modules_api::{ApiStateAccessor, Spec};
 use sov_rpc_eth_types::EthApiError;
 
+use super::block_resolution::HeadView;
 use super::maybe_archival_state::MaybeArchivalState;
 use crate::conversions::replay_tx_env;
 use crate::db::EvmDb;
+use crate::error::into_rpc_error;
 use crate::evm::primitive_types::{MaybeSealedBlock, TxSignedAndRecovered};
 use crate::executor::{get_cfg_env, inspect, transact_commit};
+use crate::precompiles::PrecompileDb;
 use crate::Evm;
 
-impl<S: Spec> Evm<S>
+impl<S: Spec, P> Evm<S, P>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: crate::precompiles::EvmPrecompileSet<S>,
 {
     /// Pre-load transactions from a block to avoid borrow conflicts
     pub(super) fn preload_block_transactions(
@@ -46,6 +50,7 @@ where
     pub(super) fn setup_trace_execution<'a>(
         &'a self,
         block_number: u64,
+        head_view: HeadView,
         state: &'a mut ApiStateAccessor<S>,
     ) -> Result<
         (
@@ -59,7 +64,7 @@ where
         // Get the block - could be pending or sealed
         // TODO(low priority): Skip fetching the whole block; we just need the block number
         let maybe_block = self
-            .get_maybe_sealed_block(block_number, state)
+            .get_maybe_sealed_block(block_number, head_view, state)
             .ok_or_else(|| EthApiError::HeaderNotFound(BlockId::number(block_number)))?;
 
         // Pre-load transactions to avoid borrow conflicts
@@ -86,14 +91,18 @@ where
         &self,
         block: BlockNumberOrTag,
         opts: GethDebugTracingOptions,
+        head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
     ) -> Result<Vec<TraceResult>, EthApiError> {
-        let block_number = self.resolve_block_number(block, state);
+        let block_number = self.resolve_block_number(block, head_view, state);
 
         // Setup execution environment (fetches block, preloads transactions, sets up state)
         let (mut state, txs_to_trace, block_env, cfg_env) =
-            self.setup_trace_execution(block_number, state)?;
+            self.setup_trace_execution(block_number, head_view, state)?;
         let mut evm_db = self.db(state.deref_mut());
+        let precompiles = self
+            .precompile_provider(None, evm_db.precompile_state_mut())
+            .map_err(|e| EthApiError::other(into_rpc_error(e)))?;
 
         // Trace all transactions in the block
         let mut traces = vec![];
@@ -105,6 +114,7 @@ where
                 cfg_env.clone(),
                 &mut evm_db,
                 &opts,
+                precompiles.clone(),
             )?;
             traces.push(TraceResult::new_success(result, Some(*tx.hash())));
         }
@@ -116,20 +126,32 @@ where
         &self,
         tx_hash: B256,
         opts: GethDebugTracingOptions,
+        head_view: HeadView,
         state: &mut ApiStateAccessor<S>,
     ) -> Result<GethTrace, EthApiError> {
         // Get transaction - could be in pending_transactions or sealed blocks
+        // Maybe this should return Not Found rather than Pruned?
         let tx_number = self
             .tx_index(&tx_hash, state)
             .ok_or(EthApiError::PrunedHistoryUnavailable)?;
         let traced_tx = self
             .transaction(tx_number, state)
             .ok_or(EthApiError::PrunedHistoryUnavailable)?;
+        // An unsealed tx is pending in this view, so there's nothing to trace yet: report it as
+        // not found rather than naming a block the client hasn't seen.
+        if head_view == HeadView::SealedOnly
+            && traced_tx.block_number > *self.block_numbers(state).end()
+        {
+            return Err(EthApiError::TransactionNotFound);
+        }
 
         // Setup execution environment (fetches block, preloads transactions, sets up state)
         let (mut state, txs_to_replay, block_env, cfg_env) =
-            self.setup_trace_execution(traced_tx.block_number, state)?;
+            self.setup_trace_execution(traced_tx.block_number, head_view, state)?;
         let mut evm_db = self.db(state.deref_mut());
+        let precompiles = self
+            .precompile_provider(None, evm_db.precompile_state_mut())
+            .map_err(|e| EthApiError::other(into_rpc_error(e)))?;
 
         // Replay previous transactions in the block
         for tx in txs_to_replay {
@@ -138,8 +160,14 @@ where
                 break;
             }
 
-            transact_commit(&mut evm_db, &block_env, replay_tx_env(&tx), cfg_env.clone())
-                .map_err(EthApiError::from)?;
+            transact_commit(
+                &mut evm_db,
+                &block_env,
+                replay_tx_env(&tx),
+                cfg_env.clone(),
+                precompiles.clone(),
+            )
+            .map_err(EthApiError::from)?;
         }
 
         // Trace the target transaction
@@ -149,6 +177,7 @@ where
             cfg_env,
             &mut evm_db,
             &opts,
+            precompiles,
         )
     }
 
@@ -159,6 +188,7 @@ where
         cfg: CfgEnv,
         db: &mut EvmDb<ApiStateAccessor<S>, S>,
         opts: &GethDebugTracingOptions,
+        precompiles: crate::precompiles::SovPrecompileProvider<'_, S, P>,
     ) -> Result<GethTrace, EthApiError> {
         let GethDebugTracingOptions {
             tracer,
@@ -178,8 +208,14 @@ where
                     let mut inspector = TracingInspector::new(inspector_config);
 
                     let gas_limit = tx_env.gas_limit;
-                    let ExecResultAndState { result, state } =
-                        inspect(&mut *db, block_env, tx_env, cfg, &mut inspector)?;
+                    let ExecResultAndState { result, state } = inspect(
+                        &mut *db,
+                        block_env,
+                        tx_env,
+                        cfg,
+                        &mut inspector,
+                        precompiles,
+                    )?;
                     db.try_commit(state)?;
 
                     inspector.set_transaction_gas_limit(gas_limit);

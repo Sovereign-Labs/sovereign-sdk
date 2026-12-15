@@ -17,7 +17,7 @@ use crate::preferred::PreferredProofToReplay;
 use crate::preferred::RocksDbBackend;
 use crate::PreferredProofDataBytes;
 use anyhow::Result;
-use axum::async_trait;
+use async_trait::async_trait;
 use borsh::{BorshDeserialize, BorshSerialize};
 use sov_blob_sender::{new_blob_id, BlobInternalId};
 use sov_blob_storage::{PreferredBatchData, SequenceNumber};
@@ -25,15 +25,17 @@ use sov_full_node_configs::sequencer::ConfiguredNodeRole;
 use sov_full_node_configs::sequencer::PostgresConfig;
 use sov_modules_api::capabilities::BlobSelector;
 use sov_modules_api::{
-    FullyBakedTx, KernelStateAccessor, Runtime, Spec, StateCheckpoint, StateUpdateInfo, TxHash,
-    VisibleSlotNumber,
+    FullyBakedTx, KernelStateAccessor, Runtime, Spec, StateCheckpoint, TxHash, VisibleSlotNumber,
 };
+use sov_rollup_full_node_interface::StateUpdateInfo;
+use sov_rollup_interface::node::da::DaWriteRole;
+use sov_shutdown::PrimaryShutdownController;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 use crate::common::WithCachedTxHashes;
 use crate::preferred::{exit_rollup, track_in_progress_batch_size};
@@ -227,20 +229,20 @@ pub struct BlobsCache {
     proofs_and_completed_batches: BTreeMap<SequenceNumber, ReadBlob>,
     in_progress_batch: Option<InProgressBatch>,
     event_stream: Option<mpsc::Sender<DbEvent>>,
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
 }
 
 impl BlobsCache {
     pub fn new(
         completed_blobs: BTreeMap<SequenceNumber, ReadBlob>,
         in_progress_batch: Option<InProgressBatch>,
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
     ) -> Self {
         Self {
             proofs_and_completed_batches: completed_blobs,
             in_progress_batch,
             event_stream: None,
-            shutdown_sender,
+            primary_shutdown,
         }
     }
 
@@ -295,9 +297,9 @@ impl BlobsCache {
     /// Fetch all proofs that need to be played at the start of the batch with the given sequence number.
     pub fn proofs_for_replay(
         &self,
-        batch_sequence_number: SequenceNumber,
+        target_batch_sequence_number: SequenceNumber,
     ) -> Vec<PreferredProofToReplay> {
-        self.sanity_check_batch_sequence_number_is_in_range(batch_sequence_number);
+        self.sanity_check_batch_sequence_number_is_in_range(target_batch_sequence_number);
 
         let mut output = Vec::new();
         // Given the sequence number of a batch, we want to return all proofs with sequence numbers between the previous batch and the requested batch.
@@ -306,11 +308,11 @@ impl BlobsCache {
                 ReadBlob::Batch(batch) => {
                     // Since we're looking for all proofs in between two batches, we either need to return (if the batch has the sequence number we're looking for)
                     // or we need to reset our output (since the proofs we've already seen would have been handled during processing of the batch we just hit).
-                    if batch.sequence_number == batch_sequence_number {
+                    if batch.sequence_number == target_batch_sequence_number {
                         break;
                     }
                     output.retain(|p: &PreferredProofToReplay| {
-                        p.sequence_number > batch_sequence_number
+                        p.sequence_number > batch.sequence_number
                     });
                 }
                 ReadBlob::Proof {
@@ -320,10 +322,10 @@ impl BlobsCache {
                 } => {
                     // We might have some proofs in cache that come *after* the in-progress batch
                     // If we've passed the requested batch number, we're done.
-                    if *sequence_number > batch_sequence_number {
+                    if *sequence_number > target_batch_sequence_number {
                         break;
                     }
-                    assert_ne!(*sequence_number, batch_sequence_number, "A proof sequence number {sequence_number} was provided to proof_for_replay, which must have a batch sequence number. This is a bug, please report it.");
+                    assert_ne!(*sequence_number, target_batch_sequence_number, "A proof sequence number {sequence_number} was provided to proof_for_replay, which must have a batch sequence number. This is a bug, please report it.");
                     // It it's a proof, just push it to our current output.
                     output.push(PreferredProofToReplay {
                         sequence_number: *sequence_number,
@@ -335,7 +337,7 @@ impl BlobsCache {
         assert!(
             output
                 .last()
-                .map(|p| p.sequence_number == batch_sequence_number.saturating_sub(1))
+                .map(|p| p.sequence_number == target_batch_sequence_number.saturating_sub(1))
                 .unwrap_or(true),
             "The last proof in the list should be the one before the sequence number"
         );
@@ -359,7 +361,7 @@ impl BlobsCache {
     pub async fn insert_tx(&mut self, tx: FullyBakedTx, hash: TxHash) {
         let Some(batch) = self.in_progress_batch.as_mut() else {
             tracing::error!("No in-progress batch; this is a bug, please report it");
-            exit_rollup(&self.shutdown_sender).await;
+            exit_rollup(&self.primary_shutdown).await;
             unreachable!();
         };
         batch.txs.push(tx.clone());
@@ -408,7 +410,7 @@ impl BlobsCache {
             tracing::error!(
                 "There's already an in-progress batch; this is a bug, please report it"
             );
-            exit_rollup(&self.shutdown_sender).await;
+            exit_rollup(&self.primary_shutdown).await;
         };
         let blob_id = new_blob_id();
         self.in_progress_batch = Some(ReadBatch {
@@ -459,14 +461,14 @@ impl BlobsCache {
     pub async fn terminate_batch(&mut self) -> ReadBatch {
         let Some(in_progress_batch) = self.in_progress_batch.as_ref() else {
             tracing::error!("No in-progress batch; this is a bug, please report it");
-            exit_rollup(&self.shutdown_sender).await;
+            exit_rollup(&self.primary_shutdown).await;
             unreachable!();
         };
 
         let sequence_number = in_progress_batch.sequence_number;
         let Some(batch) = self.in_progress_batch.take() else {
             tracing::error!("No in-progress batch; this is a bug, please report it");
-            exit_rollup(&self.shutdown_sender).await;
+            exit_rollup(&self.primary_shutdown).await;
             unreachable!();
         };
 
@@ -526,14 +528,32 @@ pub enum SequencerRole {
     BatchProducer,
 }
 
-pub struct PreferredSequencerDb {
+impl SequencerRole {
+    /// True when the node will operate as any kind of replica.
+    pub fn is_replica(self) -> bool {
+        matches!(
+            self,
+            SequencerRole::PgSyncReplica | SequencerRole::DaOnlyReplica
+        )
+    }
+
+    /// The write permission this role grants on the DA service.
+    pub fn da_write_role(self) -> DaWriteRole {
+        match self {
+            SequencerRole::BatchProducer => DaWriteRole::Writer,
+            SequencerRole::PgSyncReplica | SequencerRole::DaOnlyReplica => DaWriteRole::ReadOnly,
+        }
+    }
+}
+
+pub(crate) struct PreferredSequencerDb {
     backend: Option<Box<dyn DbBackend>>,
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
 }
 
 impl PreferredSequencerDb {
     pub(crate) async fn new(
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
         storage_path: &Path,
         postgres_config: &Option<PostgresConfig>,
         bind_addr: SocketAddr,
@@ -586,10 +606,22 @@ impl PreferredSequencerDb {
         Ok((
             Self {
                 backend,
-                shutdown_sender: shutdown_sender.clone(),
+                primary_shutdown,
             },
             role,
         ))
+    }
+
+    /// Builds a database on top of an arbitrary backend, so that tests can inject failures.
+    #[cfg(test)]
+    pub(crate) fn with_backend(
+        backend: Box<dyn DbBackend>,
+        primary_shutdown: PrimaryShutdownController,
+    ) -> Self {
+        Self {
+            backend: Some(backend),
+            primary_shutdown,
+        }
     }
 
     pub(crate) async fn initial_data(&self) -> Result<(SequenceNumber, BlobsCache)> {
@@ -619,7 +651,7 @@ impl PreferredSequencerDb {
                         BlobsCache::new(
                             completed_blobs,
                             in_progress_batch,
-                            self.shutdown_sender.clone(),
+                            self.primary_shutdown.clone(),
                         ),
                     ))
                 }
@@ -633,17 +665,17 @@ impl PreferredSequencerDb {
                         %operation,
                         "The primary has become a replica. Shutting down.",
                     );
-                    exit_rollup(&self.shutdown_sender).await;
+                    exit_rollup(&self.primary_shutdown).await;
                     unreachable!()
                 }
             }
         } else {
             Ok((
-                0, // TODO this will be revisited when we enable the replica sync task.
+                0, // Replicas start without sequencer DB snapshot; state sync/replica sync catches this up.
                 BlobsCache::new(
                     Default::default(),
                     Option::None,
-                    self.shutdown_sender.clone(),
+                    self.primary_shutdown.clone(),
                 ),
             ))
         }
@@ -680,7 +712,7 @@ impl PreferredSequencerDb {
             Self::debug_assert_in_progress_batch_is_none(
                 "Cached in-progress batch state (None) didn't match backend db state",
                 backend,
-                &self.shutdown_sender,
+                &self.primary_shutdown,
             )
             .await;
 
@@ -719,7 +751,7 @@ impl PreferredSequencerDb {
                     %operation,
                     "The primary has become a replica. Shutting down.",
                 );
-                exit_rollup(&self.shutdown_sender).await;
+                exit_rollup(&self.primary_shutdown).await;
                 unreachable!()
             }
         }
@@ -750,7 +782,7 @@ impl PreferredSequencerDb {
             Self::debug_assert_in_progress_batch_is_none(
                 "Backend didn't remove in-progress batch from database when ending rollup block",
                 backend,
-                &self.shutdown_sender,
+                &self.primary_shutdown,
             )
             .await;
         }
@@ -773,14 +805,14 @@ impl PreferredSequencerDb {
     async fn debug_assert_in_progress_batch_is_none(
         msg: &str,
         backend: &mut Box<dyn DbBackend>,
-        shutdown_sender: &watch::Sender<()>,
+        primary_shutdown: &PrimaryShutdownController,
     ) {
         if cfg!(debug_assertions) {
             match backend.read_in_progress_batch().await {
                 Ok(_) => {}
                 other => {
                     tracing::error!("{msg}: {other:?}");
-                    exit_rollup(shutdown_sender).await;
+                    exit_rollup(primary_shutdown).await;
                 }
             }
         }
@@ -808,8 +840,7 @@ where
     S: Spec,
     Rt: Runtime<S>,
 {
-    let mut checkpoint =
-        StateCheckpoint::new(latest_state_info.storage.clone(), &runtime.kernel(), None);
+    let mut checkpoint = StateCheckpoint::new(latest_state_info.storage.clone(), &runtime.kernel());
     let mut state = KernelStateAccessor::from_checkpoint(&runtime.kernel(), &mut checkpoint);
     state.read_from_storage_at_slot_number(latest_state_info.latest_finalized_slot_number);
 

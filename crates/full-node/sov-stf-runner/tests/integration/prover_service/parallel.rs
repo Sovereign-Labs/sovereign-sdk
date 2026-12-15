@@ -4,11 +4,13 @@ use sov_modules_api::ZkVerifier;
 use sov_rollup_interface::zk::aggregated_proof::AggregatedProofPublicData;
 use sov_stf_runner::processes::{
     ParallelProverService, ProofAggregationStatus, ProofProcessingStatus, ProverService,
-    ProverServiceError, RollupProverConfigDiscriminants,
+    ProverServiceError,
 };
 
-use super::{make_transition_info, wait_for_aggregated_proof, Address, StateRoot};
-use crate::helpers::genesis_state_root;
+use super::{
+    make_chained_headers, make_header, make_transition_info, wait_for_aggregated_proof, Address,
+    StateRoot,
+};
 
 struct TestProver {
     prover_service:
@@ -22,16 +24,13 @@ fn make_new_prover() -> TestProver {
     let inner_vm = MockZkvmHost::new();
     let outer_vm = MockZkvmHost::new_non_blocking();
 
-    let prover_config = RollupProverConfigDiscriminants::Execute;
     let da_verifier = MockDaVerifier::default();
     TestProver {
         prover_service: ParallelProverService::new(
             inner_vm.clone(),
             outer_vm,
             da_verifier,
-            prover_config,
             num_threads,
-            Default::default(),
             Default::default(),
         ),
         inner_vm,
@@ -47,14 +46,14 @@ async fn test_successful_prover_execution() -> Result<(), ProverServiceError> {
         ..
     } = make_new_prover();
 
-    let header_hash = MockHash::from([0; 32]);
+    let header = make_header(MockHash::from([0; 32]), 0);
     prover_service
-        .prove(make_transition_info(header_hash, 1))
+        .prove(make_transition_info(header.clone()))
         .await?;
 
     inner_vm.make_proof();
 
-    let status = wait_for_aggregated_proof(&[header_hash], &genesis_state_root(), &prover_service)
+    let status = wait_for_aggregated_proof(std::slice::from_ref(&header), &prover_service)
         .await
         .unwrap();
 
@@ -62,7 +61,7 @@ async fn test_successful_prover_execution() -> Result<(), ProverServiceError> {
 
     // The proof has already been sent, and the prover_service no longer has a reference to it.
     let err = prover_service
-        .create_aggregated_proof(&[header_hash], &genesis_state_root().0)
+        .create_aggregated_proof(&[header])
         .await
         .unwrap_err();
 
@@ -83,15 +82,14 @@ async fn test_prover_status_busy() -> anyhow::Result<()> {
         ..
     } = make_new_prover();
 
-    let genesis_state_root = genesis_state_root();
+    // Headers must form a DA hash chain so consecutive single-header
+    // aggregations satisfy the circuit's cross-aggregation continuity check.
+    let headers = make_chained_headers(num_worker_threads);
 
-    let header_hashes = (1..num_worker_threads + 1).map(|hash| MockHash::from([hash as u8; 32]));
-
-    let mut height = 1;
     // Saturate the prover.
-    for header_hash in header_hashes.clone() {
+    for header in &headers {
         let proof_processing_status = prover_service
-            .prove(make_transition_info(header_hash, height))
+            .prove(make_transition_info(header.clone()))
             .await?;
         assert!(matches!(
             proof_processing_status,
@@ -99,24 +97,22 @@ async fn test_prover_status_busy() -> anyhow::Result<()> {
         ));
 
         let proof_submission_status = prover_service
-            .create_aggregated_proof(&[header_hash], &genesis_state_root.0)
+            .create_aggregated_proof(std::slice::from_ref(header))
             .await?;
 
         assert_eq!(
             ProofAggregationStatus::ProofGenerationInProgress,
             proof_submission_status
         );
-        height += 1;
     }
 
     // Attempting to create another proof while the prover is busy.
     {
-        let header_hash = MockHash::from([0; 32]);
+        let header = make_header(MockHash::from([0; 32]), (num_worker_threads + 1) as u64);
         let status = prover_service
-            .prove(make_transition_info(header_hash, height))
+            .prove(make_transition_info(header.clone()))
             .await?;
 
-        height += 1;
         // The prover is busy and won't accept any new jobs.
         assert!(matches!(
             status,
@@ -124,7 +120,7 @@ async fn test_prover_status_busy() -> anyhow::Result<()> {
         ));
 
         let err = prover_service
-            .create_aggregated_proof(&[header_hash], &genesis_state_root.0)
+            .create_aggregated_proof(&[header])
             .await
             .unwrap_err();
 
@@ -135,24 +131,24 @@ async fn test_prover_status_busy() -> anyhow::Result<()> {
         );
     }
 
-    for _ in 0..header_hashes.len() {
+    for _ in 0..headers.len() {
         inner_vm.make_proof();
     }
 
-    for header_hash in header_hashes.clone() {
-        let status =
-            wait_for_aggregated_proof(&[header_hash], &genesis_state_root, &prover_service)
-                .await
-                .unwrap();
+    for header in &headers {
+        let status = wait_for_aggregated_proof(std::slice::from_ref(header), &prover_service)
+            .await
+            .unwrap();
         assert!(matches!(status, ProofAggregationStatus::Success(_)));
     }
 
     // Retry once the prover is available to process new proofs.
     {
-        let header_hash = MockHash::from([(num_worker_threads + 1) as u8; 32]);
-        let status = prover_service
-            .prove(make_transition_info(header_hash, height))
-            .await?;
+        let header = make_header(
+            MockHash::from([(num_worker_threads + 1) as u8; 32]),
+            (num_worker_threads + 2) as u64,
+        );
+        let status = prover_service.prove(make_transition_info(header)).await?;
         assert!(matches!(
             status,
             ProofProcessingStatus::<Vec<u8>, Vec<u8>, MockDaSpec>::ProvingInProgress
@@ -166,10 +162,10 @@ async fn test_prover_status_busy() -> anyhow::Result<()> {
 async fn test_generate_multiple_proofs_for_the_same_witness() -> anyhow::Result<()> {
     let TestProver { prover_service, .. } = make_new_prover();
 
-    let header_hash = MockHash::from([0; 32]);
+    let header = make_header(MockHash::from([0; 32]), 1);
 
     let status = prover_service
-        .prove(make_transition_info(header_hash, 1))
+        .prove(make_transition_info(header.clone()))
         .await?;
     assert!(matches!(
         status,
@@ -177,7 +173,7 @@ async fn test_generate_multiple_proofs_for_the_same_witness() -> anyhow::Result<
     ));
 
     let err = prover_service
-        .prove(make_transition_info(header_hash, 1))
+        .prove(make_transition_info(header))
         .await
         .expect_err(
             "Proof generation must fail when we try to prove the same block multiple times",
@@ -198,27 +194,17 @@ async fn test_aggregated_proof() -> Result<(), ProverServiceError> {
         ..
     } = make_new_prover();
 
-    let header_hashes: Vec<_> = (0..total_nb_of_blocks)
-        .map(|h| MockHash::from([h as u8; 32]))
-        .collect();
-
-    let genesis_state_root = genesis_state_root();
+    let headers: Vec<_> = make_chained_headers(total_nb_of_blocks);
 
     // Prove blocks form 0 to jump, where the number of submitted witnesses is equal to end_block.
     {
-        for (height, hash) in header_hashes[0..end_block].iter().enumerate() {
-            prover_service
-                .prove(make_transition_info(*hash, height as u64))
-                .await?;
+        for header in headers[0..end_block].iter().cloned() {
+            prover_service.prove(make_transition_info(header)).await?;
         }
 
-        let status = wait_for_aggregated_proof(
-            &header_hashes[0..jump],
-            &genesis_state_root,
-            &prover_service,
-        )
-        .await
-        .unwrap();
+        let status = wait_for_aggregated_proof(&headers[0..jump], &prover_service)
+            .await
+            .unwrap();
         // Waiting for the proof.
         assert!(matches!(
             status,
@@ -230,25 +216,20 @@ async fn test_aggregated_proof() -> Result<(), ProverServiceError> {
             inner_vm.make_proof();
         }
 
-        let status = wait_for_aggregated_proof(
-            &header_hashes[0..jump],
-            &genesis_state_root,
-            &prover_service,
-        )
-        .await
-        .unwrap();
+        let status = wait_for_aggregated_proof(&headers[0..jump], &prover_service)
+            .await
+            .unwrap();
 
         match status {
             ProofAggregationStatus::Success(proof) => {
-                let public_data = <MockZkVerifier as ZkVerifier>::verify::<
-                    AggregatedProofPublicData<Address, MockDaSpec, StateRoot>,
-                >(
-                    proof.raw_aggregated_proof.as_ref(),
-                    &MockCodeCommitment::default(),
-                )
-                .unwrap();
-                assert_eq!(public_data.initial_slot_number.get(), 0);
-                assert_eq!(public_data.final_slot_number.get(), (jump - 1) as u64);
+                let serialized_proof = proof.to_serialized_zk_proof();
+                let public_data =
+                    <MockZkVerifier as ZkVerifier>::verify_with_proof::<
+                        AggregatedProofPublicData<Address, MockDaSpec, StateRoot>,
+                    >(&serialized_proof, &MockCodeCommitment::default())
+                    .unwrap();
+                assert_eq!(public_data.initial_slot_number.get(), 1);
+                assert_eq!(public_data.final_slot_number.get(), jump as u64);
             }
             ProofAggregationStatus::ProofGenerationInProgress => panic!("Prover should succeed"),
         }
@@ -256,37 +237,27 @@ async fn test_aggregated_proof() -> Result<(), ProverServiceError> {
 
     // Prove remaining blocks.
     {
-        for (height, hash) in header_hashes[end_block..total_nb_of_blocks]
-            .iter()
-            .enumerate()
-        {
-            prover_service
-                .prove(make_transition_info(*hash, (height + end_block) as u64))
-                .await?;
+        for header in headers[end_block..total_nb_of_blocks].iter().cloned() {
+            prover_service.prove(make_transition_info(header)).await?;
             inner_vm.make_proof();
         }
 
-        let status = wait_for_aggregated_proof(
-            &header_hashes[jump..total_nb_of_blocks],
-            &genesis_state_root,
-            &prover_service,
-        )
-        .await
-        .unwrap();
+        let status = wait_for_aggregated_proof(&headers[jump..total_nb_of_blocks], &prover_service)
+            .await
+            .unwrap();
 
         match status {
             ProofAggregationStatus::Success(proof) => {
-                let public_data = <MockZkVerifier as ZkVerifier>::verify::<
-                    AggregatedProofPublicData<Address, MockDaSpec, StateRoot>,
-                >(
-                    proof.raw_aggregated_proof.as_ref(),
-                    &MockCodeCommitment::default(),
-                )
-                .unwrap();
-                assert_eq!(public_data.initial_slot_number.get() as usize, jump);
+                let serialized_proof = proof.to_serialized_zk_proof();
+                let public_data =
+                    <MockZkVerifier as ZkVerifier>::verify_with_proof::<
+                        AggregatedProofPublicData<Address, MockDaSpec, StateRoot>,
+                    >(&serialized_proof, &MockCodeCommitment::default())
+                    .unwrap();
+                assert_eq!(public_data.initial_slot_number.get() as usize, jump + 1);
                 assert_eq!(
                     public_data.final_slot_number.get() as usize,
-                    total_nb_of_blocks - 1
+                    total_nb_of_blocks
                 );
             }
             ProofAggregationStatus::ProofGenerationInProgress => panic!("Proves should succeed"),

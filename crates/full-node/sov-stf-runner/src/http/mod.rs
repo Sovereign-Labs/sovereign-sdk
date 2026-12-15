@@ -2,31 +2,35 @@ use crate::http::id_provider::HexIdProvider;
 use crate::CorsConfiguration;
 use axum::body::HttpBody;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::{ConnectInfo, Request};
+use axum::extract::{ConnectInfo, MatchedPath, Request};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
+use axum::serve::ListenerExt;
 use axum::ServiceExt;
+use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
 use jsonrpsee::server::{
-    stop_channel, ServerBuilder, ServerConfig, ServerHandle, StopHandle, TowerService,
+    stop_channel, Methods, ServerBuilder, ServerConfig, ServerHandle, StopHandle, TowerService,
 };
 use jsonrpsee::types::{ErrorCode, ErrorObject};
 use jsonrpsee::RpcModule;
-use sov_metrics::{track_metrics, HttpMetrics};
+use sov_metrics::{track_metrics, HttpMetrics, RpcAggregationConfig, RpcStatsAggregator};
+use sov_shutdown::{BackgroundHandle, RunnerShutdownController};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tower::BoxError;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::NormalizePathLayer;
-use tower_layer::{Identity, Layer};
+use tower_layer::{Identity, Layer, Stack};
 mod id_provider;
+mod rpc_metrics;
+use rpc_metrics::RpcMetricsLayer;
 use sov_rest_utils::get_client_ip;
 use sov_rest_utils::GetIPResult;
+use sov_rest_utils::SealedBlocksOnly;
 
-// Middleware to inject SocketAddr from axum's ConnectInfo into the request extensions
+// Middleware to inject SocketAddr from axum's ConnectInfo (and the `SealedBlocksOnly` marker) into the request extensions
 // so that jsonrpsee RPC handlers can access it via the Extensions parameter
 #[derive(Clone)]
 struct InjectSocketAddrLayer;
@@ -66,25 +70,54 @@ where
         let connect_info = req.extensions().get::<ConnectInfo<SocketAddr>>();
 
         let maybe_ip = get_client_ip(headers.clone(), connect_info);
+        let sealed_blocks_only = SealedBlocksOnly::from_headers(headers);
         req.extensions_mut().insert(GetIPResult {
             maybe_ip: Arc::new(maybe_ip),
         });
+        // Lets the EVM RPC handlers hide synthetic blocks from clients that ask for it.
+        if let Some(marker) = sealed_blocks_only {
+            req.extensions_mut().insert(marker);
+        }
 
         self.inner.call(req)
     }
 }
 
+pub struct HttpServerStart {
+    pub http_server_handle: BackgroundHandle<anyhow::Result<()>>,
+    pub rpc_metrics_flush_handle: BackgroundHandle<anyhow::Result<()>>,
+}
+
+/// Starts the HTTP server and the RPC metrics flush task, returning both
+/// join handles so callers can observe either task's termination.
 pub(crate) async fn start_http_server(
     axum_listener: TcpListener,
     router: axum::Router<()>,
     methods: RpcModule<()>,
-    mut shutdown_receiver: watch::Receiver<()>,
+    shutdown: RunnerShutdownController,
     cors_configuration: CorsConfiguration,
-) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
+    max_rpc_response_body_size: u32,
+    rpc_aggregation: RpcAggregationConfig,
+) -> anyhow::Result<HttpServerStart> {
     let rest_address = axum_listener.local_addr()?;
-    let (rpc_router, server_handle) = rpc_module_to_router(methods, cors_configuration);
+    let (rpc_router, server_handle, aggregator) = rpc_module_to_router(
+        methods,
+        cors_configuration,
+        max_rpc_response_body_size,
+        rpc_aggregation,
+    );
 
-    let handle = tokio::spawn(async move {
+    // Drives the aggregator until the RPC server has fully stopped; the final
+    // flush then captures calls that completed during graceful shutdown.
+    let server_stopped = server_handle.clone();
+    let flush_handle = BackgroundHandle::spawn("rpc-metrics-flush", async move {
+        aggregator
+            .run_flush_loop(async move { server_stopped.stopped().await })
+            .await;
+        anyhow::Ok(())
+    });
+
+    let handle = BackgroundHandle::spawn("http-server", async move {
         tracing::info!(%rest_address, "Starting HTTP server");
         let mut router = router.layer(axum::middleware::from_fn(measure_time));
         if let CorsConfiguration::Permissive = cors_configuration {
@@ -94,6 +127,9 @@ pub(crate) async fn start_http_server(
         let router = NormalizePathLayer::trim_trailing_slash().layer(router);
 
         // TODO: Is there a way to have max_connections and other params for axum::serve?
+        let axum_listener = axum_listener.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
         let result = axum::serve(
             axum_listener,
             ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<SocketAddr>(
@@ -101,9 +137,8 @@ pub(crate) async fn start_http_server(
             ),
         )
         .with_graceful_shutdown(async move {
-            shutdown_receiver.changed().await.ok();
+            shutdown.wait_for_shutdown().await.ok();
         })
-        .tcp_nodelay(true)
         .await
         .map_err(|e| anyhow::anyhow!(e));
 
@@ -116,22 +151,56 @@ pub(crate) async fn start_http_server(
 
         result
     });
-    Ok(handle)
+    Ok(HttpServerStart {
+        http_server_handle: handle,
+        rpc_metrics_flush_handle: flush_handle,
+    })
 }
 
 /// Build [`axum::Router`] from [`jsonrpsee::RpcModule`] with support of websocket.
+///
+/// Also returns the per-call statistics aggregator wired into the RPC
+/// services. The caller must drive [`RpcStatsAggregator::run_flush_loop`]
+/// (typically via `tokio::spawn`, observing the task) for aggregated metrics
+/// to be emitted; without it, recorded events are silently discarded once the
+/// aggregator's internal channel fills up, channel-overflow warnings are never
+/// logged, and individual slow-call points — which initially work, since they
+/// are emitted directly from the recording path — stop permanently once the
+/// per-window cap fills, because the cap is only reset at flush time.
 pub fn rpc_module_to_router(
     methods: RpcModule<()>,
     cors_config: CorsConfiguration,
-) -> (axum::Router, ServerHandle) {
+    max_response_body_size: u32,
+    rpc_aggregation: RpcAggregationConfig,
+) -> (axum::Router, ServerHandle, Arc<RpcStatsAggregator>) {
     let (stop_handle, server_handle) = stop_channel();
     let cors_layer = match cors_config {
         CorsConfiguration::Permissive => CorsLayer::permissive(),
         // New does not set any CORS headers
         CorsConfiguration::Restrictive => CorsLayer::new(),
     };
-    let ws_service = ws_service(methods.clone(), stop_handle.clone());
-    let http_service = http_service(methods, stop_handle);
+
+    // Per-call metrics are aggregated in-process and flushed periodically; see
+    // `sov_metrics::RpcStatsAggregator`. The registered method names seed the
+    // cardinality guard for the `method` tag.
+    let methods: Methods = methods.into();
+    let aggregator = Arc::new(RpcStatsAggregator::new(
+        rpc_aggregation,
+        methods.method_names(),
+    ));
+
+    let ws_service = ws_service(
+        methods.clone(),
+        stop_handle.clone(),
+        RpcMetricsLayer::new(aggregator.clone(), true),
+        max_response_body_size,
+    );
+    let http_service = http_service(
+        methods,
+        stop_handle,
+        RpcMetricsLayer::new(aggregator.clone(), false),
+        max_response_body_size,
+    );
     let error_layer = HandleErrorLayer::new(|error: BoxError| async move {
         let error = ErrorObject::owned(
             ErrorCode::InternalError.code(),
@@ -152,62 +221,83 @@ pub fn rpc_module_to_router(
     let router = axum::routing::get_service(ws_service)
         .post_service(http_service)
         .layer(cors_layer);
-    (axum::Router::new().route("/", router), server_handle)
+    (
+        axum::Router::new().route("/", router),
+        server_handle,
+        aggregator,
+    )
 }
 
 fn http_service(
-    methods: RpcModule<()>,
+    methods: Methods,
     stop_handle: StopHandle,
-) -> TowerService<Identity, Identity> {
+    metrics: RpcMetricsLayer,
+    max_response_body_size: u32,
+) -> TowerService<Stack<RpcMetricsLayer, Identity>, Identity> {
     // TODO: Into config.toml
     let config = ServerConfig::builder()
         .http_only()
         .max_connections(10_000)
+        .max_response_body_size(max_response_body_size)
         .build();
 
     ServerBuilder::with_config(config)
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics))
         .to_service_builder()
         .build(methods, stop_handle)
 }
 
-fn ws_service(methods: RpcModule<()>, stop_handle: StopHandle) -> TowerService<Identity, Identity> {
+fn ws_service(
+    methods: Methods,
+    stop_handle: StopHandle,
+    metrics: RpcMetricsLayer,
+    max_response_body_size: u32,
+) -> TowerService<Stack<RpcMetricsLayer, Identity>, Identity> {
     // TODO: Into config.toml
     let config = ServerConfig::builder()
         .set_id_provider(HexIdProvider::default())
         .ws_only()
         .max_connections(10_000)
         .max_subscriptions_per_connection(100)
+        .max_response_body_size(max_response_body_size)
         .build();
     ServerBuilder::with_config(config)
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(metrics))
         .to_service_builder()
         .build(methods, stop_handle)
 }
 
-async fn measure_time(req: Request, next: Next) -> impl IntoResponse {
+async fn measure_time(
+    matched_path: Option<MatchedPath>,
+    req: Request,
+    next: Next,
+) -> impl IntoResponse {
     let method = req.method().clone();
-    let uri = req.uri().clone();
-
     let start = std::time::Instant::now();
 
     let response = next.run(req).await;
     let duration = start.elapsed();
 
-    let body = response.body();
-    let status = response.status();
-    let size_hint = body.size_hint();
-    let exact_or_lower = size_hint.exact().unwrap_or_else(|| size_hint.lower());
+    // Skip metrics for unmatched routes (404s) to avoid cardinality explosion
+    // from arbitrary paths hitting the server.
+    if let Some(matched_path) = matched_path {
+        let body = response.body();
+        let status = response.status();
+        let size_hint = body.size_hint();
+        let exact_or_lower = size_hint.exact().unwrap_or_else(|| size_hint.lower());
 
-    track_metrics(|tracker| {
-        let point = HttpMetrics {
-            request_method: method,
-            request_uri: uri,
-            response_status: status,
-            response_body_size: exact_or_lower,
-            handler_processing_time: duration,
-            is_ws: false,
-        };
-        tracker.submit_known_metric(point);
-    });
+        track_metrics(|tracker| {
+            let point = HttpMetrics {
+                request_method: method,
+                request_path: matched_path.as_str().to_owned(),
+                response_status: status,
+                response_body_size: exact_or_lower,
+                handler_processing_time: duration,
+                is_ws: false,
+            };
+            tracker.submit_known_metric(point);
+        });
+    }
 
     response
 }
@@ -282,30 +372,31 @@ mod tests {
         axum::Router::new().route("/", axum::routing::get(|| async { "hi" }))
     }
 
-    // Returns shutdown sender
-    async fn build_and_start_test_server() -> (SocketAddr, watch::Sender<()>) {
+    // Returns the shutdown controller used to stop the server.
+    async fn build_and_start_test_server() -> (SocketAddr, RunnerShutdownController) {
         let methods = build_test_json_rpc();
         let axum_router = build_test_axum_router();
-        let (shutdown_sender, mut shutdown_receiver) = watch::channel(());
-        shutdown_receiver.mark_unchanged();
+        let shutdown = RunnerShutdownController::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let _join_handle = start_http_server(
+        let _ = start_http_server(
             listener,
             axum_router,
             methods,
-            shutdown_receiver,
+            shutdown.clone(),
             CorsConfiguration::Restrictive,
+            10 * 1024 * 1024,
+            RpcAggregationConfig::standard(),
         )
         .await
         .unwrap();
 
-        (addr, shutdown_sender)
+        (addr, shutdown)
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_request_response() -> anyhow::Result<()> {
-        let (addr, shutdown_sender) = build_and_start_test_server().await;
+        let (addr, shutdown) = build_and_start_test_server().await;
 
         let ws_client = WsClientBuilder::default()
             .build(&format!("ws://{addr}/rpc"))
@@ -318,13 +409,13 @@ mod tests {
 
             assert_eq!(response, "hi");
         }
-        shutdown_sender.send(())?;
+        shutdown.shutdown();
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_subscription() -> anyhow::Result<()> {
-        let (addr, shutdown_sender) = build_and_start_test_server().await;
+        let (addr, shutdown) = build_and_start_test_server().await;
 
         let ws_client = WsClientBuilder::default()
             .build(&format!("ws://{addr}/rpc"))
@@ -346,13 +437,13 @@ mod tests {
         subscription.unsubscribe().await?;
         assert_eq!(numbers, (0..10).collect::<Vec<u64>>());
 
-        shutdown_sender.send(())?;
+        shutdown.shutdown();
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_binary_frames() -> anyhow::Result<()> {
-        let (addr, shutdown_sender) = build_and_start_test_server().await;
+        let (addr, shutdown) = build_and_start_test_server().await;
 
         // Connect using raw tungstenite client to send binary frames
         let (ws_stream, _) = connect_async(format!("ws://{addr}/rpc"))
@@ -375,7 +466,7 @@ mod tests {
         };
         assert!(response.contains("\"result\":\"hi\""));
 
-        shutdown_sender.send(())?;
+        shutdown.shutdown();
         Ok(())
     }
 
@@ -385,7 +476,7 @@ mod tests {
     }
 
     async fn test_ws_duplex_inner() -> anyhow::Result<()> {
-        let (addr, shutdown_sender) = build_and_start_test_server().await;
+        let (addr, shutdown) = build_and_start_test_server().await;
 
         let ws_client = WsClientBuilder::default()
             .build(&format!("ws://{addr}/rpc"))
@@ -411,7 +502,7 @@ mod tests {
             .await?;
         assert_eq!(response, "hi");
 
-        shutdown_sender.send(())?;
+        shutdown.shutdown();
 
         Ok(())
     }

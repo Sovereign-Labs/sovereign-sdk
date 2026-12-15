@@ -97,9 +97,9 @@ impl<S: Spec> ChainState<S> {
         gas_limit.scalar_division(Self::config_elasticity_multiplier().into())
     }
 
-    /// Computes the initial gas target (genesis block) by calling [`ChainState::gas_target`] on the initial gas limit.
+    /// Computes the initial gas target (genesis block) by calling [`ChainState::gas_target`] on the block gas limit.
     pub fn initial_gas_target() -> S::Gas {
-        Self::gas_target(<S as GasSpec>::initial_gas_limit())
+        Self::gas_target(<S as GasSpec>::block_gas_limit())
     }
 }
 
@@ -215,7 +215,7 @@ impl<S: Spec> ChainState<S> {
             // TODO(@theochap): the gas limit should be updated dynamically `<https://github.com/Sovereign-Labs/sovereign-sdk-wip/issues/271`
             // This TODO is for performance enhancement, not a security concern. Updating the gas limit dynamically would allow
             // the work of the prover to follow high level industry trends of the costs to compute zk-proofs.
-            parent_gas_info = BlockGasInfo::new(S::initial_gas_limit(), next_base_price);
+            parent_gas_info = BlockGasInfo::new(S::block_gas_limit(), next_base_price);
         }
         *parent_gas_info.base_fee_per_gas()
     }

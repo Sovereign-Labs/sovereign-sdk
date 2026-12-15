@@ -8,12 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, DisplayFromStr};
 use sov_universal_wallet::schema::safe_string::SafeString;
 use sov_universal_wallet::schema::{
-    ChainData, IndexLinking, Item, Link, Primitive, RollupRoots, Schema, UniversalWallet,
+    ChainData, ChainHashTemplate, IndexLinking, Item, Link, Primitive, RollupRoots, Schema,
+    UniversalWallet,
 };
+use sov_universal_wallet::ty::{Tuple, Ty, UnnamedField};
 use sov_universal_wallet::UniversalWallet;
-
-// The fake sov_rollup_interface for fixing macro namespacing
-use crate::sov_rollup_interface;
 
 #[derive(Debug, Serialize)]
 struct TestVector {
@@ -207,6 +206,46 @@ fn test_enum_with_discriminants_disabled_in_borsh() {
             .unwrap(),
         borsh_from_discriminants
     );
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+#[cfg_attr(test, derive(UniversalWallet, BorshSerialize, BorshDeserialize))]
+#[serde(rename_all = "snake_case")]
+pub enum DelegateCall {
+    DelegateUser,
+    DelegateUserV1,
+    DelegateUserV2 { name: SafeString },
+}
+
+// Pins down a JSON variant-name mismatch between universal-wallet and serde:
+// `convert_case::Case::Snake` renders `DelegateUserV2` as `delegate_user_v_2`,
+// but serde's `rename_all = "snake_case"` renders it as `delegate_user_v2`. The
+// server rejects wallet-emitted JSON with: unknown variant `delegate_user_v_2`,
+// expected ... `delegate_user_v2`.
+#[test]
+fn test_snake_case_variant_with_trailing_digit() {
+    let call = DelegateCall::DelegateUserV2 {
+        name: SafeString::from_str("asdada").unwrap(),
+    };
+    let schema = Schema::of_single_type::<DelegateCall>().unwrap();
+
+    // The wallet schema must accept the literal serde-produced variant name.
+    let serde_name_json = r#"{"delegate_user_v2":{"name":"asdada"}}"#;
+    let borsh_via_serde_name = schema
+        .json_to_borsh(0, serde_name_json)
+        .expect("schema must accept serde's `delegate_user_v2` variant name");
+    assert_eq!(borsh_via_serde_name, borsh::to_vec(&call).unwrap());
+
+    // ...and must NOT accept convert_case's mangled name. This is the case
+    // that previously succeeded due to the bug.
+    let convert_case_name_json = r#"{"delegate_user_v_2":{"name":"asdada"}}"#;
+    assert!(
+        schema.json_to_borsh(0, convert_case_name_json).is_err(),
+        "schema must reject convert_case's `delegate_user_v_2` variant name"
+    );
+
+    // End-to-end round-trip via the serde-produced JSON, plus display rendering.
+    encode_decode_tests!(DelegateCall, call, "DelegateUserV2 { name: \"asdada\" }");
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone, BorshSerialize, BorshDeserialize)]
@@ -1078,6 +1117,56 @@ fn test_struct_with_integer_fixedpoints() {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
 #[cfg_attr(test, derive(UniversalWallet, BorshSerialize, BorshDeserialize))]
+pub struct StructWithOverrideFixedPoint {
+    // Use byte 31 of `id` for decimals, unless `id` equals `[9; 32]`, in which case use 6.
+    #[cfg_attr(
+        test,
+        sov_wallet(fixed_point(from_field(
+            1,
+            offset = 31,
+            override_eq = [9u8; 32],
+            override_decimals = 6u8
+        )))
+    )]
+    amount: u64,
+    #[cfg_attr(test, sov_wallet(hidden))]
+    id: [u8; 32],
+}
+
+#[test]
+fn test_override_fixed_point_uses_constant_when_field_matches() {
+    let my_struct = StructWithOverrideFixedPoint {
+        amount: 123_456_789,
+        id: [9u8; 32],
+    };
+
+    // `id` matches `override_eq`, so the override decimals (6) are used, not byte 31 (= 9).
+    encode_decode_tests!(
+        StructWithOverrideFixedPoint,
+        my_struct,
+        "{ amount: 123.456789 }"
+    );
+}
+
+#[test]
+fn test_override_fixed_point_falls_back_to_byte_when_field_differs() {
+    let mut id = [1u8; 32];
+    id[31] = 4;
+    let my_struct = StructWithOverrideFixedPoint {
+        amount: 1_234_567,
+        id,
+    };
+
+    // `id` does not match `override_eq`, so byte 31 (= 4) is used, not the override's 6.
+    encode_decode_tests!(
+        StructWithOverrideFixedPoint,
+        my_struct,
+        "{ amount: 123.4567 }"
+    );
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+#[cfg_attr(test, derive(UniversalWallet, BorshSerialize, BorshDeserialize))]
 pub struct TupleWithIntegerDisplaysAndNesting(
     #[cfg_attr(test, sov_wallet(fixed_point(from_field(5, offset = 1))))] u16,
     #[cfg_attr(test, sov_wallet(fixed_point(from_field(0))))] i8,
@@ -1503,7 +1592,7 @@ fn test_multiobject_schema() {
         schema
             .display(
                 schema
-                    .rollup_expected_index(RollupRoots::UnsignedTransaction)
+                    .rollup_expected_index(RollupRoots::TransactionSigningPayload)
                     .unwrap(),
                 &struct_borsh_ser
             )
@@ -1514,7 +1603,7 @@ fn test_multiobject_schema() {
         schema
             .json_to_borsh(
                 schema
-                    .rollup_expected_index(RollupRoots::UnsignedTransaction)
+                    .rollup_expected_index(RollupRoots::TransactionSigningPayload)
                     .unwrap(),
                 &struct_json
             )
@@ -1535,6 +1624,56 @@ fn test_multiobject_schema() {
             .unwrap(),
         reg_borsh_ser
     );
+}
+
+fn schema_with_original_chain_data() -> Schema {
+    Schema::of_rollup_types_with_chain_data::<Role, MinimalStruct, Registration, SimpleEnum>(
+        ChainData {
+            chain_id: 4321,
+            chain_name: "Original".to_string(),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn chain_hash_template_borsh_roundtrip() {
+    let template = schema_with_original_chain_data()
+        .chain_hash_template()
+        .unwrap();
+    let encoded = template.borsh_bytes().unwrap();
+    let decoded = ChainHashTemplate::from_borsh_bytes(&encoded).unwrap();
+
+    assert_eq!(decoded, template);
+}
+
+#[test]
+fn chain_hash_template_rejects_invalid_borsh() {
+    let template = schema_with_original_chain_data()
+        .chain_hash_template()
+        .unwrap();
+    let mut encoded = template.borsh_bytes().unwrap();
+    encoded.pop();
+
+    assert!(ChainHashTemplate::from_borsh_bytes(&encoded).is_err());
+}
+
+#[test]
+fn chain_hash_template_rebinds_chain_data() {
+    let schema = schema_with_original_chain_data();
+    let original_hash = schema.chain_hash().unwrap();
+    let template = schema.chain_hash_template().unwrap();
+    let new_chain_data = ChainData {
+        chain_id: 8765,
+        chain_name: "Rebound".to_string(),
+    };
+    let expected_hash = template.chain_hash(&new_chain_data).unwrap();
+    let schema = schema.with_chain_data(new_chain_data);
+
+    assert_ne!(original_hash, expected_hash);
+    assert_eq!(schema.chain_hash().unwrap(), expected_hash);
+    assert_eq!(schema.chain_data().chain_id, 8765);
+    assert_eq!(schema.chain_data().chain_name, "Rebound");
 }
 
 #[test]
@@ -1693,5 +1832,110 @@ fn test_nested_silent_fields() {
         WithSilentField<WithSilentField<i32>>,
         my_call,
         "{ int: 123, str: \"this should be included\" }"
+    );
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+#[cfg_attr(test, derive(UniversalWallet, BorshSerialize, BorshDeserialize))]
+pub struct MultiFieldTupleStruct(u32, u64);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+#[cfg_attr(test, derive(UniversalWallet, BorshSerialize, BorshDeserialize))]
+#[cfg_attr(test, sov_wallet(anonymize_tuple))]
+pub struct AnonymizedTupleStruct(u32, u64);
+
+#[test]
+fn test_newtype_struct_records_type_name() {
+    let schema = Schema::of_single_type::<StringWrapper>().unwrap();
+    assert_eq!(
+        schema.types()[0],
+        Ty::Tuple(Tuple {
+            type_name: Some("StringWrapper".to_string()),
+            template: None,
+            peekable: false,
+            fields: vec![UnnamedField {
+                value: Link::Immediate(Primitive::String),
+                silent: false,
+                doc: String::new(),
+            }],
+        }),
+        "A newtype struct should be recorded as a single-field tuple carrying its type name"
+    );
+}
+
+#[test]
+fn test_newtype_struct_stays_transparent_for_display_and_json() {
+    let wrapper = StringWrapper("hello".to_string().try_into().unwrap());
+    encode_decode_tests!(StringWrapper, wrapper, "\"hello\"");
+}
+
+#[test]
+fn test_multi_field_tuple_struct_records_type_name() {
+    let schema = Schema::of_single_type::<MultiFieldTupleStruct>().unwrap();
+    let Ty::Tuple(tuple) = &schema.types()[0] else {
+        panic!(
+            "Tuple struct should scaffold to Ty::Tuple, got {:?}",
+            schema.types()[0]
+        );
+    };
+    assert_eq!(tuple.type_name.as_deref(), Some("MultiFieldTupleStruct"));
+}
+
+#[test]
+fn test_multi_field_tuple_struct_stays_transparent_for_display_and_json() {
+    let tuple_struct = MultiFieldTupleStruct(0x1234, 0x5678_9abc);
+    encode_decode_tests!(MultiFieldTupleStruct, tuple_struct, "(4660, 1450744508)");
+}
+
+#[test]
+fn test_anonymize_tuple_attribute_strips_type_name() {
+    let schema = Schema::of_single_type::<AnonymizedTupleStruct>().unwrap();
+    let Ty::Tuple(tuple) = &schema.types()[0] else {
+        panic!(
+            "Tuple struct should scaffold to Ty::Tuple, got {:?}",
+            schema.types()[0]
+        );
+    };
+    assert_eq!(
+        tuple.type_name, None,
+        "A tuple struct annotated with anonymize_tuple should not record its type name"
+    );
+}
+
+#[test]
+fn test_enum_variant_virtual_tuples_stay_anonymous() {
+    let schema = Schema::of_single_type::<SimpleEnum>().unwrap();
+    let tuples: Vec<_> = schema
+        .types()
+        .iter()
+        .filter_map(|ty| match ty {
+            Ty::Tuple(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !tuples.is_empty(),
+        "SimpleEnum's tuple variants should generate tuple types in the schema"
+    );
+    for tuple in tuples {
+        assert_eq!(
+            tuple.type_name, None,
+            "Virtual tuples generated for enum variant contents should not record a type name"
+        );
+    }
+}
+
+#[test]
+fn test_tuple_schema_json_without_type_name_still_parses() {
+    // Schema JSONs generated before `Tuple::type_name` existed lack the field entirely;
+    // deserialization must default it to `None`.
+    let old_json = r#"{"Tuple":{"template":null,"peekable":false,"fields":[{"value":{"Immediate":"String"},"silent":false,"doc":""}]}}"#;
+    let ty: Ty<IndexLinking> = serde_json::from_str(old_json).unwrap();
+    let Ty::Tuple(tuple) = ty else {
+        panic!("Old tuple schema JSON should parse to Ty::Tuple, got {ty:?}");
+    };
+    assert_eq!(
+        tuple.type_name, None,
+        "A schema JSON without the type_name field should default it to None"
     );
 }

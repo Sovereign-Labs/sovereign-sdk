@@ -14,6 +14,7 @@ use sov_bank::{Amount, Coins, TokenId};
 use sov_modules_api::prelude::tracing;
 use sov_rollup_interface::crypto::{CredentialId, PublicKey};
 use sov_rollup_interface::da::DaSpec;
+use sov_rollup_interface::zk::aggregated_proof::SerializedAggregatedProof;
 use sov_rollup_interface::zk::CryptoSpec;
 use sov_sequencer_registry::KnownSequencer;
 
@@ -317,10 +318,47 @@ impl NodeClient {
         }
     }
 
+    /// Fetches the node's latest aggregated ("outer") proof from its REST API and
+    /// returns the decoded bytes, without verifying them.
+    pub async fn fetch_latest_aggregated_proof(&self) -> anyhow::Result<SerializedAggregatedProof> {
+        self.client
+            .get_latest_aggregated_proof()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to fetch the latest aggregated proof: {e}"))?
+            .into_inner()
+            .try_into()
+    }
+
     /// HTTP GET to the given endpoint, returning plain text.
     pub async fn http_get(&self, url: &str) -> anyhow::Result<String> {
         let url = format!("{}{}", self.base_url, url);
         Ok(self.http_client.get(url).send().await?.text().await?)
+    }
+
+    /// HTTP GET to the given endpoint, returning the named response header alongside the
+    /// plain-text body.
+    ///
+    /// Useful for headers that describe the reply rather than its contents, such as
+    /// `x-sov-last-event-number`, which names the last rollup event the returned state
+    /// reflects.
+    pub async fn http_get_with_header(
+        &self,
+        url: &str,
+        header: &str,
+    ) -> anyhow::Result<(Option<String>, String)> {
+        let url = format!("{}{}", self.base_url, url);
+        let response = self.http_client.get(url).send().await?;
+        let header_value = response
+            .headers()
+            .get(header)
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(ToOwned::to_owned)
+                    .with_context(|| format!("Header `{header}` is not valid text"))
+            })
+            .transpose()?;
+        Ok((header_value, response.text().await?))
     }
 
     /// HTTP POST to the given endpoint, returning plain text.

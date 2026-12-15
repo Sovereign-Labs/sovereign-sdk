@@ -3,10 +3,10 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::HttpStorageAccessClient;
 use serde::{Deserialize, Serialize};
 use sov_modules_api::prelude::arbitrary::{self, Arbitrary, Unstructured};
-use sov_modules_api::prelude::axum::async_trait;
 use sov_modules_api::{CryptoSpec, PrivateKey, SafeVec, SizedSafeString, Spec};
 use sov_test_modules::access_pattern::*;
 use strum::VariantArray;
@@ -551,8 +551,8 @@ impl<S: Spec> AccessPatternMessageGenerator<S> {
                     .map(|_| rand_ascii_char(u))
                     .collect::<Result<String, _>>()?;
 
-                let serialized_string = borsh::to_vec(&MeteredBorshDeserializeString(input))
-                    .expect("Impossible to serialize string");
+                let serialized_string =
+                    borsh::to_vec(&input).expect("Impossible to serialize string");
 
                 Ok(GeneratedMessage {
                     message: AccessPatternMessages::DeserializeCustomString {
@@ -569,8 +569,8 @@ impl<S: Spec> AccessPatternMessageGenerator<S> {
                     .map(|_| rand_ascii_char(u))
                     .collect::<Result<String, _>>()?;
 
-                let serialized_string = borsh::to_vec(&MeteredBorshDeserializeString(input))
-                    .expect("Impossible to serialize string");
+                let serialized_string =
+                    borsh::to_vec(&input).expect("Impossible to serialize string");
 
                 Ok(GeneratedMessage {
                     message: AccessPatternMessages::StoreSerializedString {

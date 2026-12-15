@@ -6,14 +6,13 @@ use std::sync::Arc;
 use reqwest::Client;
 use sov_modules_api::capabilities::mocks::MockKernel;
 use sov_modules_api::hooks::TxHooks;
-use sov_modules_api::rest::{ApiState, HasRestApi};
+use sov_modules_api::rest::{utils::ErrorObject, ApiState, HasRestApi};
 use sov_modules_api::{
-    ConcurrentStateCheckpoint, Context, Module, ModuleId, ModuleInfo, ModuleRestApi, Spec,
-    StateCheckpoint, StateValue, TxState,
+    ConcurrentStateCheckpoint, Context, EventEpoch, EventFrontier, Module, ModuleId, ModuleInfo,
+    ModuleRestApi, Spec, StateCheckpoint, StateValue, TxState,
 };
 use sov_test_utils::TestSpec;
 use utoipa::openapi::path::ParameterIn;
-use utoipa::openapi::PathItemType;
 
 #[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub struct Foo {
@@ -50,6 +49,7 @@ where
         + std::str::FromStr
         + std::fmt::Display
         + 'static,
+    <D as std::str::FromStr>::Err: std::fmt::Display,
 {
     #[id]
     pub id: ModuleId,
@@ -97,6 +97,7 @@ where
         + Send
         + Sync
         + 'static,
+    <D as std::str::FromStr>::Err: std::fmt::Display,
 {
     type Spec = S;
     type Config = ();
@@ -137,7 +138,7 @@ async fn rest_api_routes() {
     let storage = storage_manager.create_storage();
     let (_sender, receiver) =
         tokio::sync::watch::channel(Arc::new(ConcurrentStateCheckpoint::from_state_checkpoint(
-            StateCheckpoint::new(storage, &MockKernel::<TestSpec>::default(), None),
+            StateCheckpoint::new(storage, &MockKernel::<TestSpec>::default()),
         )));
     let runtime = MyRuntime::<TestSpec>::default();
     let state = ApiState::build(
@@ -145,6 +146,7 @@ async fn rest_api_routes() {
         receiver,
         Arc::new(MockKernel::default()),
         None,
+        sov_shutdown::PrimaryShutdownController::new(),
     );
 
     let router = runtime.rest_api(state);
@@ -170,6 +172,29 @@ async fn rest_api_routes() {
         .replace("localhost:12346", rest_address.to_string().as_str());
 
     let serialized_spec = spec.to_json().unwrap();
+    let spec_json: serde_json::Value =
+        serde_json::from_str(&serialized_spec).expect("Runtime schema JSON is bad");
+    let key_description = spec_json
+        .pointer("/paths/~1modules~1my-foo-module~1state~1mapping~1items~1{key}/get/parameters/0/description")
+        .and_then(serde_json::Value::as_str)
+        .expect("StateMap key parameter description is missing");
+    assert!(key_description.contains("FromStr"));
+    assert!(key_description.contains("Display"));
+
+    let cursor_description = spec_json
+        .pointer(
+            "/paths/~1modules~1my-foo-module~1state~1mapping~1items/get/parameters/2/description",
+        )
+        .and_then(serde_json::Value::as_str)
+        .expect("StateMap cursor parameter description is missing");
+    assert!(cursor_description.contains("Display"));
+
+    let next_cursor_description = spec_json
+        .pointer("/paths/~1modules~1my-foo-module~1state~1mapping~1items/get/responses/200/content/application~1json/schema/properties/next_cursor/description")
+        .and_then(serde_json::Value::as_str)
+        .expect("StateMap next_cursor description is missing");
+    assert!(next_cursor_description.contains("Display"));
+
     let deserialized: openapiv3::OpenAPI =
         serde_json::from_str(&serialized_spec).expect("Runtime schema is bad");
 
@@ -179,12 +204,12 @@ async fn rest_api_routes() {
     // 2. Module details
     // 3-4. State values
     // 5-6. Vec: info and item
-    // 7-8. Map: info and item
-    let expected_paths_count = 8;
+    // 7-9. Map: info, collection, and item
+    let expected_paths_count = 9;
     println!("spec.paths.paths: {:#?}", spec.paths.paths);
     assert_eq!(expected_paths_count, spec.paths.paths.len());
     for (path, item) in spec.paths.paths {
-        let get_operation = match item.operations.get(&PathItemType::Get) {
+        let get_operation = match &item.get {
             None => {
                 continue;
             }
@@ -194,10 +219,10 @@ async fn rest_api_routes() {
         let path_parameters = get_operation
             .parameters
             .as_ref()
-            .map(|parameters| {
+            .map(|parameters: &Vec<_>| {
                 parameters
                     .iter()
-                    .filter(|&param| param.parameter_in == ParameterIn::Path)
+                    .filter(|param| param.parameter_in == ParameterIn::Path)
                     .cloned()
                     .collect::<Vec<_>>()
             })
@@ -233,4 +258,159 @@ async fn rest_api_routes() {
         };
         assert!(success_condition, "Failed querying URL {url} | {status}");
     }
+
+    let invalid_key_url =
+        format!("{base_path}/modules/{_module_name}/state/mapping/items/not-a-u32");
+    let response = client
+        .get(&invalid_key_url)
+        .send()
+        .await
+        .expect("Failed querying router");
+    assert_eq!(reqwest::StatusCode::BAD_REQUEST, response.status());
+
+    let error: ErrorObject = response
+        .json()
+        .await
+        .expect("Invalid key response is not an ErrorObject");
+    assert_eq!("Invalid key", error.message);
+    let error_details = error
+        .details
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .expect("Invalid key response does not include parse error details");
+    assert!(error_details.contains("not-a-u32"));
+    assert!(error_details.contains("invalid digit found in string"));
+}
+
+/// Multi-byte, asymmetric values, so a byte-order mistake anywhere would show up.
+const NEXT_EVENT_NUMBER: u64 = 0x1234_5678;
+const EPOCH: u128 = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
+
+/// Serves `MyRuntime`'s REST API and returns a client, its base URL, and the checkpoint
+/// sender, which the caller must keep alive for as long as it makes requests.
+async fn serve_rest_api(
+    next_event_number: Option<u64>,
+) -> (
+    Client,
+    String,
+    tokio::sync::watch::Sender<Arc<ConcurrentStateCheckpoint<TestSpec>>>,
+) {
+    let storage_manager = sov_test_utils::storage::SimpleStorageManager::new();
+    let storage = storage_manager.create_storage();
+
+    let mut checkpoint = ConcurrentStateCheckpoint::from_state_checkpoint(StateCheckpoint::new(
+        storage,
+        &MockKernel::<TestSpec>::default(),
+    ));
+    if let Some(next_event_number) = next_event_number {
+        checkpoint = checkpoint.with_event_frontier(EventFrontier::new(
+            EventEpoch::new(EPOCH),
+            next_event_number,
+        ));
+    }
+
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(checkpoint));
+
+    let router = MyRuntime::<TestSpec>::default().rest_api(ApiState::build(
+        Arc::new(()),
+        receiver,
+        Arc::new(MockKernel::default()),
+        None,
+        sov_shutdown::PrimaryShutdownController::new(),
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rest_address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    (Client::new(), format!("http://{rest_address}"), sender)
+}
+
+const LAST_EVENT_NUMBER_HEADER: &str = "x-sov-last-event-number";
+const EVENT_EPOCH_HEADER: &str = "x-sov-event-epoch";
+
+fn header(response: &reqwest::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .map(|value| value.to_str().unwrap().to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_reads_report_the_last_event_number() {
+    let (client, base, _sender) = serve_rest_api(Some(NEXT_EVENT_NUMBER)).await;
+
+    let response = client
+        .get(format!("{base}/modules/my-foo-module/state/value"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        header(&response, LAST_EVENT_NUMBER_HEADER),
+        Some((NEXT_EVENT_NUMBER - 1).to_string()),
+        "A latest-state read must tell the client which events its reply already reflects"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_reads_report_the_event_epoch() {
+    let (client, base, _sender) = serve_rest_api(Some(NEXT_EVENT_NUMBER)).await;
+
+    let response = client
+        .get(format!("{base}/modules/my-foo-module/state/value"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        header(&response, EVENT_EPOCH_HEADER),
+        Some(EventEpoch::new(EPOCH).to_string()),
+        "Without the epoch a client cannot tell a reissued event number from a new one, so it \
+         must be reported, in the same format the events on the stream carry it in"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn historical_state_reads_report_no_last_event_number() {
+    let (client, base, _sender) = serve_rest_api(Some(NEXT_EVENT_NUMBER)).await;
+
+    let response = client
+        .get(format!(
+            "{base}/modules/my-foo-module/state/value?rollup_height=0"
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (
+            header(&response, LAST_EVENT_NUMBER_HEADER),
+            header(&response, EVENT_EPOCH_HEADER),
+        ),
+        (None, None),
+        "The live frontier says nothing about a historical read, so it must not be reported"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_reads_report_no_event_number_when_the_producer_tracks_none() {
+    let (client, base, _sender) = serve_rest_api(None).await;
+
+    let response = client
+        .get(format!("{base}/modules/my-foo-module/state/value"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (
+            header(&response, LAST_EVENT_NUMBER_HEADER),
+            header(&response, EVENT_EPOCH_HEADER),
+        ),
+        (None, None),
+        "A checkpoint whose producer does not track event numbers must not report a frontier"
+    );
 }

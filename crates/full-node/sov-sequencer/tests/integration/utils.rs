@@ -5,10 +5,10 @@ use proptest::bits::u64;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sov_chain_state::ChainState;
+use sov_db::config::PrunerConfig;
 use sov_mock_da::storable::StorableMockDaService;
 use sov_mock_da::{BlockProducingConfig, MockAddress, MockDaService};
 use sov_mock_zkvm::crypto::private_key::Ed25519PrivateKey;
-use sov_mock_zkvm::MockZkvm;
 use sov_modules_api::capabilities::{RollupHeight, TransactionAuthenticator, UniquenessData};
 use sov_modules_api::digest::Digest;
 use sov_modules_api::rest::HasRestApi;
@@ -39,7 +39,7 @@ use sov_test_utils::{
     default_test_signed_transaction, default_test_tx_details, test_signed_transaction, EncodeCall,
     MessageGenerator, RtAgnosticBlueprint, TestPrivateKey, TestSpec, TransactionType,
     TEST_DEFAULT_GAS_LIMIT, TEST_DEFAULT_MAX_FEE, TEST_DEFAULT_MAX_PRIORITY_FEE,
-    TEST_MAX_CONCURRENT_BLOBS,
+    TEST_MAX_CONCURRENT_BATCH_BLOBS,
 };
 use sov_value_setter::ValueSetter;
 
@@ -76,7 +76,7 @@ pub fn build_tx<RT: Runtime<TestSpec>>(
         &setup.admin_private_key,
         call_message,
         generation,
-        &RT::CHAIN_HASH,
+        &RT::chain_hash(),
     );
 
     RawTx::new(borsh::to_vec(&tx).unwrap())
@@ -142,12 +142,12 @@ pub fn generate_paymaster_tx<RT: Runtime<TestSpec> + EncodeCall<Paymaster<TestSp
         max_priority_fee_bips: TEST_DEFAULT_MAX_PRIORITY_FEE,
         max_fee: TEST_DEFAULT_MAX_FEE,
         gas_limit: Some(TEST_DEFAULT_GAS_LIMIT.into()),
-        chain_id: config_value!("CHAIN_ID"),
+        chain_hash_fragment: 0,
     };
     TransactionType::<RT, TestSpec>::sign_and_serialize(
         <RT as EncodeCall<Paymaster<TestSpec>>>::to_decodable(message),
         key,
-        &<RT as Runtime<TestSpec>>::CHAIN_HASH,
+        &<RT as Runtime<TestSpec>>::chain_hash(),
         details,
         &mut Default::default(),
     )
@@ -299,11 +299,49 @@ pub async fn new_test_rollup<RT: Runtime<TestSpec> + HasRestApi<TestSpec>>(
     automatic_batch_production: bool,
     max_batch_size_bytes: usize,
     block_producing_config: BlockProducingConfig,
-    rollup_prover_config: Option<RollupProverConfig<MockZkvm>>,
+    rollup_prover_config: Option<RollupProverConfig>,
     blob_processing_timeout_secs: u64,
     max_batch_execution_time_millis: u64,
     stop_at_rollup_height: Option<RollupHeight>,
     finalization_blocks: u32,
+) -> TestRollup<RtAgnosticBlueprint<TestSpec, RT>> {
+    // Pruning disabled by default, matching production defaults for fresh nodes.
+    new_test_rollup_with_pruning(
+        dir,
+        seq_da_address,
+        genesis_params,
+        minimum_profit_per_tx,
+        automatic_batch_production,
+        max_batch_size_bytes,
+        block_producing_config,
+        rollup_prover_config,
+        blob_processing_timeout_secs,
+        max_batch_execution_time_millis,
+        stop_at_rollup_height,
+        finalization_blocks,
+        PrunerConfig::Off,
+    )
+    .await
+}
+
+/// Like [`new_test_rollup`], but with state-version pruning configured in the node DB config.
+/// Pass the desired `PrunerConfig` (e.g. `PrunerConfig::Periodic { block_interval, .. }`) to
+/// control how pruning runs.
+#[allow(clippy::too_many_arguments)]
+pub async fn new_test_rollup_with_pruning<RT: Runtime<TestSpec> + HasRestApi<TestSpec>>(
+    dir: Arc<tempfile::TempDir>,
+    seq_da_address: MockAddress,
+    genesis_params: GenesisParams<<RT as Runtime<TestSpec>>::GenesisConfig>,
+    minimum_profit_per_tx: u128,
+    automatic_batch_production: bool,
+    max_batch_size_bytes: usize,
+    block_producing_config: BlockProducingConfig,
+    rollup_prover_config: Option<RollupProverConfig>,
+    blob_processing_timeout_secs: u64,
+    max_batch_execution_time_millis: u64,
+    stop_at_rollup_height: Option<RollupHeight>,
+    finalization_blocks: u32,
+    pruner: PrunerConfig,
 ) -> TestRollup<RtAgnosticBlueprint<TestSpec, RT>> {
     let builder = RollupBuilder::<RtAgnosticBlueprint<TestSpec, RT>>::new(
         GenesisSource::CustomParams(genesis_params),
@@ -311,23 +349,24 @@ pub async fn new_test_rollup<RT: Runtime<TestSpec> + HasRestApi<TestSpec>>(
         finalization_blocks,
     )
     .set_config(|c| {
-        c.rollup_prover_config = rollup_prover_config;
+        c.rollup_prover_config = rollup_prover_config.unwrap_or(RollupProverConfig::Disabled);
         c.automatic_batch_production = automatic_batch_production;
         c.storage = StoragePath::Tmp(dir);
         c.max_batch_size_bytes = max_batch_size_bytes;
         c.blob_processing_timeout_secs = blob_processing_timeout_secs;
         c.stop_at_rollup_height = stop_at_rollup_height;
+        c.pruner = pruner;
         if let SequencerKindConfig::Preferred(preferred_sequencer_config) = &mut c.sequencer_config
         {
             preferred_sequencer_config.batch_execution_time_limit_millis =
                 max_batch_execution_time_millis;
             // Proof generation and sequencer state-root consistency checks are currently
             // incompatible in these integration tests.
-            if c.rollup_prover_config.is_some() {
+            if c.rollup_prover_config.is_enabled() {
                 preferred_sequencer_config.disable_state_root_consistency_checks = true;
             }
         }
-        c.max_concurrent_blobs = TEST_MAX_CONCURRENT_BLOBS;
+        c.max_concurrent_batch_blobs = TEST_MAX_CONCURRENT_BATCH_BLOBS;
     })
     .set_da_config(|c| c.sender_address = seq_da_address)
     .set_persistent_da()
@@ -343,13 +382,27 @@ pub fn encode_call_with_fee<RT: Runtime<TestSpec>>(
     call_message: &<RT as DispatchCall>::Decodable,
     max_fee: Amount,
 ) -> RawTx {
+    encode_call_with_fee_and_uniqueness::<RT>(
+        key,
+        call_message,
+        max_fee,
+        UniquenessData::Generation(generation),
+    )
+}
+
+pub fn encode_call_with_fee_and_uniqueness<RT: Runtime<TestSpec>>(
+    key: &Ed25519PrivateKey,
+    call_message: &<RT as DispatchCall>::Decodable,
+    max_fee: Amount,
+    uniqueness: UniquenessData,
+) -> RawTx {
     let mut tx_details = default_test_tx_details();
     tx_details.max_fee = max_fee;
     let tx = test_signed_transaction::<RT, TestSpec>(
         key,
         call_message,
-        UniquenessData::Generation(generation),
-        &<RT as Runtime<TestSpec>>::CHAIN_HASH,
+        uniqueness,
+        &<RT as Runtime<TestSpec>>::chain_hash(),
         tx_details,
     );
 
@@ -373,6 +426,28 @@ pub fn tx_set_value_with_gas<RT: Runtime<TestSpec> + EncodeCall<ValueSetter<Test
     encode_call_with_fee::<RT>(key, generation, &msg, max_fee)
 }
 
+pub fn tx_set_value_nonce<RT: Runtime<TestSpec> + EncodeCall<ValueSetter<TestSpec>>>(
+    key: &Ed25519PrivateKey,
+    nonce: u64,
+    value_to_set: u64,
+    gas: Option<<TestSpec as Spec>::Gas>,
+) -> RawTx {
+    let tx_details = default_test_tx_details::<TestSpec>();
+    let msg = <RT as EncodeCall<ValueSetter<TestSpec>>>::to_decodable(
+        sov_value_setter::CallMessage::SetValue {
+            value: value_to_set as u32,
+            gas,
+        },
+    );
+
+    encode_call_with_fee_and_uniqueness::<RT>(
+        key,
+        &msg,
+        tx_details.max_fee,
+        UniquenessData::Nonce(nonce),
+    )
+}
+
 // This allows for easily setting file sharing when using Docker Desktop.
 pub fn tempdir_inside_codebase_dir() -> Arc<tempfile::TempDir> {
     Arc::new(tempfile::tempdir_in(std::env!("CARGO_TARGET_TMPDIR")).unwrap())
@@ -389,7 +464,7 @@ pub(crate) fn encode_call<
         key,
         call_message,
         generation,
-        &RT::CHAIN_HASH,
+        &RT::chain_hash(),
     );
 
     RawTx::new(borsh::to_vec(&tx).unwrap())

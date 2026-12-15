@@ -22,13 +22,11 @@ use serde::Deserialize;
 use sov_address::{EthereumAddress, FromVmAddress};
 pub use sov_evm::EthereumAuthenticator;
 use sov_evm::RlpEvmTransaction;
-use sov_evm::{Evm, TransactionSigned};
+use sov_evm::{Evm, HasEvm, TransactionSigned};
 use sov_metrics::RpcMetrics;
 use sov_modules_api::capabilities::{
     AuthenticationError, AuthorizationData, FatalError, HasKernel, TransactionAuthenticator,
 };
-#[cfg(feature = "local")]
-use sov_modules_api::macros::config_value;
 use sov_modules_api::transaction::AuthenticatedTransactionAndRawHash;
 use sov_modules_api::ApiStateAccessor;
 use sov_modules_api::CredentialId;
@@ -66,7 +64,7 @@ where
     S: Spec,
     Seq: Sequencer<Spec = S>,
     S::Address: FromVmAddress<EthereumAddress>,
-    Seq::Rt: HasKernel<S> + EthereumAuthenticator<S> + Default + Send + Sync + 'static,
+    Seq::Rt: HasKernel<S> + EthereumAuthenticator<S> + HasEvm<S> + Default + Send + Sync + 'static,
 {
     pub async fn eth_send_raw_transaction(
         parameters: JRpcParams<'static>,
@@ -136,7 +134,8 @@ where
     fn get_receipt(tx_hash: B256, ethereum: Arc<Ethereum<S, Seq>>) -> RpcResult<Option<Receipt>> {
         let evm = Evm::<S>::default();
         let state = &mut ethereum.sequencer.api_state().default_api_state_accessor();
-        evm.get_transaction_receipt(tx_hash, state)
+        // Callers wait for the receipt of a just-executed tx, so it must include unsealed blocks.
+        evm.get_transaction_receipt(&jsonrpsee::Extensions::new(), tx_hash, state)
     }
 
     fn validate_request_stale_nonce_preflight(
@@ -263,9 +262,10 @@ where
         auth_data: &AuthorizationData<S>,
         snapshot_state: &ApiStateAccessor<S>,
     ) -> RpcResult<()> {
+        use sov_modules_api::capabilities::UniquenessData;
         let tx_nonce = match auth_data.uniqueness {
-            sov_modules_api::capabilities::UniquenessData::Nonce(tx_nonce) => tx_nonce,
-            sov_modules_api::capabilities::UniquenessData::Generation(_) => return Ok(()),
+            UniquenessData::Nonce(tx_nonce) => tx_nonce,
+            UniquenessData::Generation(_) | UniquenessData::Window(_) => return Ok(()),
         };
 
         let mut state = snapshot_state.clone_without_local_writes();
@@ -368,7 +368,7 @@ where
                 .chain_id(&mut state)
                 .expect("Failed to get chain id")
                 .map(|id| id.to())
-                .unwrap_or(config_value!("CHAIN_ID"));
+                .unwrap_or(*sov_modules_api::CHAIN_ID);
             transaction_request.chain_id = Some(chain_id);
         }
 

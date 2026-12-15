@@ -59,8 +59,8 @@ pub struct SequencerConfig<Address: Copy, Sc = SequencerKindConfig<Address>> {
     pub rollup_address: Address,
     /// The list of addresses that are allowed to perform admin operations on
     /// the sequencer.
-    // The custom "default" is equivalent to Serde's default default, but
-    // without the bound `Address: Default`.
+    // Equivalent to a `Default::default()` call, but avoids the
+    // `Address: Default` bound that bare `#[serde(default)]` would impose.
     #[serde(default = "Vec::<Address>::new")]
     pub admin_addresses: Vec<Address>,
     /// Sequencer-type specific configuration.
@@ -68,8 +68,9 @@ pub struct SequencerConfig<Address: Copy, Sc = SequencerKindConfig<Address>> {
     pub sequencer_kind_config: Sc,
     /// Maximum size of a batch.
     pub max_batch_size_bytes: usize,
-    /// Maximum number of blobs sent in parallel.
-    pub max_concurrent_blobs: usize,
+    /// Maximum number of batch blobs sent in parallel before throttling
+    /// new batch creation. Proof blobs are not counted against this limit.
+    pub max_concurrent_batch_blobs: usize,
     /// Maximum time in seconds to wait for a blob to be processed, since it has been published to DA.
     pub blob_processing_timeout_secs: u64,
     /// Extensions to the sequencer config (for example evm related configuration).
@@ -90,7 +91,7 @@ impl<Addr: Copy + Clone, BbConfig> SequencerConfig<Addr, BbConfig> {
             max_allowed_node_distance_behind: self.max_allowed_node_distance_behind,
             admin_addresses: self.admin_addresses.clone(),
             max_batch_size_bytes: self.max_batch_size_bytes,
-            max_concurrent_blobs: self.max_concurrent_blobs,
+            max_concurrent_batch_blobs: self.max_concurrent_batch_blobs,
             sequencer_kind_config: seq_config,
             blob_processing_timeout_secs: self.blob_processing_timeout_secs,
             extension: self.extension,
@@ -192,7 +193,7 @@ impl LeaderElectionConfig {
 }
 
 const fn default_leader_timeout_millis() -> u64 {
-    500
+    1000
 }
 
 const fn default_leader_grace_period_millis() -> u64 {
@@ -250,13 +251,10 @@ pub struct PreferredSequencerConfig<Address: Copy> {
     pub recovery_strategy: RecoveryStrategy,
     /// Target time in milliseconds to spend executing all the txs in a single batch. Batches will be closed when they exceed this value.
     pub batch_execution_time_limit_millis: u64,
-    #[serde(default = "default_num_cache_warmup_workers")]
-    /// The number of workers that warm up the main executor cache.
-    pub num_cache_warmup_workers: usize,
     /// Configuration for rate-limiting the sequencer.
     #[serde(default = "default_rate_limiter::<Address>")]
     pub rate_limiter: Option<SovRateLimiterConfig<Address>>,
-    /// The fartherst nonce into the future that the sequencer will accept and queue. This directly
+    /// The farthest nonce into the future that the sequencer will accept and queue. This directly
     /// impacts the maximum "batch" of transactions that can be simultaneously sent to the
     /// sequencer out of order.
     #[serde(default = "default_maximum_future_nonce_delta")]
@@ -268,6 +266,17 @@ pub struct PreferredSequencerConfig<Address: Copy> {
     /// lock contention.
     #[serde(default = "default_future_nonce_transaction_timeout_millis")]
     pub future_nonce_transaction_timeout_millis: u64,
+
+    /// Whether to enable the experimental PI controller for rate limiting.
+    /// This smooths out the tx acceptance rate over time, rather than suddenly rejecting all txs when the batch is full.
+    #[serde(default)]
+    pub use_pi_rate_limiter: bool,
+
+    /// Deprecated and ignored: the cache warm-up workers were removed. Accepted only so that
+    /// existing configs keep parsing; delete it from your config.
+    /// Will be removed in <https://github.com/Sovereign-Labs/sovereign-sdk/issues/3228>.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_cache_warmup_workers: Option<usize>,
 }
 
 impl<Address: Copy> Default for PreferredSequencerConfig<Address> {
@@ -281,11 +290,12 @@ impl<Address: Copy> Default for PreferredSequencerConfig<Address> {
             recovery_strategy: RecoveryStrategy::None,
             db_event_channel_size: default_db_event_channel_size(),
             batch_execution_time_limit_millis: 6_000, // 6 seconds
-            num_cache_warmup_workers: default_num_cache_warmup_workers(),
             maximum_future_nonce_delta: default_maximum_future_nonce_delta(),
             future_nonce_transaction_timeout_millis:
                 default_future_nonce_transaction_timeout_millis(),
             rate_limiter: None,
+            use_pi_rate_limiter: false,
+            num_cache_warmup_workers: None,
         }
     }
 }
@@ -300,10 +310,6 @@ pub const fn default_maximum_future_nonce_delta() -> u64 {
 
 pub const fn default_future_nonce_transaction_timeout_millis() -> u64 {
     2000
-}
-
-pub const fn default_num_cache_warmup_workers() -> usize {
-    3
 }
 
 /// The ideal buffer of finalized slots that the sequencer should maintain. The larger this number,
@@ -342,7 +348,60 @@ pub struct SovRateLimiterConfig<Address: Copy> {
     /// Default limits.
     pub default_limits: Limits,
     pub address_custom_limits: Vec<(Address, Limits)>,
-    pub ip_custom_limits: Vec<(IpAddr, Limits)>,
+    /// Per-network rate limits. Accepts CIDR notation (`10.0.0.0/8`) or a bare
+    /// IP address (`192.168.1.5`); a bare address is treated as a host network
+    /// (`/32` for IPv4, `/128` for IPv6).
+    #[serde(deserialize_with = "deserialize_ip_custom_limits")]
+    #[schemars(with = "Vec<(IpAddrOrNet, Limits)>")]
+    pub ip_custom_limits: Vec<(ipnet::IpNet, Limits)>,
+}
+
+/// Schema-only mirror of the wire form accepted by [`deserialize_ip_custom_limits`]: a bare IP
+/// address or a CIDR network, IPv4 or IPv6. Exists solely to give
+/// [`SovRateLimiterConfig::ip_custom_limits`] an accurate `anyOf` JSON Schema instead of a bare
+/// `string`. Never constructed.
+#[derive(schemars::JsonSchema)]
+#[schemars(untagged)]
+#[allow(dead_code)]
+enum IpAddrOrNet {
+    V4(std::net::Ipv4Addr),
+    V4Net(ipnet::Ipv4Net),
+    V6(std::net::Ipv6Addr),
+    V6Net(ipnet::Ipv6Net),
+}
+
+/// Deserializes [`SovRateLimiterConfig::ip_custom_limits`], accepting each key
+/// as CIDR notation or a bare IP address (treated as a host network) so that
+/// configs written before CIDR support keep working.
+fn deserialize_ip_custom_limits<'de, D>(
+    deserializer: D,
+) -> Result<Vec<(ipnet::IpNet, Limits)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<(String, Limits)>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|(net, limits)| {
+            parse_ip_net_or_host(&net)
+                .map(|net| (net, limits))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+/// Parses an IP network from config text. CIDR notation is canonicalized; a
+/// bare IP address falls back to a host network via [`IpNet::from`] (`/32` for
+/// IPv4, `/128` for IPv6).
+/// Return string for serde's custom errors.
+fn parse_ip_net_or_host(s: &str) -> Result<ipnet::IpNet, String> {
+    match s.parse::<ipnet::IpNet>() {
+        Ok(net) => Ok(net.trunc()),
+        // Not CIDR notation; treat a bare address as a host network.
+        Err(_) => s
+            .parse::<IpAddr>()
+            .map(ipnet::IpNet::from)
+            .map_err(|e| format!("`{s}` is not a valid IP address or CIDR network: {e}")),
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, Eq, PartialEq, JsonSchema)]
@@ -352,5 +411,53 @@ pub struct Limits {
     pub resources_per_bucket: u64,
     /// The refill rate of buckets. E.g. if refill_rate = 5, the user's rate limiting bucket will be refilled up to five times every batch.
     /// Values between 1 and 20 are recommended starting points.
+    /// At small per-key request budgets the request-count dimension acts as a hard per-window cap rather than refilling smoothly.
     pub refill_rate: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_net_or_host_truncates_cidr_host_bits() {
+        assert_eq!(
+            parse_ip_net_or_host("10.0.0.5/24").unwrap(),
+            "10.0.0.0/24".parse::<ipnet::IpNet>().unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_ip_net_or_host_treats_bare_ip_as_host_network() {
+        assert_eq!(
+            parse_ip_net_or_host("10.0.0.5").unwrap(),
+            "10.0.0.5/32".parse::<ipnet::IpNet>().unwrap()
+        );
+    }
+
+    // TODO(#3228): delete together with `num_cache_warmup_workers`.
+    #[test]
+    fn preferred_config_accepts_deprecated_num_cache_warmup_workers() {
+        let config: PreferredSequencerConfig<u64> = toml::from_str(
+            r#"
+            recovery_strategy = "None"
+            batch_execution_time_limit_millis = 2000
+            num_cache_warmup_workers = 3
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.num_cache_warmup_workers, Some(3));
+    }
+
+    #[test]
+    fn preferred_config_rejects_other_unknown_fields() {
+        let result = toml::from_str::<PreferredSequencerConfig<u64>>(
+            r#"
+            recovery_strategy = "None"
+            batch_execution_time_limit_millis = 2000
+            num_cache_warmup_worker = 3
+            "#,
+        );
+        assert!(result.is_err(), "Unknown fields must still be rejected");
+    }
 }

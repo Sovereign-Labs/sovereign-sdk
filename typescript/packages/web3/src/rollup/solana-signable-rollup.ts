@@ -1,9 +1,25 @@
 import type SovereignClient from "@sovereign-sdk/client";
+import { MAX_SIGNERS, Multisig } from "@sovereign-sdk/multisig";
 import { type Signer, isLedgerSolanaSigner } from "@sovereign-sdk/signers";
-import type { Transaction, UnsignedTransaction } from "@sovereign-sdk/types";
+import type {
+  Transaction,
+  TransactionV1,
+  UnsignedTransaction,
+} from "@sovereign-sdk/types";
+import type { HexString } from "@sovereign-sdk/utils";
+import {
+  bytesToHex,
+  hexToBytes,
+  normalizeHexString,
+} from "@sovereign-sdk/utils";
+import bs58 from "bs58";
 import { Base64 } from "js-base64";
 import type { Subscription, SubscriptionToCallbackMap } from "../subscriptions";
 import type { DeepPartial } from "../utils";
+import {
+  assertChainHashFragment,
+  refreshChainHashFragment,
+} from "./chain-hash";
 import type { RollupConfig, TransactionResult } from "./rollup";
 import {
   type StandardRollup,
@@ -13,21 +29,59 @@ import {
   standardTypeBuilder,
 } from "./standard-rollup";
 
-export type SolanaOffchainUnsignedTransaction<RuntimeCall> =
-  UnsignedTransaction<RuntimeCall> & {
-    chain_name: string;
-  };
+export type SolanaOffchainSigningPayloadV0<RuntimeCall> = Omit<
+  UnsignedTransaction<RuntimeCall>,
+  "address_override"
+> & {
+  chain_name: string;
+  /**
+   * Message format version. Must be 0 for V0 payloads.
+   */
+  version: 0;
+  /**
+   * Signer-declared address override.
+   * See `AuthorizationData::address_override` (Rust) for routing semantics.
+   */
+  address_override?: string;
+};
 
-export type SolanaOffchainSimpleMessage = {
+export type SolanaOffchainSigningPayloadV1<
+  RuntimeCall,
+  MultisigId = unknown,
+> = Omit<SolanaOffchainSigningPayloadV0<RuntimeCall>, "version"> & {
+  multisig_id: MultisigId;
+  /**
+   * Message format version. Must be 1 for V1 payloads.
+   */
+  version: 1;
+};
+
+export type SolanaOffchainSimpleEnvelope = {
   signed_message: Uint8Array;
   chain_hash: Uint8Array;
   pubkey: Uint8Array;
   signature: Uint8Array;
 };
 
-export type SolanaOffchainSpecCompliantMessage = {
+export type SolanaOffchainSpecCompliantEnvelope = {
   signed_message_with_preamble: Uint8Array;
   signature: Uint8Array;
+};
+
+export type SolanaOffchainSimpleMultisigEnvelope = {
+  /** Wire format: [0x80][JSON payload]. The 0x80 prefix is a parsing discriminator only. */
+  wire_bytes: Uint8Array;
+  chain_hash: Uint8Array;
+  signatures: Array<{ signature: Uint8Array; pub_key: Uint8Array }>;
+  unused_pub_keys: Uint8Array[];
+  min_signers: number;
+};
+
+export type SolanaOffchainSpecCompliantMultisigEnvelope = {
+  signed_message_with_preamble: Uint8Array;
+  signatures: Uint8Array[];
+  signer_bitfield: number;
+  min_signers: number;
 };
 
 export type Authenticator =
@@ -36,12 +90,21 @@ export type Authenticator =
   | "solana"
   | "solanaAuto";
 
+export type SubmissionAuthenticator = Exclude<Authenticator, "solanaAuto">;
+
+/**
+ * Discriminator byte prepended to the wire bytes in the multisig simple format.
+ * Used only for borsh-level format routing — not part of the signed content.
+ * Matches `MULTISIG_SIMPLE_DISCRIMINATOR` on the Rust side.
+ */
+const MULTISIG_SIMPLE_DISCRIMINATOR = 0x80;
+
 // Borsh serialization constants
 const VEC_LENGTH_PREFIX_SIZE = 4;
 const CHAIN_HASH_SIZE = 32;
 const PUBKEY_SIZE = 32;
 const SIGNATURE_SIZE = 64;
-const PREAMBLE_LENGTH = 85;
+const MULTISIG_PREAMBLE_FIXED_LENGTH = 53;
 
 // Solana preamble constants
 const SIGNING_DOMAIN = new Uint8Array([
@@ -50,45 +113,61 @@ const SIGNING_DOMAIN = new Uint8Array([
 ]);
 const HEADER_VERSION = 0;
 const MESSAGE_FORMAT = 0;
-const SINGLE_SIGNER_COUNT = 1;
 
-/**
- * Creates a Solana offchain message preamble according to the spec.
- * See https://docs.anza.xyz/proposals/off-chain-message-signing#message-preamble
- */
-export function createSolanaPreamble(
-  pubkey: Uint8Array,
+function compareByteArrays(left: Uint8Array, right: Uint8Array): number {
+  const minLength = Math.min(left.length, right.length);
+
+  for (let i = 0; i < minLength; i++) {
+    if (left[i] !== right[i]) {
+      return left[i] - right[i];
+    }
+  }
+
+  return left.length - right.length;
+}
+
+function createSolanaPreamble(
+  pubkeys: Uint8Array[],
   chainHash: Uint8Array,
   messageLength: number,
 ): Uint8Array {
-  const preamble = new Uint8Array(PREAMBLE_LENGTH);
+  if (pubkeys.length < 1 || pubkeys.length > MAX_SIGNERS) {
+    throw new Error(
+      `Invalid signer count: expected 1-${MAX_SIGNERS} signers, got ${pubkeys.length}`,
+    );
+  }
+
+  const preamble = new Uint8Array(
+    MULTISIG_PREAMBLE_FIXED_LENGTH + pubkeys.length * PUBKEY_SIZE,
+  );
   let offset = 0;
 
-  // signing_domain: [u8; 16] = b"\xffsolana offchain"
   preamble.set(SIGNING_DOMAIN, offset);
   offset += 16;
 
-  // header_version: u8 = 0 (ASCII format, hw-wallet compatible)
   preamble[offset] = HEADER_VERSION;
   offset += 1;
 
-  // application_domain: [u8; 32] (chain_hash)
   preamble.set(chainHash, offset);
   offset += 32;
 
-  // message_format: u8 = 0 (ASCII format)
   preamble[offset] = MESSAGE_FORMAT;
   offset += 1;
 
-  // signer_count: u8 = 1 (single signer)
-  preamble[offset] = SINGLE_SIGNER_COUNT;
+  preamble[offset] = pubkeys.length;
   offset += 1;
 
-  // signer: [u8; 32] (public key)
-  preamble.set(pubkey, offset);
-  offset += 32;
+  for (const pubkey of pubkeys) {
+    if (pubkey.length !== PUBKEY_SIZE) {
+      throw new Error(
+        `Invalid public key length: expected ${PUBKEY_SIZE} bytes, got ${pubkey.length}`,
+      );
+    }
 
-  // message_length: [u8; 2] (little-endian u16)
+    preamble.set(pubkey, offset);
+    offset += PUBKEY_SIZE;
+  }
+
   new DataView(preamble.buffer, offset).setUint16(0, messageLength, true);
 
   return preamble;
@@ -121,12 +200,16 @@ export class SolanaSignableRollup<RuntimeCall> {
    */
   private async submitSerializedMessage(
     serializedMessage: Uint8Array,
+    options?: SovereignClient.RequestOptions,
   ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
+    const { body: _, query: __, path, ...requestOptions } = options || {};
+
     return await this.inner.http.post<SovereignClient.Sequencer.TxCreateResponse>(
-      this.solanaEndpoint,
+      path || this.solanaEndpoint,
       {
         // Match AcceptTx shape used by standard sequencer endpoints.
         body: { body: Base64.fromUint8Array(serializedMessage) },
+        ...requestOptions,
       },
     );
   }
@@ -135,34 +218,34 @@ export class SolanaSignableRollup<RuntimeCall> {
    * Submits a Solana offchain message to the rollup.
    */
   private async submitSolanaMessage(
-    solanaMessage: SolanaOffchainSimpleMessage,
+    solanaMessage: SolanaOffchainSimpleEnvelope,
+    options?: SovereignClient.RequestOptions,
   ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
     const serializedMessage = this.serializeSolanaMessage(solanaMessage);
-    return this.submitSerializedMessage(serializedMessage);
+    return this.submitSerializedMessage(serializedMessage, options);
   }
 
   /**
    * Submits a Solana spec-compliant message to the rollup.
    */
   private async submitSolanaSpecMessage(
-    solanaMessage: SolanaOffchainSpecCompliantMessage,
+    solanaMessage: SolanaOffchainSpecCompliantEnvelope,
+    options?: SovereignClient.RequestOptions,
   ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
     const serializedMessage = this.serializeSolanaSpecMessage(solanaMessage);
-    return this.submitSerializedMessage(serializedMessage);
+    return this.submitSerializedMessage(serializedMessage, options);
   }
 
   /**
-   * Helper to build an unsigned transaction using the standard type builder.
+   * Submits a Solana spec-compliant multisig message to the rollup.
    */
-  private async buildUnsignedTransaction(
-    runtimeCall: RuntimeCall,
-    overrides?: DeepPartial<UnsignedTransaction<RuntimeCall>>,
-  ): Promise<UnsignedTransaction<RuntimeCall>> {
-    return this.typeBuilder.unsignedTransaction({
-      runtimeCall,
-      overrides: overrides ?? {},
-      rollup: this.inner,
-    });
+  private async submitSolanaSpecMultisigMessage(
+    solanaMessage: SolanaOffchainSpecCompliantMultisigEnvelope,
+    options?: SovereignClient.RequestOptions,
+  ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
+    const serializedMessage =
+      this.serializeSolanaSpecMultisigMessage(solanaMessage);
+    return this.submitSerializedMessage(serializedMessage, options);
   }
 
   /**
@@ -184,7 +267,54 @@ export class SolanaSignableRollup<RuntimeCall> {
   }
 
   /**
-   * Helper to create and serialize a SolanaOffchainUnsignedTransaction to JSON bytes.
+   * Concatenates a Solana preamble with the message bytes it signs.
+   */
+  private combinePreambleAndMessage(
+    preamble: Uint8Array,
+    message: Uint8Array,
+  ): Uint8Array {
+    const signedMessage = new Uint8Array(preamble.length + message.length);
+    signedMessage.set(preamble, 0);
+    signedMessage.set(message, preamble.length);
+    return signedMessage;
+  }
+
+  /**
+   * Validates and canonicalizes the multisig pubkey list.
+   * The canonical order is lexicographic by raw pubkey bytes.
+   */
+  private canonicalizeMultisigPubkeys(
+    multisigPubkeys: HexString[],
+  ): Uint8Array[] {
+    if (multisigPubkeys.length < 1 || multisigPubkeys.length > MAX_SIGNERS) {
+      throw new Error(
+        `Invalid multisig signer count: expected 1-${MAX_SIGNERS} signers, got ${multisigPubkeys.length}`,
+      );
+    }
+
+    const seenPubkeys = new Set<string>();
+    const normalizedPubkeys = multisigPubkeys.map(normalizeHexString);
+    const pubkeyBytes = normalizedPubkeys.map((pubkey) => hexToBytes(pubkey));
+
+    for (const pubkey of pubkeyBytes) {
+      if (pubkey.length !== PUBKEY_SIZE) {
+        throw new Error(
+          `Invalid public key length: expected ${PUBKEY_SIZE} bytes, got ${pubkey.length}`,
+        );
+      }
+
+      const pubkeyHex = bytesToHex(pubkey);
+      if (seenPubkeys.has(pubkeyHex)) {
+        throw new Error(`Duplicate multisig public key provided: ${pubkeyHex}`);
+      }
+      seenPubkeys.add(pubkeyHex);
+    }
+
+    return pubkeyBytes.sort(compareByteArrays);
+  }
+
+  /**
+   * Helper to create and serialize a SolanaOffchainSigningPayloadV0 to JSON bytes.
    */
   private async createSolanaJsonBytes(
     unsignedTx: UnsignedTransaction<RuntimeCall>,
@@ -193,15 +323,20 @@ export class SolanaSignableRollup<RuntimeCall> {
     const schema = serializer.schema;
     const chainName = schema.chain_data.chain_name || "";
 
-    const solanaUnsignedTx: SolanaOffchainUnsignedTransaction<RuntimeCall> = {
+    const solanaSigningPayload: SolanaOffchainSigningPayloadV0<RuntimeCall> = {
       runtime_call: unsignedTx.runtime_call,
       uniqueness: unsignedTx.uniqueness,
       details: unsignedTx.details,
       chain_name: chainName,
+      ...(unsignedTx.address_override !== null &&
+        unsignedTx.address_override !== undefined && {
+          address_override: unsignedTx.address_override,
+        }),
+      version: 0,
     };
 
     // JSON serialize the Solana unsigned transaction
-    return new TextEncoder().encode(JSON.stringify(solanaUnsignedTx));
+    return new TextEncoder().encode(JSON.stringify(solanaSigningPayload));
   }
 
   /**
@@ -211,23 +346,25 @@ export class SolanaSignableRollup<RuntimeCall> {
   private async signWithSolanaSimpleAndSubmit(
     unsignedTx: UnsignedTransaction<RuntimeCall>,
     signer: Signer,
+    options?: SovereignClient.RequestOptions,
   ): Promise<TransactionResult<Transaction<RuntimeCall>>> {
+    const chainHash = await this.inner.chainHash();
+    refreshChainHashFragment(unsignedTx, chainHash);
     const jsonBytes = await this.createSolanaJsonBytes(unsignedTx);
 
     const pubkey = await signer.publicKey();
-    const chainHash = await this.inner.chainHash();
 
     const signature = await signer.sign(jsonBytes);
 
     // Build and submit result
-    const solanaMessage: SolanaOffchainSimpleMessage = {
+    const solanaMessage: SolanaOffchainSimpleEnvelope = {
       signed_message: jsonBytes,
       chain_hash: chainHash,
       pubkey: pubkey,
       signature: signature,
     };
 
-    const response = await this.submitSolanaMessage(solanaMessage);
+    const response = await this.submitSolanaMessage(solanaMessage, options);
     return this.buildTransactionResult(response, unsignedTx, pubkey, signature);
   }
 
@@ -238,28 +375,33 @@ export class SolanaSignableRollup<RuntimeCall> {
   private async signWithSolanaSpecAndSubmit(
     unsignedTx: UnsignedTransaction<RuntimeCall>,
     signer: Signer,
+    options?: SovereignClient.RequestOptions,
   ): Promise<TransactionResult<Transaction<RuntimeCall>>> {
+    const chainHash = await this.inner.chainHash();
+    refreshChainHashFragment(unsignedTx, chainHash);
     const jsonBytes = await this.createSolanaJsonBytes(unsignedTx);
 
     const pubkey = await signer.publicKey();
-    const chainHash = await this.inner.chainHash();
 
     // Create preamble and combine with message
-    const preamble = createSolanaPreamble(pubkey, chainHash, jsonBytes.length);
-    const signedMessageWithPreamble = new Uint8Array(
-      preamble.length + jsonBytes.length,
+    const preamble = createSolanaPreamble(
+      [pubkey],
+      chainHash,
+      jsonBytes.length,
     );
-    signedMessageWithPreamble.set(preamble, 0);
-    signedMessageWithPreamble.set(jsonBytes, preamble.length);
+    const signedMessageWithPreamble = this.combinePreambleAndMessage(
+      preamble,
+      jsonBytes,
+    );
     const signature = await signer.sign(signedMessageWithPreamble);
 
     // Build and submit result
-    const solanaMessage: SolanaOffchainSpecCompliantMessage = {
+    const solanaMessage: SolanaOffchainSpecCompliantEnvelope = {
       signed_message_with_preamble: signedMessageWithPreamble,
       signature: signature,
     };
 
-    const response = await this.submitSolanaSpecMessage(solanaMessage);
+    const response = await this.submitSolanaSpecMessage(solanaMessage, options);
     return this.buildTransactionResult(response, unsignedTx, pubkey, signature);
   }
 
@@ -297,18 +439,30 @@ export class SolanaSignableRollup<RuntimeCall> {
           options,
         );
       case "solanaSimple": {
-        const unsignedTx = await this.buildUnsignedTransaction(
+        const unsignedTx = await this.inner.buildUnsignedTransaction(
           runtimeCall,
-          params.overrides,
+          {
+            overrides: params.overrides,
+          },
         );
-        return this.signWithSolanaSimpleAndSubmit(unsignedTx, params.signer);
+        return this.signWithSolanaSimpleAndSubmit(
+          unsignedTx,
+          params.signer,
+          options,
+        );
       }
       case "solana": {
-        const unsignedTx = await this.buildUnsignedTransaction(
+        const unsignedTx = await this.inner.buildUnsignedTransaction(
           runtimeCall,
-          params.overrides,
+          {
+            overrides: params.overrides,
+          },
         );
-        return this.signWithSolanaSpecAndSubmit(unsignedTx, params.signer);
+        return this.signWithSolanaSpecAndSubmit(
+          unsignedTx,
+          params.signer,
+          options,
+        );
       }
       default:
         throw new Error(`Unsupported authenticator: ${authenticator}`);
@@ -343,55 +497,360 @@ export class SolanaSignableRollup<RuntimeCall> {
           options,
         );
       case "solanaSimple":
-        return this.signWithSolanaSimpleAndSubmit(unsignedTx, params.signer);
+        return this.signWithSolanaSimpleAndSubmit(
+          unsignedTx,
+          params.signer,
+          options,
+        );
       case "solana":
-        return this.signWithSolanaSpecAndSubmit(unsignedTx, params.signer);
+        return this.signWithSolanaSpecAndSubmit(
+          unsignedTx,
+          params.signer,
+          options,
+        );
       default:
         throw new Error(`Unsupported authenticator: ${authenticator}`);
     }
   }
 
-  /**
-   * Submits a standard transaction.
-   */
-  async submitTransaction(
-    transaction: StandardRollupSpec<RuntimeCall>["Transaction"],
-    authenticator: "standard",
-    options?: SovereignClient.RequestOptions,
-  ): Promise<SovereignClient.Sequencer.TxCreateResponse>;
+  async buildUnsignedTransaction(
+    runtimeCall: RuntimeCall,
+    params?: { overrides?: DeepPartial<UnsignedTransaction<RuntimeCall>> },
+  ): Promise<UnsignedTransaction<RuntimeCall>> {
+    return this.inner.buildUnsignedTransaction(runtimeCall, params);
+  }
 
   /**
-   * Submits a Solana offchain message.
+   * Creates V1 JSON bytes for a multisig transaction, including multisig_id and version.
+   * The resulting JSON is what each signer signs directly (no discriminator prefix).
    */
-  async submitTransaction(
-    transaction: SolanaOffchainSimpleMessage,
-    authenticator: "solanaSimple",
-    options?: SovereignClient.RequestOptions,
-  ): Promise<SovereignClient.Sequencer.TxCreateResponse>;
+  private async createMultisigJsonBytes(
+    unsignedTx: UnsignedTransaction<RuntimeCall>,
+    multisigId: unknown,
+  ): Promise<Uint8Array> {
+    const serializer = await this.inner.serializer();
+    const schema = serializer.schema;
+    const chainName = schema.chain_data.chain_name || "";
+
+    // Field order matches the Rust `SolanaOffchainSigningPayloadV1` struct
+    // (`crates/module-system/sov-solana-offchain-auth/src/authentication/payload.rs`):
+    // `address_override` must sit between `multisig_id` and `version` so TS- and Rust-generated
+    // JSON bytes are byte-identical; multisig signatures cover these bytes directly.
+    const solanaSigningPayload: SolanaOffchainSigningPayloadV1<RuntimeCall> = {
+      runtime_call: unsignedTx.runtime_call,
+      uniqueness: unsignedTx.uniqueness,
+      details: unsignedTx.details,
+      chain_name: chainName,
+      multisig_id: multisigId,
+      ...(unsignedTx.address_override !== null &&
+        unsignedTx.address_override !== undefined && {
+          address_override: unsignedTx.address_override,
+        }),
+      version: 1,
+    };
+
+    return new TextEncoder().encode(JSON.stringify(solanaSigningPayload));
+  }
 
   /**
-   * Submits a Solana spec-compliant message.
+   * Formats the multisig credential in the rollup's configured address format.
    */
-  async submitTransaction(
-    transaction: SolanaOffchainSpecCompliantMessage,
-    authenticator: "solana",
+  private async multisigIdFromMultisig(multisig: Multisig): Promise<string> {
+    const credentialId = multisig.getMultisigAddress();
+
+    if (this.inner.context.credentialIdToAddress) {
+      const serializer = await this.inner.serializer();
+      return this.inner.context.credentialIdToAddress(
+        credentialId,
+        serializer.schema,
+      );
+    }
+
+    return bs58.encode(credentialId);
+  }
+
+  /**
+   * Creates multisig state from a finalized transaction envelope.
+   */
+  private multisigFromTransaction(
+    tx: TransactionV1<RuntimeCall>["V1"],
+  ): Multisig {
+    return new Multisig({
+      signatures: tx.signatures,
+      unusedPubKeys: tx.unused_pub_keys,
+      minSigners: tx.min_signers,
+    });
+  }
+
+  private normalizeMultisigTransaction(
+    tx: TransactionV1<RuntimeCall>["V1"],
+  ): TransactionV1<RuntimeCall>["V1"] {
+    return {
+      ...tx,
+      signatures: tx.signatures.map((signature) => ({
+        signature: normalizeHexString(signature.signature),
+        pub_key: normalizeHexString(signature.pub_key),
+      })),
+      unused_pub_keys: tx.unused_pub_keys.map(normalizeHexString),
+    };
+  }
+
+  /**
+   * Extracts the V0-shaped unsigned fields from a finalized multisig transaction.
+   */
+  private unsignedTxFromTransaction(
+    tx: TransactionV1<RuntimeCall>["V1"],
+  ): UnsignedTransaction<RuntimeCall> {
+    return {
+      runtime_call: tx.runtime_call,
+      uniqueness: tx.uniqueness,
+      details: tx.details,
+      address_override: tx.address_override,
+    };
+  }
+
+  /**
+   * Creates the preamble+JSON bytes signed by every signer in a spec-compliant multisig flow.
+   */
+  private async createSpecCompliantMultisigSignedMessage(
+    unsignedTx: UnsignedTransaction<RuntimeCall>,
+    multisig: Multisig,
+  ): Promise<Uint8Array> {
+    const chainHash = await this.inner.chainHash();
+    assertChainHashFragment(unsignedTx, chainHash);
+    const jsonBytes = await this.createMultisigJsonBytes(
+      unsignedTx,
+      await this.multisigIdFromMultisig(multisig),
+    );
+    const preamble = createSolanaPreamble(
+      this.canonicalizeMultisigPubkeys([...multisig.allPubKeys]),
+      chainHash,
+      jsonBytes.length,
+    );
+
+    return this.combinePreambleAndMessage(preamble, jsonBytes);
+  }
+
+  async multisigSigningBytes(
+    unsignedTx: UnsignedTransaction<RuntimeCall>,
+    multisig: Multisig,
+    authenticator: SubmissionAuthenticator,
+  ): Promise<Uint8Array> {
+    switch (authenticator) {
+      case "standard":
+        return this.inner.multisigSigningBytes(unsignedTx, multisig);
+      case "solanaSimple": {
+        assertChainHashFragment(unsignedTx, await this.inner.chainHash());
+        return this.createMultisigJsonBytes(
+          unsignedTx,
+          await this.multisigIdFromMultisig(multisig),
+        );
+      }
+      case "solana":
+        return this.createSpecCompliantMultisigSignedMessage(
+          unsignedTx,
+          multisig,
+        );
+    }
+
+    throw new Error(`Unsupported authenticator: ${authenticator}`);
+  }
+
+  /**
+   * Builds a spec-compliant multisig envelope from a V1 transaction.
+   */
+  private buildSpecCompliantMultisigEnvelope(
+    tx: TransactionV1<RuntimeCall>["V1"],
+    signedMessageWithPreamble: Uint8Array,
+  ): SolanaOffchainSpecCompliantMultisigEnvelope {
+    const multisigPubkeys = this.canonicalizeMultisigPubkeys([
+      ...tx.signatures.map((signer) => signer.pub_key),
+      ...tx.unused_pub_keys,
+    ]);
+    const multisigPubkeyHexes = multisigPubkeys.map(bytesToHex);
+    const indexByPubkey = new Map<string, number>();
+
+    multisigPubkeyHexes.forEach((pubkeyHex, index) => {
+      indexByPubkey.set(pubkeyHex, index);
+    });
+
+    const accountedPubkeys = new Set<string>();
+    const signaturesByIndex = new Map<number, Uint8Array>();
+    let signerBitfield = 0;
+
+    for (const signer of tx.signatures) {
+      const normalizedSignerPubkey = normalizeHexString(signer.pub_key);
+      const signerIndex = indexByPubkey.get(normalizedSignerPubkey);
+      if (signerIndex === undefined) {
+        throw new Error(
+          `Signed pubkey ${normalizedSignerPubkey} is not present in multisigPubkeys`,
+        );
+      }
+      if (accountedPubkeys.has(normalizedSignerPubkey)) {
+        throw new Error(
+          `Duplicate signed pubkey in multisig transaction: ${normalizedSignerPubkey}`,
+        );
+      }
+
+      accountedPubkeys.add(normalizedSignerPubkey);
+      signaturesByIndex.set(
+        signerIndex,
+        hexToBytes(normalizeHexString(signer.signature)),
+      );
+      signerBitfield = (signerBitfield | (1 << signerIndex)) >>> 0;
+    }
+
+    for (const unusedPubkey of tx.unused_pub_keys) {
+      const normalizedUnusedPubkey = normalizeHexString(unusedPubkey);
+      if (!indexByPubkey.has(normalizedUnusedPubkey)) {
+        throw new Error(
+          `Unused pubkey ${normalizedUnusedPubkey} is not present in multisigPubkeys`,
+        );
+      }
+      if (accountedPubkeys.has(normalizedUnusedPubkey)) {
+        throw new Error(
+          `Duplicate pubkey in multisig transaction payload: ${normalizedUnusedPubkey}`,
+        );
+      }
+
+      accountedPubkeys.add(normalizedUnusedPubkey);
+    }
+
+    if (accountedPubkeys.size !== multisigPubkeys.length) {
+      throw new Error(
+        "Multisig transaction payload must contain every signer exactly once",
+      );
+    }
+
+    const orderedSignatures = Array.from(signaturesByIndex.entries())
+      .sort(([leftIndex], [rightIndex]) => leftIndex - rightIndex)
+      .map(([, signature]) => signature);
+
+    return {
+      signed_message_with_preamble: signedMessageWithPreamble,
+      signatures: orderedSignatures,
+      signer_bitfield: signerBitfield,
+      min_signers: tx.min_signers,
+    };
+  }
+
+  /**
+   * Submits a finalized V1 multisig transaction using a Solana authenticator.
+   */
+  private async submitMultisigTransactionWithAuthenticator(
+    transaction: TransactionV1<RuntimeCall>,
+    authenticator: Exclude<SubmissionAuthenticator, "standard">,
     options?: SovereignClient.RequestOptions,
-  ): Promise<SovereignClient.Sequencer.TxCreateResponse>;
+  ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
+    const finalizedTx = {
+      V1: this.normalizeMultisigTransaction(transaction.V1),
+    } as TransactionV1<RuntimeCall>;
+    const multisig = this.multisigFromTransaction(finalizedTx.V1);
+
+    if (!multisig.isComplete) {
+      throw new Error("Multisig transaction is incomplete");
+    }
+
+    const unsignedTx = this.unsignedTxFromTransaction(finalizedTx.V1);
+
+    switch (authenticator) {
+      case "solanaSimple": {
+        const chainHash = await this.inner.chainHash();
+        assertChainHashFragment(unsignedTx, chainHash);
+        const jsonBytes = await this.createMultisigJsonBytes(
+          unsignedTx,
+          await this.multisigIdFromMultisig(multisig),
+        );
+        const wireBytes = new Uint8Array(1 + jsonBytes.length);
+        wireBytes[0] = MULTISIG_SIMPLE_DISCRIMINATOR;
+        wireBytes.set(jsonBytes, 1);
+
+        const serialized = this.serializeSolanaMultisigMessage({
+          wire_bytes: wireBytes,
+          chain_hash: chainHash,
+          signatures: finalizedTx.V1.signatures.map((s) => ({
+            signature: hexToBytes(s.signature),
+            pub_key: hexToBytes(s.pub_key),
+          })),
+          unused_pub_keys: finalizedTx.V1.unused_pub_keys.map((pk) =>
+            hexToBytes(pk),
+          ),
+          min_signers: finalizedTx.V1.min_signers,
+        });
+
+        return this.submitSerializedMessage(serialized, options);
+      }
+      case "solana": {
+        const signedMessageWithPreamble =
+          await this.createSpecCompliantMultisigSignedMessage(
+            unsignedTx,
+            multisig,
+          );
+        const message = this.buildSpecCompliantMultisigEnvelope(
+          finalizedTx.V1,
+          signedMessageWithPreamble,
+        );
+
+        return this.submitSolanaSpecMultisigMessage(message, options);
+      }
+    }
+  }
+
+  /**
+   * Submits a finalized V0 transaction using a Solana authenticator.
+   */
+  private async submitSingleSignatureTransactionWithAuthenticator(
+    transaction: Extract<Transaction<RuntimeCall>, { V0: unknown }>["V0"],
+    authenticator: Exclude<SubmissionAuthenticator, "standard">,
+    options?: SovereignClient.RequestOptions,
+  ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
+    const unsignedTx: UnsignedTransaction<RuntimeCall> = {
+      runtime_call: transaction.runtime_call,
+      uniqueness: transaction.uniqueness,
+      details: transaction.details,
+      address_override: transaction.address_override,
+    };
+    const pubkey = hexToBytes(normalizeHexString(transaction.pub_key));
+    const signature = hexToBytes(normalizeHexString(transaction.signature));
+    const chainHash = await this.inner.chainHash();
+    assertChainHashFragment(unsignedTx, chainHash);
+
+    switch (authenticator) {
+      case "solanaSimple": {
+        const signedMessage = await this.createSolanaJsonBytes(unsignedTx);
+        const message: SolanaOffchainSimpleEnvelope = {
+          signed_message: signedMessage,
+          chain_hash: chainHash,
+          pubkey,
+          signature,
+        };
+        return this.submitSolanaMessage(message, options);
+      }
+      case "solana": {
+        const signedMessage = await this.createSolanaJsonBytes(unsignedTx);
+        const preamble = createSolanaPreamble(
+          [pubkey],
+          chainHash,
+          signedMessage.length,
+        );
+        const message: SolanaOffchainSpecCompliantEnvelope = {
+          signed_message_with_preamble: this.combinePreambleAndMessage(
+            preamble,
+            signedMessage,
+          ),
+          signature,
+        };
+        return this.submitSolanaSpecMessage(message, options);
+      }
+    }
+  }
 
   /**
    * Submits a transaction with the specified authenticator.
-   *
-   * @param transaction - Either a standard transaction or a Solana message
-   * @param authenticator - The authenticator type to use
-   * @param options - Optional request options
-   * @returns The transaction response
    */
   async submitTransaction(
-    transaction:
-      | StandardRollupSpec<RuntimeCall>["Transaction"]
-      | SolanaOffchainSimpleMessage
-      | SolanaOffchainSpecCompliantMessage,
-    authenticator: Authenticator,
+    transaction: Transaction<RuntimeCall>,
+    authenticator: SubmissionAuthenticator,
     options?: SovereignClient.RequestOptions,
   ): Promise<SovereignClient.Sequencer.TxCreateResponse> {
     switch (authenticator) {
@@ -400,19 +859,35 @@ export class SolanaSignableRollup<RuntimeCall> {
           transaction as StandardRollupSpec<RuntimeCall>["Transaction"],
           options,
         );
-      case "solanaSimple": {
-        // For Solana simple, we expect a SolanaOffchainSimpleMessage
-        const solanaMessage = transaction as SolanaOffchainSimpleMessage;
-        return await this.submitSolanaMessage(solanaMessage);
-      }
-      case "solana": {
-        // For Solana spec-compliant, we expect a SolanaOffchainSpecCompliantMessage
-        const solanaMessage = transaction as SolanaOffchainSpecCompliantMessage;
-        return await this.submitSolanaSpecMessage(solanaMessage);
-      }
-      default:
-        throw new Error(`Unsupported authenticator: ${authenticator}`);
+      case "solanaSimple":
+        if ("V1" in transaction) {
+          return this.submitMultisigTransactionWithAuthenticator(
+            transaction,
+            "solanaSimple",
+            options,
+          );
+        }
+        return this.submitSingleSignatureTransactionWithAuthenticator(
+          transaction.V0,
+          "solanaSimple",
+          options,
+        );
+      case "solana":
+        if ("V1" in transaction) {
+          return this.submitMultisigTransactionWithAuthenticator(
+            transaction,
+            "solana",
+            options,
+          );
+        }
+        return this.submitSingleSignatureTransactionWithAuthenticator(
+          transaction.V0,
+          "solana",
+          options,
+        );
     }
+
+    throw new Error(`Unsupported authenticator: ${authenticator}`);
   }
 
   async simulate(
@@ -424,6 +899,10 @@ export class SolanaSignableRollup<RuntimeCall> {
 
   async dedup(address: Uint8Array) {
     return this.inner.dedup(address);
+  }
+
+  async dedupByCredentialId(credentialId: HexString) {
+    return this.inner.dedupByCredentialId(credentialId);
   }
 
   async serializer() {
@@ -474,10 +953,10 @@ export class SolanaSignableRollup<RuntimeCall> {
   }
 
   /**
-   * Helper method to serialize a SolanaOffchainSimpleMessage using borsh encoding.
+   * Helper method to serialize a SolanaOffchainSimpleEnvelope using borsh encoding.
    */
   private serializeSolanaMessage(
-    message: SolanaOffchainSimpleMessage,
+    message: SolanaOffchainSimpleEnvelope,
   ): Uint8Array {
     // Validate message field lengths
     if (message.chain_hash.length !== CHAIN_HASH_SIZE) {
@@ -531,10 +1010,10 @@ export class SolanaSignableRollup<RuntimeCall> {
   }
 
   /**
-   * Helper method to serialize a SolanaOffchainSpecCompliantMessage using borsh encoding.
+   * Helper method to serialize a SolanaOffchainSpecCompliantEnvelope using borsh encoding.
    */
   private serializeSolanaSpecMessage(
-    message: SolanaOffchainSpecCompliantMessage,
+    message: SolanaOffchainSpecCompliantEnvelope,
   ): Uint8Array {
     // Validate signature length
     if (message.signature.length !== SIGNATURE_SIZE) {
@@ -561,6 +1040,144 @@ export class SolanaSignableRollup<RuntimeCall> {
 
     // Serialize signature [u8; 64]
     buffer.set(message.signature, offset);
+
+    return buffer;
+  }
+
+  /**
+   * Serializes a SolanaOffchainSimpleMultisigEnvelope using borsh encoding.
+   * Layout matches the Rust struct:
+   *   [u32 LE: wire_bytes.len][wire_bytes]
+   *   [32 bytes: chain_hash]
+   *   [u32 LE: signatures.len]
+   *     for each: [64 bytes: signature][32 bytes: pub_key]
+   *   [u32 LE: unused_pub_keys.len]
+   *     for each: [32 bytes: pub_key]
+   *   [u8: min_signers]
+   */
+  private serializeSolanaMultisigMessage(
+    message: SolanaOffchainSimpleMultisigEnvelope,
+  ): Uint8Array {
+    if (message.chain_hash.length !== CHAIN_HASH_SIZE) {
+      throw new Error(
+        `Invalid chain hash length: expected ${CHAIN_HASH_SIZE} bytes, got ${message.chain_hash.length}`,
+      );
+    }
+
+    const sigCount = message.signatures.length;
+    const unusedCount = message.unused_pub_keys.length;
+
+    const totalSize =
+      VEC_LENGTH_PREFIX_SIZE +
+      message.wire_bytes.length +
+      CHAIN_HASH_SIZE +
+      VEC_LENGTH_PREFIX_SIZE +
+      sigCount * (SIGNATURE_SIZE + PUBKEY_SIZE) +
+      VEC_LENGTH_PREFIX_SIZE +
+      unusedCount * PUBKEY_SIZE +
+      1; // min_signers u8
+
+    const buffer = new Uint8Array(totalSize);
+    const view = new DataView(buffer.buffer);
+    let offset = 0;
+
+    // wire_bytes: Vec<u8>
+    view.setUint32(offset, message.wire_bytes.length, true);
+    offset += VEC_LENGTH_PREFIX_SIZE;
+    buffer.set(message.wire_bytes, offset);
+    offset += message.wire_bytes.length;
+
+    // chain_hash: [u8; 32]
+    buffer.set(message.chain_hash, offset);
+    offset += CHAIN_HASH_SIZE;
+
+    // signatures: Vec<PubKeyAndSignature>
+    view.setUint32(offset, sigCount, true);
+    offset += VEC_LENGTH_PREFIX_SIZE;
+    for (const sig of message.signatures) {
+      if (sig.signature.length !== SIGNATURE_SIZE) {
+        throw new Error(
+          `Invalid signature length: expected ${SIGNATURE_SIZE} bytes, got ${sig.signature.length}`,
+        );
+      }
+      if (sig.pub_key.length !== PUBKEY_SIZE) {
+        throw new Error(
+          `Invalid public key length: expected ${PUBKEY_SIZE} bytes, got ${sig.pub_key.length}`,
+        );
+      }
+      buffer.set(sig.signature, offset);
+      offset += SIGNATURE_SIZE;
+      buffer.set(sig.pub_key, offset);
+      offset += PUBKEY_SIZE;
+    }
+
+    // unused_pub_keys: Vec<PublicKey>
+    view.setUint32(offset, unusedCount, true);
+    offset += VEC_LENGTH_PREFIX_SIZE;
+    for (const pk of message.unused_pub_keys) {
+      if (pk.length !== PUBKEY_SIZE) {
+        throw new Error(
+          `Invalid public key length: expected ${PUBKEY_SIZE} bytes, got ${pk.length}`,
+        );
+      }
+      buffer.set(pk, offset);
+      offset += PUBKEY_SIZE;
+    }
+
+    // min_signers: u8
+    buffer[offset] = message.min_signers;
+
+    return buffer;
+  }
+
+  /**
+   * Serializes a SolanaOffchainSpecCompliantMultisigEnvelope using borsh encoding.
+   * Layout matches the Rust struct:
+   *   [u32 LE: signed_message_with_preamble.len][signed_message_with_preamble]
+   *   [u32 LE: signatures.len]
+   *     for each: [64 bytes: signature]
+   *   [u32 LE: signer_bitfield]
+   *   [u8: min_signers]
+   */
+  private serializeSolanaSpecMultisigMessage(
+    message: SolanaOffchainSpecCompliantMultisigEnvelope,
+  ): Uint8Array {
+    const sigCount = message.signatures.length;
+
+    const totalSize =
+      VEC_LENGTH_PREFIX_SIZE +
+      message.signed_message_with_preamble.length +
+      VEC_LENGTH_PREFIX_SIZE +
+      sigCount * SIGNATURE_SIZE +
+      4 +
+      1;
+
+    const buffer = new Uint8Array(totalSize);
+    const view = new DataView(buffer.buffer);
+    let offset = 0;
+
+    view.setUint32(offset, message.signed_message_with_preamble.length, true);
+    offset += VEC_LENGTH_PREFIX_SIZE;
+    buffer.set(message.signed_message_with_preamble, offset);
+    offset += message.signed_message_with_preamble.length;
+
+    view.setUint32(offset, sigCount, true);
+    offset += VEC_LENGTH_PREFIX_SIZE;
+    for (const signature of message.signatures) {
+      if (signature.length !== SIGNATURE_SIZE) {
+        throw new Error(
+          `Invalid signature length: expected ${SIGNATURE_SIZE} bytes, got ${signature.length}`,
+        );
+      }
+
+      buffer.set(signature, offset);
+      offset += SIGNATURE_SIZE;
+    }
+
+    view.setUint32(offset, message.signer_bitfield >>> 0, true);
+    offset += 4;
+
+    buffer[offset] = message.min_signers;
 
     return buffer;
   }

@@ -71,8 +71,12 @@ $ echo $MY_PERSONAL_GITHUB_TOKEN | docker login ghcr.io -u $MY_GITHUB_USERNAME -
 
 ```shell,test-ci
 $ cd examples/demo-rollup/
-$ make build
+$ make build-celestia
 ```
+
+> `make build-celestia` builds with `--no-default-features --features celestia_da`. The
+> default `make build` targets mock DA (mock + SP1 zkVMs) and would not include the
+> Celestia DA layer, so `--da-layer celestia` would refuse to start.
 
 4. Spin up a local Celestia instance as your DA layer. We've built a small Makefile to simplify that process:
 
@@ -87,10 +91,9 @@ $ make start
 Now run the demo-rollup full node, as shown below. You will see it consuming blocks from the Celestia node running inside Docker:
 
 ```sh,test-ci,bashtestmd:long-running,bashtestmd:wait-until=rest_address
-# Make sure you're still in the examples/demo-rollup directory and `make build` has been executed before
+# Make sure you're still in the examples/demo-rollup directory and `make build-celestia` has been executed before
 $ ./../../target/debug/sov-demo-rollup --da-layer celestia --rollup-config-path demo_rollup_config.toml --genesis-config-dir ../test-data/genesis/demo/celestia
 2025-03-07T13:13:20.453543Z  INFO sov_modules_rollup_blueprint::native_only::logging: Open Telemetry exporter is not enabled
-2025-03-07T13:13:20.466160Z  INFO prometheus_exporter: exporting metrics to http://127.0.0.1:9845/metrics
 2025-03-07T13:13:20.466922Z  INFO sov_demo_rollup: Running demo rollup with prover config prover_config_disc=None
 2025-03-07T13:13:20.467830Z DEBUG sov_demo_rollup: Starting rollup on mock DA config_path="mock_rollup_config.toml"
 2025-03-07T13:13:20.469909Z  INFO sov_stf_runner::config: Parsing rollup configuration file path="mock_rollup_config.toml" size_in_bytes=2714 line_count=66
@@ -140,7 +143,7 @@ The `make test-create-token` command above was useful to test if everything is r
 You'll need the `sov-cli` binary in order to create transactions. Build it with these commands:
 
 ```bash,test-ci,bashtestmd:compare-output
-# Make sure you're still in `examples/demo-rollup` and `make build` has been executed previously
+# Make sure you're still in `examples/demo-rollup` and `make build-celestia` has been executed previously
 $ make check-sov-cli
 $ ./../../target/debug/sov-cli --help
 Usage: sov-cli <COMMAND>
@@ -251,19 +254,24 @@ Import a transaction from a JSON file at the provided path
 Usage: sov-cli transactions import from-file <COMMAND>
 
 Commands:
-  bank                 A subcommand for the `Bank` module
-  sequencer-registry   A subcommand for the `SequencerRegistry` module
-  operator-incentives  A subcommand for the `OperatorIncentives` module
-  attester-incentives  A subcommand for the `AttesterIncentives` module
-  prover-incentives    A subcommand for the `ProverIncentives` module
-  accounts             A subcommand for the `Accounts` module
-  uniqueness           A subcommand for the `Uniqueness` module
-  chain-state          A subcommand for the `ChainState` module
-  blob-storage         A subcommand for the `BlobStorage` module
-  paymaster            A subcommand for the `Paymaster` module
-  access-pattern       A subcommand for the `AccessPattern` module
-  synthetic-load       A subcommand for the `SyntheticLoad` module
-  help                 Print this message or the help of the given subcommand(s)
+  bank                      A subcommand for the `Bank` module
+  sequencer-registry        A subcommand for the `SequencerRegistry` module
+  operator-incentives       A subcommand for the `OperatorIncentives` module
+  attester-incentives       A subcommand for the `AttesterIncentives` module
+  prover-incentives         A subcommand for the `ProverIncentives` module
+  accounts                  A subcommand for the `Accounts` module
+  uniqueness                A subcommand for the `Uniqueness` module
+  chain-state               A subcommand for the `ChainState` module
+  blob-storage              A subcommand for the `BlobStorage` module
+  paymaster                 A subcommand for the `Paymaster` module
+  revenue-share             A subcommand for the `RevenueShare` module
+  mailbox                   A subcommand for the `Mailbox` module
+  interchain-gas-paymaster  A subcommand for the `InterchainGasPaymaster` module
+  merkle-tree-hook          A subcommand for the `MerkleTreeHook` module
+  warp                      A subcommand for the `Warp` module
+  access-pattern            A subcommand for the `AccessPattern` module
+  synthetic-load            A subcommand for the `SyntheticLoad` module
+  help                      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -272,7 +280,7 @@ Options:
 Let's go ahead and import the transaction into the wallet
 
 ```bash,test-ci,bashtestmd:compare-output
-$ ./../../target/debug/sov-cli transactions import from-file bank --chain-id 4321 --max-fee 100000000 --path ../test-data/requests/transfer.json
+$ ./../../target/debug/sov-cli transactions import from-file bank --max-fee 100000000 --path ../test-data/requests/transfer.json
 Adding the following transaction to batch:
 {
   "tx": {
@@ -286,12 +294,12 @@ Adding the following transaction to batch:
       }
     }
   },
-  "chain_hash": "0x4982c5078a9a2ebd1e064a184837553c1d92ea31a44b85c9ba5854ad923080b2",
+  "chain_hash": "0xf90c71c495f59c4fb44bd827d85d9f0273a3dda3def75222d738db6851fbad71",
   "details": {
     "max_priority_fee_bips": 0,
     "max_fee": "100000000",
     "gas_limit": null,
-    "chain_id": 4321
+    "chain_hash_fragment": "5736730048957844729"
   }
 }
 ```
@@ -365,7 +373,7 @@ It is possible to run several nodes and sequencers on the same host. But this re
 6. Run second node:
 
 ```
-cargo run -- --da-layer celestia --rollup-config-path demo_rollup_config_1.toml --genesis-config-dir ../test-data/genesis/demo/celestia --prometheus-exporter-bind=127.0.0.1:9846 
+cargo run --no-default-features --features celestia_da -- --da-layer celestia --rollup-config-path demo_rollup_config_1.toml --genesis-config-dir ../test-data/genesis/demo/celestia
 ```
 
 Note that it uses newly generated config and also passes a different option for prometheus exporter.

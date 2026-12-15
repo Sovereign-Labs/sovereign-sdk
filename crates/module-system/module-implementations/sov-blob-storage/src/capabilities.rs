@@ -16,7 +16,7 @@ use sov_rollup_interface::da::RelevantBlobIters;
 use sov_rollup_interface::stf::BlobDiscardReason;
 use sov_rollup_interface::stf::DiscardedBlob;
 use sov_sequencer_registry::AllowedSequencerError;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, warn};
 
 use crate::max_size_checker::{BlobsAccumulatorWithSizeLimit, PushOrIgnore};
 use crate::{
@@ -27,6 +27,39 @@ use crate::{
 /// A loose upper bound on the size of an emergency registration blob, in bytes. Blobs larger than this are statically known to be invalid
 /// so we don't bother trying to deserialize them.
 const MAX_EMERGENCY_REGISTRATION_BLOB_SIZE: usize = 1000;
+// Borsh reports truncated input as `InvalidData` carrying this exact message (its private,
+// non-re-exported constant `ERROR_UNEXPECTED_LENGTH_OF_INPUT`; validated against borsh 1.6.1,
+// `src/de/mod.rs`), so we have to match the literal. `truncated_vec_u8_is_classified_as_truncation`
+// fails if a borsh upgrade changes the wording — update this string when it does.
+const BORSH_UNEXPECTED_LENGTH_OF_INPUT: &str = "Unexpected length of input";
+
+fn is_borsh_truncated_input_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
+        || (error.kind() == std::io::ErrorKind::InvalidData
+            && error.to_string() == BORSH_UNEXPECTED_LENGTH_OF_INPUT)
+}
+
+/// Payload types that `deserialize_or_try_slash_sender` is permitted to decode from a DA blob.
+///
+/// `deserialize_or_try_slash_sender` asserts the *entire* blob was verified whenever borsh reports
+/// a truncation-classified error (`UnexpectedEof` / "Unexpected length of input"). That assertion
+/// is sound only for types whose `BorshDeserialize` impl reads the whole blob *before* emitting such
+/// an error. A type that bails out early with a truncation-classified error (see the
+/// `classifier_false_positive_before_reader_is_exhausted` test) would trip the assertion and frame
+/// an honest sequencer as malicious.
+///
+/// This trait is private, so only this crate can add implementors — and the `B: BlobPayload` bound
+/// makes decoding an un-vetted type a compile error rather than a silent risk. Before adding an
+/// `impl`:
+/// 1. add the type to `truncated_blob_is_fully_verified_before_reporting_truncation`, and
+/// 2. confirm that test passes (borsh consumes the full blob before reporting truncation).
+trait BlobPayload: BorshDeserialize {}
+
+impl BlobPayload for FullyBakedTx {}
+impl BlobPayload for PreferredProofData {}
+impl BlobPayload for PreferredBatchData {}
+impl BlobPayload for Vec<u8> {}
+impl BlobPayload for Vec<FullyBakedTx> {}
 
 #[derive(Debug)]
 enum SequencerStatus<S: Spec> {
@@ -356,7 +389,7 @@ impl<S: Spec> BlobStorage<S> {
             // Otherwise, we need to process two slots from storage  - which means that we need to save the new blobs
             _ => {
                 let new_batches: Vec<_> = self
-                    .select_blobs_da_ordering(current_blobs,discarded_blobs, true, 2, state)
+                    .select_blobs_da_ordering(current_blobs, discarded_blobs, true, 2, state)
                     .into_iter()
                     .collect();
                 self.store_batches(&new_batches, state);
@@ -381,8 +414,9 @@ impl<S: Spec> BlobStorage<S> {
 
         // The virtual height increase is either 1 (if the delta is 0) or 2.
         let gas_price_for_new_block = self.get_new_gas_price(delta.min(2), state);
+        let visible_slot = state.visible_slot_number().as_true();
         self.retrieve_stored_blobs_and_add_to_selection(
-            slots_needed_from_storage,
+            (1..=slots_needed_from_storage).map(|slot| visible_slot.saturating_add(slot)),
             &gas_price_for_new_block,
             &mut blobs_with_total_size_limit,
             discarded_blobs,
@@ -499,7 +533,7 @@ impl<S: Spec> BlobStorage<S> {
             // If we have preferred blobs to process, the height increase is specified in the batch - which is the last item in the list of preferred blobs
             let visible_height_increase = {
                 let requested_slots_to_advance = last_selected_blob.inner.visible_slot_number_increase()
-                .expect("Decided to create a rollup block but the last item in the list of preferred blobs is not a batch. This is a bug.");
+                    .expect("Decided to create a rollup block but the last item in the list of preferred blobs is not a batch. This is a bug.");
 
                 let max_slots_to_advance = config_value!("MAX_VISIBLE_HEIGHT_INCREASE_PER_SLOT");
                 let max_slots_to_advance = state
@@ -542,8 +576,9 @@ impl<S: Spec> BlobStorage<S> {
         // TODO: If we start dropping blobs on the *second* slot in this loop, the preferred sequencer is doing some sneaky censorship
         // The attack is not economically feasible (analysis available upon request).
         // by increasing the visible slot number too quickly, causing blobs to be dropped. We should consider slashing in this case.
+        let visible_slot = state.visible_slot_number().as_true();
         self.retrieve_stored_blobs_and_add_to_selection(
-            visible_height_increase as u64,
+            (1..=visible_height_increase as u64).map(|slot| visible_slot.saturating_add(slot)),
             &gas_price_for_new_block,
             &mut blobs_to_select,
             discarded_blobs,
@@ -726,38 +761,32 @@ impl<S: Spec> BlobStorage<S> {
 
     fn retrieve_stored_blobs_and_add_to_selection(
         &mut self,
-        slots_needed_from_storage: u64,
+        slot_range: impl Iterator<Item = SlotNumber>,
         gas_price_for_new_block: &<S::Gas as Gas>::Price,
         blobs_with_total_size_limit: &mut BlobsAccumulatorWithSizeLimit<S>,
         discarded_blobs: &mut Vec<DiscardedBlob>,
         state: &mut KernelStateAccessor<'_, S>,
     ) {
-        for slot in 1..=slots_needed_from_storage {
-            let slot_to_check = state.visible_slot_number().saturating_add(slot);
+        for slot_to_check in slot_range {
             let batches_from_next_slot = self.take_blobs_for_slot(slot_to_check, state);
+            tracing::trace!(
+                "Found {} additional blobs in slot {} ",
+                batches_from_next_slot.len(),
+                slot_to_check
+            );
 
             for mut batch in batches_from_next_slot {
-                // For each batch we retrieve from storage, we check if it has enough reserved gas to cover the pre-execution checks.
-                // If so, we select it for execution. If not, we drop the blob and refund the reserved gas to the sequencer.
-                let balance_store = &batch.balance_store;
-                match balance_store {
-                    Escrow::DerivedHolder(reserved_balance) => {
-                        if let Ok(retrieved_token_amount) = self.move_funds_from_escrow_to_bank(&batch, reserved_balance, *gas_price_for_new_block, state) {
-                            let _ = std::mem::replace(&mut batch.balance_store, Escrow::Direct(retrieved_token_amount));
-                        } else {
-                            Self::discard(
-                                discarded_blobs,
-                                &batch.sender,
-                                batch.blob.id(),
-                                BlobDiscardReason::InsufficientReservedGas,
-                            );
-                            // If we can't retrieve enough funds from escrow, we drop the blob and move on to the next one.
-                            continue;
-                        }
-                    }
-                    Escrow::Direct(_) => unreachable!("Deferred blobs must store their gas in a derived account until it's ready to be used."),
-                    Escrow::None => {}
-
+                // TODO(@preston-evans98): The escrow is released *before* the blob is checked against the size limit. If the
+                // blob is then dropped as `OutOfCapacity`, its sender has already paid for pre-execution checks.
+                // Checking capacity first (and refunding the whole escrow on `OutOfCapacity`) would fix this, but we should analyze
+                // the game theory before fixing. This would be a breaking change for any chains that have already dropped deferred blobs.
+                if !self.release_deferred_escrow(
+                    &mut batch,
+                    *gas_price_for_new_block,
+                    discarded_blobs,
+                    state,
+                ) {
+                    continue;
                 }
                 if let PushOrIgnore::IgnoredBlob(id, sender) =
                     blobs_with_total_size_limit.push_or_ignore(SequencerType::NonPreferred, batch)
@@ -773,6 +802,37 @@ impl<S: Spec> BlobStorage<S> {
         }
     }
 
+    /// For a batch retrieved from storage, checks that it has enough reserved gas to cover the pre-execution checks.
+    /// If so, moves that gas to the bank and returns `true`. If not, discards the blob, refunds the reserved gas to the
+    /// sequencer and returns `false`.
+    #[must_use]
+    fn release_deferred_escrow(
+        &mut self,
+        batch: &mut ValidatedBlob<S, BatchWithId<S>>,
+        gas_price_for_new_block: <S::Gas as Gas>::Price,
+        discarded_blobs: &mut Vec<DiscardedBlob>,
+        state: &mut KernelStateAccessor<'_, S>,
+    ) -> bool {
+        match &batch.balance_store {
+            Escrow::DerivedHolder(reserved_balance) => {
+                // Every error means the escrow can't cover the pre-execution checks. The callee has already logged the cause and refunded the escrow.
+                let Ok(retrieved_token_amount) = self.move_funds_from_escrow_to_bank(batch, reserved_balance, gas_price_for_new_block, state) else {
+                    Self::discard(
+                        discarded_blobs,
+                        &batch.sender,
+                        batch.blob.id(),
+                        BlobDiscardReason::InsufficientReservedGas,
+                    );
+                    return false;
+                };
+                batch.balance_store = Escrow::Direct(retrieved_token_amount);
+            }
+            Escrow::Direct(_) => unreachable!("Deferred blobs must store their gas in a derived account until it's ready to be used."),
+            Escrow::None => {}
+        }
+        true
+    }
+
     fn move_funds_from_escrow_to_bank(
         &mut self,
         batch: &ValidatedBlob<S, BatchWithId<S>>,
@@ -785,28 +845,31 @@ impl<S: Spec> BlobStorage<S> {
             BlobDataWithId::EmergencyRegistration { .. } => panic!("Emergency registrations don't reserve gas because the sender is unknown. This is a bug!"),
             BlobDataWithId::Proof { sequencer_address, .. } => sequencer_address,
         };
-        if let Some(gas_needed_for_pre_exec_checks) = <S as GasSpec>::max_tx_check_costs()
+        let result = <S as GasSpec>::max_tx_check_costs()
             .checked_scalar_product(Self::num_pre_exec_checks_needed(&batch.blob) as u64)
             .and_then(|gas_needed| gas_needed.checked_value(gas_price_for_new_block))
-        {
-            let retrieval_result = self.sequencer_registry.retrieve_funds_from_escrow(
-                escrow,
-                refund_recipient,
-                gas_needed_for_pre_exec_checks,
-                state,
-            );
-            if retrieval_result.is_ok() {
-                return Ok(gas_needed_for_pre_exec_checks);
-            }
-        }
+            .ok_or_else(|| anyhow::anyhow!("Overflow computing the cost of pre-execution checks"))
+            .and_then(|gas_needed_for_pre_exec_checks| {
+                self.sequencer_registry
+                    .retrieve_funds_from_escrow(
+                        escrow,
+                        refund_recipient,
+                        gas_needed_for_pre_exec_checks,
+                        state,
+                    )
+                    .map(|()| gas_needed_for_pre_exec_checks)
+            });
 
-        tracing::warn!(
-            bash_id = %HexHash::new(batch.blob.id()),
-            %refund_recipient,
-            "Unable to pay pre-execution costs out of reserved gas balance for batch Dropping it. Recipient will have their remaining reserved balance refunded.");
-        self.sequencer_registry
-            .refund_all_reserved_gas(escrow, refund_recipient, state);
-        anyhow::bail!("Unable to reserve all needed gas.");
+        if let Err(error) = &result {
+            tracing::warn!(
+                batch_id = %HexHash::new(batch.blob.id()),
+                %refund_recipient,
+                %error,
+                "Unable to pay pre-execution costs out of reserved gas balance for batch. Dropping it. Recipient will have their remaining reserved balance refunded.");
+            self.sequencer_registry
+                .refund_all_reserved_gas(escrow, refund_recipient, state);
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1033,7 +1096,7 @@ impl<S: Spec> BlobStorage<S> {
     /// Deserialize a blob into a `Batch` or slash the sender if it's malformed.
     /// The sequencer might not exist if we're processing a blob submitted by an unregistered
     /// sequencer - in the case of direct sequencer registration via DA.
-    fn deserialize_or_try_slash_sender<B: BorshDeserialize>(
+    fn deserialize_or_try_slash_sender<B: BlobPayload>(
         &mut self,
         blob: &mut <S::Da as DaSpec>::BlobTransaction,
         charge_for_deserialization: Option<(&AllowedSequencer<S>, <S::Gas as Gas>::Price)>,
@@ -1041,10 +1104,9 @@ impl<S: Spec> BlobStorage<S> {
         state: &mut KernelStateAccessor<'_, S>,
     ) -> Option<B> {
         if let Some((registered_sender, gas_price_for_new_block)) = charge_for_deserialization {
-            let funds_for_deserialization =
-                <S as GasSpec>::gas_to_charge_per_byte_borsh_deserialization()
-                    .checked_scalar_product(blob.total_len() as u64)?
-                    .checked_value(gas_price_for_new_block)?;
+            let funds_for_deserialization = <S as GasSpec>::gas_to_charge_per_byte_borsh_read()
+                .checked_scalar_product(blob.total_len() as u64)?
+                .checked_value(gas_price_for_new_block)?;
             if registered_sender.balance < funds_for_deserialization {
                 return None;
             }
@@ -1056,22 +1118,77 @@ impl<S: Spec> BlobStorage<S> {
                 state,
             ).expect("Failed to remove funds for deserialization even though the sender has enough balance. This should never happen.");
         }
-        match B::try_from_slice(data_for_deserialization(blob)) {
-            Ok(batch) => Some(batch),
-            // if the blob is malformed, slash the sequencer
-            Err(e) => {
-                assert_eq!(blob.verified_data().len(), blob.total_len(), "Batch deserialization failed and some data was not provided. The prover might be malicious");
-                let leading_bytes =
-                    &blob.verified_data()[..std::cmp::min(100, blob.verified_data().len())];
-                trace!(
-                    deserializing_as = std::any::type_name::<B>(),
-                    leading_bytes = %hex::encode(leading_bytes),
-                    "Deserializing blob"
-                );
+        let deserialized = {
+            let mut reader = data_for_deserialization(blob);
+            B::try_from_reader(&mut reader)
+        };
+
+        // Decide what to do with the blob *before* trusting the deserialization outcome. The
+        // branch order is security-critical (and unit-tested via `blob_deserialization_gate`): a
+        // sender that posted authenticated-but-undecodable content is slashed, and a prover that
+        // exposed a valid prefix while withholding the tail fails closed — the completeness check
+        // must gate the `Ok`, because a short prefix can itself be a complete valid `B`.
+        match blob_deserialization_gate(
+            blob.rollup_decode_failed(),
+            deserialized.is_ok(),
+            blob.verified_data().len(),
+            blob.total_len(),
+        ) {
+            // Authenticated DA bytes are fully present but do not decode (sender's fault).
+            BlobDeserGate::SlashUndecodable => {
                 debug!(
                     blob_hash = %blob.hash(),
                     slashed_sender = %blob.sender(),
-                    error = ?e,
+                    "Authenticated DA content failed to decode; slashing sender if registered"
+                );
+                if slash_on_failure {
+                    self.sequencer_registry
+                        .slash_sequencer(&blob.sender(), state);
+                } else {
+                    info!(sender = %blob.sender(), "Unable to slash sequencer, they were not registered");
+                }
+                return None;
+            }
+            // Borsh accepted a prefix but authenticated bytes remain: the prover withheld the
+            // tail behind a valid prefix. Fail the proof closed.
+            BlobDeserGate::WithheldFailClosed => panic!(
+                "Blob deserialized from a prefix but authenticated bytes remain (used {} of {} rollup bytes). The prover might be malicious",
+                blob.verified_data().len(),
+                blob.total_len(),
+            ),
+            // No pre-emptive verdict: handle the deserialization result below.
+            BlobDeserGate::Proceed => {}
+        }
+
+        match deserialized {
+            Ok(batch) => Some(batch),
+            // if the blob is malformed, slash the sequencer
+            Err(error) => {
+                // Distinguish a genuinely malformed blob from a withheld/truncated one (censorship).
+                // Borsh signals truncated input either as `UnexpectedEof` or as
+                // `InvalidData("Unexpected length of input")`, depending on the type being decoded.
+                // That failure is legitimate ONLY if the whole blob was actually verified. Otherwise
+                // a malicious prover may have truncated the witness to frame an honest sequencer.
+                if is_borsh_truncated_input_error(&error) {
+                    assert_eq!(
+                        blob.verified_data().len(),
+                        blob.total_len(),
+                        "Deserialization ran out of data but the blob was not fully verified. The prover might be malicious");
+                }
+                #[cfg(feature = "native")]
+                {
+                    let leading_bytes =
+                        &blob.verified_data()[..std::cmp::min(100, blob.verified_data().len())];
+                    tracing::trace!(
+                        deserializing_as = std::any::type_name::<B>(),
+                        leading_bytes = %hex::encode(leading_bytes),
+                        "Blob failed to be deserialized"
+                    );
+                }
+                debug!(
+                    blob_hash = %blob.hash(),
+                    slashed_sender = %blob.sender(),
+                    ?error,
                     "Unable to deserialize blob. slashing sender if they are registered"
                 );
 
@@ -1079,7 +1196,10 @@ impl<S: Spec> BlobStorage<S> {
                     self.sequencer_registry
                         .slash_sequencer(&blob.sender(), state);
                 } else {
-                    info!(sender = %blob.sender(), "Unable to slash sequencer, they were not registered");
+                    info!(
+                        sender = %blob.sender(),
+                        blob_hash = %blob.hash(),
+                        "Unable to slash sequencer, they were not registered");
                 }
 
                 None
@@ -1208,51 +1328,114 @@ impl<S: Spec> BlobStorage<S> {
         )
     }
 
-    /// Extracts all delayed non-preferred blobs that belong to the given slots.
+    /// Extracts all delayed non-preferred blobs that belong to the given slots, releasing their
+    /// deferred escrow at `gas_price_for_new_block`, the same way [`Self::get_blobs_for_this_slot`] does.
     pub fn get_non_preferred_blobs(
         &mut self,
         slot_range: impl Iterator<Item = SlotNumber>,
+        gas_price_for_new_block: &<S::Gas as Gas>::Price,
         state: &mut KernelStateAccessor<'_, S>,
     ) -> Vec<ValidatedBlob<S, BatchWithId<S>>> {
-        let discarded_blobs = &mut Vec::default();
         let mut blobs_with_total_size_limit = BlobsAccumulatorWithSizeLimit::<S>::new();
-
-        // Load all the necessary batches from storage.
-        for slot_to_check in slot_range {
-            let batches_from_next_slot = self.take_blobs_for_slot(slot_to_check, state);
-            tracing::trace!(
-                "Found {} additional blobs in slot {} ",
-                batches_from_next_slot.len(),
-                slot_to_check
-            );
-            for batch in batches_from_next_slot {
-                // Only push the blobs that are within the total size limit.
-                if let PushOrIgnore::IgnoredBlob(id, sender) =
-                    blobs_with_total_size_limit.push_or_ignore(SequencerType::NonPreferred, batch)
-                {
-                    Self::discard(
-                        discarded_blobs,
-                        &sender,
-                        id,
-                        BlobDiscardReason::OutOfCapacity,
-                    );
-                }
-            }
-        }
-
+        self.retrieve_stored_blobs_and_add_to_selection(
+            slot_range,
+            gas_price_for_new_block,
+            &mut blobs_with_total_size_limit,
+            &mut Vec::default(),
+            state,
+        );
         blobs_with_total_size_limit.inner()
     }
 }
 
+/// Decision taken from the already-computed deserialization outcome, before the result is
+/// trusted (PR-A). A pure function so the security-critical branch *order* stays unit-testable:
+/// `rollup_decode_failed` (authenticated bytes present but undecodable — the sender's fault)
+/// slashes and takes precedence; a successful decode that consumed fewer than `total_len` bytes
+/// means the prover withheld a tail behind a valid prefix and fails closed. The completeness
+/// check gates only the `Ok` path — a short prefix can be a complete valid value, and the `Err`
+/// arm cannot see it — so a deserialize `Err` is left to that arm (slash / truncation guard).
+#[derive(Debug, PartialEq, Eq)]
+enum BlobDeserGate {
+    /// Authenticated bytes are fully present but do not decode into the claimed rollup
+    /// payload — slash the sender.
+    SlashUndecodable,
+    /// Borsh decoded an `Ok` from a prefix while authenticated bytes remain (`verified_len <
+    /// total_len`) — the prover withheld the trailing data; fail closed.
+    WithheldFailClosed,
+    /// No pre-emptive verdict — handle the deserialization result (accept it, or let the error
+    /// arm slash a malformed blob / fail closed on a truncated one).
+    Proceed,
+}
+
+fn blob_deserialization_gate(
+    rollup_decode_failed: bool,
+    deserialize_ok: bool,
+    verified_len: usize,
+    total_len: usize,
+) -> BlobDeserGate {
+    if rollup_decode_failed {
+        // Takes precedence over the length check: a non-canonical envelope can decode to
+        // exactly `rollup_len` yet still be undecodable (e.g. trailing/extra bytes).
+        BlobDeserGate::SlashUndecodable
+    } else if deserialize_ok && verified_len != total_len {
+        // Only a prefix `Ok` is dangerous here: borsh accepted a value but the authenticated
+        // blob has more bytes, so the prover withheld the tail. A deserialize `Err` with
+        // `verified_len < total_len` is left to the error arm (early-exit malformed input or a
+        // fully present blob with trailing garbage), so this never fires on a fully-read native
+        // blob — there an `Ok` implies `verified_len == total_len`.
+        BlobDeserGate::WithheldFailClosed
+    } else {
+        BlobDeserGate::Proceed
+    }
+}
+
+/// A [`std::io::Read`] adapter that verifies (`advance`s) only the bytes actually consumed by
+/// the reader, letting deserialization bail out early without verifying the whole blob.
+///
+/// Current borsh only requires `Read` here. Its `Vec<u8>` fast path caps
+/// the initial read/allocation at 1 MiB instead of allocating the claimed length, so `BufRead` is
+/// not needed for OOM protection. A lazy `BufRead::fill_buf` would either expose the whole blob and
+/// lose early-exit behavior, or expose only a chunk that does not represent the full remaining
+/// length.
 #[cfg(feature = "native")]
-fn data_for_deserialization(blob: &mut impl BlobReaderTrait) -> &[u8] {
-    blob.full_data()
+struct LazyBlobReader<'a, B: BlobReaderTrait> {
+    blob: &'a mut B,
+    /// Number of bytes already handed to the consumer (our cursor from the start of the blob).
+    pos: usize,
+}
+
+#[cfg(feature = "native")]
+impl<B: BlobReaderTrait> std::io::Read for LazyBlobReader<'_, B> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Ensure the verified accumulator covers `[pos, pos + buf.len())`, verifying only the
+        // bytes this read needs. `advance` caps the request at the remaining data.
+        let needed = self.pos.saturating_add(buf.len());
+        let verified_len = self.blob.verified_data().len();
+        if needed > verified_len {
+            self.blob.advance(needed - verified_len);
+        }
+        let data = self.blob.verified_data();
+        let n = (data.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&data[self.pos..self.pos + n]);
+        self.pos += n;
+        // `n == 0` signals EOF once the blob is exhausted.
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "native")]
+fn data_for_deserialization(blob: &mut impl BlobReaderTrait) -> impl std::io::Read + '_ {
+    LazyBlobReader { blob, pos: 0 }
 }
 
 #[cfg(not(feature = "native"))]
-fn data_for_deserialization(blob: &mut impl BlobReaderTrait) -> &[u8] {
-    blob.verified_data()
+fn data_for_deserialization(blob: &mut impl BlobReaderTrait) -> impl std::io::Read + '_ {
+    std::io::Cursor::new(blob.verified_data())
 }
+
+#[cfg(test)]
+mod deserialization_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1261,10 +1444,72 @@ mod tests {
     use sov_mock_da::MOCK_SEQUENCER_DA_ADDRESS;
     use sov_test_utils::TestSpec;
 
+    use super::{blob_deserialization_gate, BlobDeserGate};
     use super::{
         BlobStorage, BlobType, PreferredBatchData, PreferredBlobData, PreferredBlobDataWithId,
         PreferredProofData, SequencerNumberTracker,
     };
+
+    // PR-A: the gate's branch order is security-critical. `rollup_decode_failed` slashes and
+    // takes precedence; a successful decode that left authenticated bytes unread fails closed
+    // (prover withheld a tail behind a valid prefix); everything else proceeds to the result.
+    #[test]
+    fn deser_gate_decode_failure_slashes_first() {
+        // Decode failure takes precedence over both the length check and the deserialize
+        // outcome: a non-canonical envelope can decode to exactly `rollup_len` yet still be
+        // undecodable.
+        assert_eq!(
+            blob_deserialization_gate(true, true, 10, 10),
+            BlobDeserGate::SlashUndecodable
+        );
+        assert_eq!(
+            blob_deserialization_gate(true, false, 5, 10),
+            BlobDeserGate::SlashUndecodable
+        );
+    }
+
+    #[test]
+    fn deser_gate_ok_prefix_with_bytes_remaining_fails_closed() {
+        // A successful decode (`Ok`) that consumed fewer than `total_len` bytes means the prover
+        // withheld the tail behind a valid prefix; fail closed before the `Ok` is trusted.
+        assert_eq!(
+            blob_deserialization_gate(false, true, 5, 10),
+            BlobDeserGate::WithheldFailClosed
+        );
+        assert_eq!(
+            blob_deserialization_gate(false, true, 0, 10),
+            BlobDeserGate::WithheldFailClosed
+        );
+    }
+
+    #[test]
+    fn deser_gate_deserialize_error_proceeds_to_error_arm() {
+        // A deserialize `Err` with `verified < total` (early-exit malformed input, or a fully
+        // present blob with trailing garbage) must NOT fail closed here — it is routed to the
+        // error arm, which slashes a malformed sender instead of panicking the node.
+        assert_eq!(
+            blob_deserialization_gate(false, false, 5, 10),
+            BlobDeserGate::Proceed
+        );
+        assert_eq!(
+            blob_deserialization_gate(false, false, 6, 10),
+            BlobDeserGate::Proceed
+        );
+    }
+
+    #[test]
+    fn deser_gate_complete_payload_proceeds() {
+        // `Ok` that consumed the whole blob proceeds to be accepted.
+        assert_eq!(
+            blob_deserialization_gate(false, true, 10, 10),
+            BlobDeserGate::Proceed
+        );
+        // Empty blob: nothing withheld, nothing to decode-fail.
+        assert_eq!(
+            blob_deserialization_gate(false, true, 0, 0),
+            BlobDeserGate::Proceed
+        );
+    }
 
     #[test]
     fn test_find_next_run() {

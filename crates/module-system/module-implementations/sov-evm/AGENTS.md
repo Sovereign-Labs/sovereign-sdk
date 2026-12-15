@@ -53,7 +53,6 @@ If you touch fee context, validate all of these together:
 
 ### 1.5 Actual-fee projection invariants
 
-- Activation gate must stay shared via `src/sov_fee_and_gas_utils.rs:is_actual_fee_projection_height_active` for both receipt projection and RPC effective-gas-price projection.
 - Receipt-side gas projection must support non-uniform gas-price dimensions by computing `ceil(gas_value / gas_price[0])` with checked integer arithmetic.
 - Treat `GasInfo` as the source of truth: `gas_value` must equal `gas_used · gas_price`. Any divergence is a bug, not alternate fee semantics.
 - `gas_price[0]` is the canonical EVM gas price/base fee value. Block header `base_fee_per_gas` must represent the same value exactly (no clamping/truncation). Any mismatch is a bug.
@@ -132,10 +131,17 @@ When doing static production-readiness sweeps, prioritize:
 
 ## Fast Commands
 
+The EVM RPC integration suite lives in
+`crates/full-node/sov-ethereum/tests/integration/` and runs under
+`-p sov-ethereum`. Running `evm_rpc` there covers the compliance validation
+tests (`evm_rpc_compliance_validation*`); the `sov-demo-rollup` `evm_rpc`
+smoke test exercises the full production runtime.
+
 ```bash
 SKIP_GUEST_BUILD=1 cargo nextest run -p sov-evm
+SKIP_GUEST_BUILD=1 cargo nextest run -p sov-ethereum evm_rpc
+SKIP_GUEST_BUILD=1 cargo nextest run -p sov-ethereum evm_fee_history
+SKIP_GUEST_BUILD=1 cargo nextest run -p sov-ethereum evm_effective_gas_price
+SKIP_GUEST_BUILD=1 cargo nextest run -p sov-ethereum evm_basefee
 SKIP_GUEST_BUILD=1 cargo nextest run -p sov-demo-rollup evm_rpc
-SKIP_GUEST_BUILD=1 cargo nextest run -p sov-demo-rollup evm_fee_history
-SKIP_GUEST_BUILD=1 cargo nextest run -p sov-demo-rollup evm_effective_gas_price
-SKIP_GUEST_BUILD=1 cargo nextest run -p sov-demo-rollup evm_basefee
 ```

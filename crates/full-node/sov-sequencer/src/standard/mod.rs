@@ -22,13 +22,17 @@ use sov_metrics::{AuthAndProcessMetrics, AuthAndProcessTimings};
 use sov_modules_api::capabilities::{AuthenticationError, ChainState};
 use sov_modules_api::macros::config_value;
 use sov_modules_api::rest::utils::ErrorObject;
-use sov_modules_api::rest::{ApiState, StateUpdateReceiver};
+use sov_modules_api::rest::ApiState;
 use sov_modules_api::transaction::SequencerReward;
 use sov_modules_api::*;
 use sov_modules_stf_blueprint::{process_tx_and_reward_prover, ApplyTxResult, PreExecError};
 use sov_rest_utils::json_obj;
-use sov_rollup_interface::node::da::DaService;
-use sov_rollup_interface::node::DaSyncState;
+use sov_rollup_full_node_interface::DaSyncState;
+use sov_rollup_full_node_interface::StateUpdateInfo;
+use sov_rollup_full_node_interface::StateUpdateReceiver;
+use sov_rollup_interface::node::da::{DaService, DaWriteRole};
+use sov_rollup_interface::stf::BlobSenderStatus;
+use sov_shutdown::{BackgroundHandle, PrimaryShutdownController};
 use std::boxed::Box;
 use std::marker::PhantomData;
 use std::net::IpAddr;
@@ -38,7 +42,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{watch, Mutex};
-use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tracing::{debug, trace, warn};
 
@@ -96,6 +99,7 @@ where
     api_state: ApiState<S>,
     da_address: <S::Da as DaSpec>::Address,
     config: SequencerConfig<S::Address, StdSequencerConfig>,
+    max_concurrent_proof_blobs: usize,
     api_ledger_db: LedgerDb,
 }
 
@@ -127,20 +131,28 @@ where
         _da_sync_state: Arc<DaSyncState>,
         storage_path: &Path,
         config: &SequencerConfig<S::Address, StdSequencerConfig>,
+        max_concurrent_proof_blobs: usize,
         ledger_db: LedgerDb,
         api_ledger_db: LedgerDb,
-        shutdown_sender: watch::Sender<()>,
-    ) -> anyhow::Result<(Self, Vec<JoinHandle<()>>)> {
-        let shutdown_receiver = shutdown_sender.subscribe();
+        primary_shutdown: PrimaryShutdownController,
+    ) -> anyhow::Result<(Self, Vec<BackgroundHandle<()>>)> {
         let mut runtime = Rt::default();
         let kernel_with_slot_mapping = runtime.kernel_with_slot_mapping();
 
         let latest_state_update = state_update_receiver.borrow().clone();
         let checkpoint = Arc::new(
             ConcurrentStateCheckpoint::from_state_checkpoint_with_finalized_slot(
-                StateCheckpoint::new(latest_state_update.storage.clone(), &runtime.kernel(), None),
+                StateCheckpoint::new(latest_state_update.storage.clone(), &runtime.kernel()),
                 latest_state_update.latest_finalized_slot_number,
-            ),
+            )
+            // The standard sequencer only publishes node-committed state, whose event numbers
+            // are never reissued, so it has no epoch to rotate; see `EventEpoch::ZERO`. A DA
+            // reorg on a DA layer without instant finality can still renumber events;
+            // `EventEpoch` documents that gap.
+            .with_event_frontier(EventFrontier::new(
+                EventEpoch::ZERO,
+                latest_state_update.next_event_number,
+            )),
         );
         let (checkpoint_sender, checkpoint_receiver) = watch::channel(checkpoint);
 
@@ -149,31 +161,38 @@ where
             checkpoint_receiver,
             kernel_with_slot_mapping,
             None,
+            primary_shutdown.clone(),
         );
 
         let txsm = TxStatusManager::default();
         let checkpoint =
-            StateCheckpoint::new(latest_state_update.storage.clone(), &runtime.kernel(), None);
+            StateCheckpoint::new(latest_state_update.storage.clone(), &runtime.kernel());
 
         let da_address = da.get_signer().await.context(
             "Standard sequencer require DaService to be configured with submitting support",
         )?;
 
-        let nb_of_concurrent_blob_submissions = Arc::new(AtomicUsize::new(0));
+        // The standard sequencer is always the writer; tell the DA service before the
+        // blob sender is started.
+        da.set_write_role(DaWriteRole::Writer).await;
+
+        let nb_of_concurrent_batch_blob_submissions = Arc::new(AtomicUsize::new(0));
+        let nb_of_concurrent_proof_blob_submissions = Arc::new(AtomicUsize::new(0));
         let (blob_sender, blob_sender_handle) = BlobSender::new(
             da,
             ledger_db.clone(),
             storage_path,
             TxStatusBlobSenderHooks::new(txsm.clone()),
-            shutdown_sender,
+            primary_shutdown.clone(),
             Duration::from_secs(config.blob_processing_timeout_secs),
             None,
             Default::default(),
-            nb_of_concurrent_blob_submissions,
+            nb_of_concurrent_batch_blob_submissions,
+            nb_of_concurrent_proof_blob_submissions,
         )
         .await?;
 
-        let mut handles: Vec<JoinHandle<()>> = vec![];
+        let mut handles: Vec<BackgroundHandle<()>> = vec![];
         handles.push(blob_sender_handle);
 
         let inner = Inner {
@@ -197,24 +216,25 @@ where
             runtime: Rt::default(),
             checkpoint_sender,
             config: config.clone(),
+            max_concurrent_proof_blobs,
             api_ledger_db,
             da_address,
         }));
 
-        handles.push(tokio::spawn({
+        handles.push(BackgroundHandle::spawn("std-update-state", {
             loop_call_update_state(
                 seq.clone(),
                 state_update_receiver.clone(),
-                shutdown_receiver.clone(),
+                primary_shutdown.clone(),
             )
         }));
-        handles.push(tokio::spawn({
+        handles.push(BackgroundHandle::spawn("std-tx-notifications", {
             let ledger_db = ledger_db.clone();
             let seq = seq.clone();
             async move {
                 loop_send_tx_notifications::<S, Rt>(
                     state_update_receiver,
-                    shutdown_receiver,
+                    primary_shutdown,
                     &ledger_db,
                     seq.tx_status_manager(),
                 )
@@ -313,6 +333,7 @@ where
             Ok(ApplyTxResult {
                 receipt,
                 transaction_consumption,
+                ..
             }) => {
                 let sequencer_reward = transaction_consumption.priority_fee();
                 // ...and immediately store the new `StateCheckpoint`.
@@ -611,6 +632,7 @@ where
         Ok(AcceptedTx {
             tx: baked_tx,
             tx_hash,
+            credential_id: None,
             confirmation: EmptyConfirmation {},
         })
     }
@@ -673,9 +695,10 @@ where
             slot_number,
             ledger_reader,
             latest_finalized_slot_number,
+            next_event_number,
             ..
         } = &state_update_info;
-        let checkpoint = StateCheckpoint::new(storage.clone(), &Rt::default().kernel(), None);
+        let checkpoint = StateCheckpoint::new(storage.clone(), &Rt::default().kernel());
 
         tracing::debug!(
             %slot_number,
@@ -688,11 +711,12 @@ where
                 .send(Arc::new(
                     // Standard sequencer preserves true finality as reported by the node.
                     ConcurrentStateCheckpoint::from_state_checkpoint_with_finalized_slot(
-                        checkpoint
-                            .clone_with_empty_witness_dropping_temp_cache_and_ignoring_pinned_cache(
-                            ),
+                        checkpoint.clone_with_empty_witness_dropping_temp_cache(),
                         *latest_finalized_slot_number,
-                    ),
+                    )
+                    // The standard sequencer publishes node-committed state only, with no
+                    // soft-confirmation overlay, so the node's number is exact for it.
+                    .with_event_frontier(EventFrontier::new(EventEpoch::ZERO, *next_event_number)),
                 ))
                 .ok();
             inner.checkpoint = Some(checkpoint);
@@ -774,6 +798,19 @@ where
     Rt: Runtime<S>,
     Da: DaService<Spec = S::Da>,
 {
+    async fn proof_blob_sender_status(&self) -> anyhow::Result<BlobSenderStatus> {
+        let in_flight = self
+            .inner
+            .lock()
+            .await
+            .blob_sender
+            .nb_of_concurrent_proof_blob_submissions();
+        Ok(BlobSenderStatus {
+            in_flight,
+            max_concurrent: self.max_concurrent_proof_blobs,
+        })
+    }
+
     async fn produce_and_publish_proof_blob(
         &self,
         proof_blob: SerializedProofWithDetailsBytes,

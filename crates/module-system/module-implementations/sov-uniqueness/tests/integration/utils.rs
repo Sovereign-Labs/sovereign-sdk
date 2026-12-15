@@ -3,17 +3,17 @@ use std::str::FromStr;
 use alloy_consensus::{TxEip1559, TypedTransaction};
 use alloy_eips::{eip1559::MIN_PROTOCOL_BASE_FEE, eip2718::Encodable2718};
 use alloy_primitives::{Address, Bytes, TxKind};
-use reth_primitives::TransactionSigned;
 use secp256k1::rand::SeedableRng as _;
 use secp256k1::{PublicKey, SecretKey};
 use sov_address::MultiAddress;
 use sov_address::{EthereumAddress, FromVmAddress};
 use sov_eth_dev_signer::Signer;
+use sov_eth_dev_signer::TransactionSigned;
 use sov_evm::{
     AccountData, EthereumAuthenticator, EvmChainSpec, EvmGenesisConfig, RlpEvmTransaction, SpecId,
 };
 use sov_evm_test_utils::LegacySimpleStorage;
-use sov_modules_api::capabilities::{config_chain_id, TransactionAuthenticator, UniquenessData};
+use sov_modules_api::capabilities::{TransactionAuthenticator, UniquenessData};
 use sov_modules_api::macros::config_value;
 use sov_modules_api::transaction::{Transaction, UnsignedTransaction};
 use sov_modules_api::{EncodeCall, RawTx};
@@ -40,7 +40,7 @@ impl EvmAccount {
     }
 
     pub fn address(&self) -> Address {
-        reth_primitives::public_key_to_address(self.public_key())
+        alloy_consensus::crypto::secp256k1::public_key_to_address(self.public_key())
     }
 
     pub fn sign(&self, tx: TypedTransaction) -> (RlpEvmTransaction, TransactionSigned) {
@@ -79,11 +79,20 @@ pub(crate) fn generate_default_tx(
             ))
         }
         UniquenessData::Generation(generation) => generate_value_setter_tx(generation, 10, admin),
+        UniquenessData::Window(_) => generate_value_setter_uniqueness_tx(uniqueness, 11, admin),
     }
 }
 
 pub(crate) fn generate_value_setter_tx(
     generation: u64,
+    value: u32,
+    admin: &TestUser<S>,
+) -> TransactionType<RT, S> {
+    generate_value_setter_uniqueness_tx(UniquenessData::Generation(generation), value, admin)
+}
+
+pub(crate) fn generate_value_setter_uniqueness_tx(
+    uniqueness: UniquenessData,
     value: u32,
     admin: &TestUser<S>,
 ) -> TransactionType<RT, S> {
@@ -95,16 +104,17 @@ pub(crate) fn generate_value_setter_tx(
 
     let transaction = UnsignedTransaction::new(
         runtime_msg,
-        config_chain_id(),
+        <TestNonceRuntime<S> as Runtime<S>>::chain_hash(),
         TEST_DEFAULT_MAX_PRIORITY_FEE,
         TEST_DEFAULT_MAX_FEE,
-        UniquenessData::Generation(generation),
+        uniqueness,
+        None,
         None,
     );
 
     let transaction = Transaction::<RT, S>::new_signed_tx(
         admin.private_key(),
-        &<TestNonceRuntime<S> as Runtime<S>>::CHAIN_HASH,
+        &<TestNonceRuntime<S> as Runtime<S>>::chain_hash(),
         transaction,
     );
     TransactionType::PreAuthenticated(<RT as Runtime<S>>::Auth::encode_with_standard_auth(RawTx {
@@ -113,10 +123,15 @@ pub(crate) fn generate_value_setter_tx(
 }
 
 pub(crate) fn setup() -> (TestUser<S>, TestRunner<TestNonceRuntime<S>, S>, EvmAccount) {
+    setup_with_admin(TestUser::generate_with_default_balance())
+}
+
+pub(crate) fn setup_with_admin(
+    admin: TestUser<S>,
+) -> (TestUser<S>, TestRunner<TestNonceRuntime<S>, S>, EvmAccount) {
     // Generate a genesis config, then overwrite the attester key/address with ones that
     // we know. We leave the other values untouched.
-    let genesis_config =
-        HighLevelOptimisticGenesisConfig::generate().add_accounts_with_default_balance(1);
+    let genesis_config = HighLevelOptimisticGenesisConfig::generate().add_accounts(vec![admin]);
 
     let admin = genesis_config
         .additional_accounts()
@@ -135,6 +150,7 @@ pub(crate) fn setup() -> (TestUser<S>, TestRunner<TestNonceRuntime<S>, S>, EvmAc
             ..Default::default()
         },
         contract_creation_policy: Default::default(),
+        enabled_custom_precompiles: Default::default(),
         initial_base_fee: 0,
         genesis_timestamp: 0,
         admin: MultiAddress::from_vm_address(

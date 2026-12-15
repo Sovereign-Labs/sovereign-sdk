@@ -41,7 +41,7 @@ async fn get_latest_slot() {
 async fn get_latest_slot_include_children() {
     let slot = ledger_response_body(|client| async move {
         client
-            .get_latest_slot(Some(types::GetLatestSlotChildren::_1))
+            .get_latest_slot(Some(types::GetLatestSlotChildren::X1))
             .await
             .unwrap()
             .into_inner()
@@ -61,7 +61,7 @@ async fn get_latest_slot_include_children() {
             client
                 .get_slot_by_id(
                     &IntOrHash::Integer(rollup_height),
-                    Some(types::GetSlotByIdChildren::_1),
+                    Some(types::GetSlotByIdChildren::X1),
                 )
                 .await
                 .unwrap()
@@ -102,7 +102,7 @@ async fn get_finalized_slot() {
 async fn get_finalized_slot_include_children() {
     let slot = ledger_response_body(|client| async move {
         client
-            .get_finalized_slot(Some(types::GetFinalizedSlotChildren::_1))
+            .get_finalized_slot(Some(types::GetFinalizedSlotChildren::X1))
             .await
             .unwrap()
             .into_inner()
@@ -122,7 +122,7 @@ async fn get_finalized_slot_include_children() {
             client
                 .get_slot_by_id(
                     &IntOrHash::Integer(rollup_height),
-                    Some(types::GetSlotByIdChildren::_1),
+                    Some(types::GetSlotByIdChildren::X1),
                 )
                 .await
                 .unwrap()
@@ -182,7 +182,7 @@ async fn get_batch_include_children() {
         client
             .get_batch_by_id(
                 &IntOrHash::Integer(3),
-                Some(types::GetBatchByIdChildren::_1),
+                Some(types::GetBatchByIdChildren::X1),
             )
             .await
             .unwrap()
@@ -203,7 +203,7 @@ async fn get_batch_include_children() {
             client
                 .get_batch_by_id(
                     &IntOrHash::Hash(hash),
-                    Some(types::GetBatchByIdChildren::_1),
+                    Some(types::GetBatchByIdChildren::X1),
                 )
                 .await
                 .unwrap()
@@ -220,7 +220,7 @@ async fn get_batch_include_children() {
                 .get_batch_by_slot_id_and_offset(
                     &IntOrHash::Integer(1),
                     1,
-                    Some(types::GetBatchBySlotIdAndOffsetChildren::_1),
+                    Some(types::GetBatchBySlotIdAndOffsetChildren::X1),
                 )
                 .await
                 .unwrap()
@@ -305,7 +305,7 @@ async fn get_tx() {
 async fn get_tx_include_children() {
     let tx = ledger_response_body(|client| async move {
         client
-            .get_tx_by_id(&IntOrHash::Integer(7), Some(types::GetTxByIdChildren::_1))
+            .get_tx_by_id(&IntOrHash::Integer(7), Some(types::GetTxByIdChildren::X1))
             .await
             .unwrap()
             .into_inner()
@@ -322,7 +322,7 @@ async fn get_tx_include_children() {
         tx,
         ledger_response_body(|client| async move {
             client
-                .get_tx_by_id(&IntOrHash::Integer(7), Some(types::GetTxByIdChildren::_1))
+                .get_tx_by_id(&IntOrHash::Integer(7), Some(types::GetTxByIdChildren::X1))
                 .await
                 .unwrap()
                 .into_inner()
@@ -336,7 +336,7 @@ async fn get_tx_include_children() {
         tx,
         ledger_response_body(|client| async move {
             client
-                .get_tx_by_id(&IntOrHash::Hash(hash), Some(types::GetTxByIdChildren::_1))
+                .get_tx_by_id(&IntOrHash::Hash(hash), Some(types::GetTxByIdChildren::X1))
                 .await
                 .unwrap()
                 .into_inner()
@@ -353,7 +353,7 @@ async fn get_tx_include_children() {
                     &IntOrHash::Integer(1),
                     1,
                     1,
-                    Some(types::GetTxBySlotIdAndOffsetChildren::_1),
+                    Some(types::GetTxBySlotIdAndOffsetChildren::X1),
                 )
                 .await
                 .unwrap()
@@ -370,7 +370,7 @@ async fn get_tx_include_children() {
                 .get_tx_by_batch_id_and_offset(
                     &IntOrHash::Integer(3),
                     1,
-                    Some(types::GetTxByBatchIdAndOffsetChildren::_1),
+                    Some(types::GetTxByBatchIdAndOffsetChildren::X1),
                 )
                 .await
                 .unwrap()
@@ -393,6 +393,104 @@ async fn get_event() {
     insta::with_settings!({sort_maps => true}, {
         insta::assert_json_snapshot!(*response);
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_respects_page_size() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Simple)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let events: serde_json::Value = reqwest::get(format!(
+        "http://{addr}/ledger/events?page=first&page[size]=1"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+
+    let events = events.as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["number"].as_u64(), Some(0));
+    assert_eq!(events[0]["key"].as_str(), Some("foo0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_prefix_reads_past_first_raw_page() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Complex)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let events: serde_json::Value =
+        reqwest::get(format!("http://{addr}/ledger/events?prefix=foo100"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+    let events = events.as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["number"].as_u64(), Some(200));
+    assert_eq!(events[0]["key"].as_str(), Some("foo100"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_prefix_rejects_deep_cursor() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Complex)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events?prefix=foo&page=next&page[cursor]=10001&page[size]=10"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_prefix_paginates() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::Complex)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    // Complex fixture emits foo{N} at event number 2N for N in 0..266.
+    let page1: serde_json::Value = reqwest::get(format!(
+        "http://{addr}/ledger/events?prefix=foo&page=first&page[size]=5"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let page1 = page1.as_array().unwrap();
+    let page1_numbers = page1
+        .iter()
+        .map(|e| e["number"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(page1_numbers, vec![0, 2, 4, 6, 8]);
+
+    let next_cursor = page1_numbers.last().unwrap() + 1;
+    let page2: serde_json::Value = reqwest::get(format!(
+        "http://{addr}/ledger/events?prefix=foo&page=next&page[cursor]={next_cursor}&page[size]=5"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let page2 = page2.as_array().unwrap();
+    let page2_numbers = page2
+        .iter()
+        .map(|e| e["number"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(page2_numbers, vec![10, 12, 14, 16, 18]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -429,4 +527,155 @@ mod utils {
         serde_json::to_value(&response_data)
             .expect("Failed test; the API response can't be serialized as JSON... this is a bug")
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_by_key_paginates_without_gaps_or_duplicates() {
+    use sov_test_utils::ledger_db::{
+        REPEATED_EVENTS_PER_TX, REPEATED_EVENT_COUNT, REPEATED_EVENT_KEY,
+    };
+
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::RepeatedEventKey)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    // Page boundaries must fall inside a transaction, so that a cursor has to
+    // resume mid-transaction rather than at the next transaction.
+    let page_size: u64 = 10;
+    assert_ne!(page_size % REPEATED_EVENTS_PER_TX, 0);
+
+    let mut seen = Vec::new();
+    let mut url = format!(
+        "http://{addr}/ledger/events/by-key?key={REPEATED_EVENT_KEY}\
+         &page=first&page[size]={page_size}"
+    );
+    // A cursor that fails to advance would otherwise loop forever.
+    let max_pages = REPEATED_EVENT_COUNT.div_ceil(page_size) + 1;
+    let mut reached_end = false;
+    for _ in 0..max_pages {
+        let response = reqwest::get(&url).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let page: serde_json::Value = response.json().await.unwrap();
+        for event in page["items"].as_array().unwrap() {
+            assert_eq!(event["key"].as_str(), Some(REPEATED_EVENT_KEY));
+            seen.push(event["number"].as_u64().unwrap());
+        }
+        match page["next_cursor"].as_str() {
+            Some(cursor) => {
+                url = format!(
+                    "http://{addr}/ledger/events/by-key?key={REPEATED_EVENT_KEY}\
+                     &page=next&page[cursor]={cursor}&page[size]={page_size}"
+                );
+            }
+            None => {
+                reached_end = true;
+                break;
+            }
+        }
+    }
+
+    assert!(
+        reached_end,
+        "next_cursor never became null within {max_pages} pages"
+    );
+    // The fixture is the only data in the ledger, so its events are numbered
+    // from zero: every event exactly once, in order.
+    assert_eq!(seen, (0..REPEATED_EVENT_COUNT).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_by_key_rejects_empty_key() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::RepeatedEventKey)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let response = reqwest::get(format!("http://{addr}/ledger/events/by-key?key="))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_by_key_rejects_malformed_cursor() {
+    use sov_test_utils::ledger_db::REPEATED_EVENT_KEY;
+
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::RepeatedEventKey)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events/by-key?key={REPEATED_EVENT_KEY}&page=next&page[cursor]=abc"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_by_key_rejects_cursor_issued_for_another_key() {
+    use sov_test_utils::ledger_db::REPEATED_EVENT_KEY;
+
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::RepeatedEventKey)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let first_page: serde_json::Value = reqwest::get(format!(
+        "http://{addr}/ledger/events/by-key?key={REPEATED_EVENT_KEY}&page=first&page[size]=1"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let cursor = first_page["next_cursor"].as_str().unwrap();
+
+    // Reusing it under another key would otherwise yield a silently empty page.
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events/by-key?key=Nope/Nope&page=next&page[cursor]={cursor}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_by_key_rejects_invalid_pagination() {
+    use sov_test_utils::ledger_db::REPEATED_EVENT_KEY;
+
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::RepeatedEventKey)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    // Malformed pagination is an error, not a silent fall-back to the default
+    // first page (which would make a client following `next_cursor` loop).
+    let response = reqwest::get(format!(
+        "http://{addr}/ledger/events/by-key?key={REPEATED_EVENT_KEY}\
+         &page=next&page[cursor]=0&page[size]=100000"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_by_key_unknown_key_is_empty() {
+    let ledger_service = LedgerTestService::new(LedgerTestServiceData::RepeatedEventKey)
+        .await
+        .unwrap();
+    let addr = ledger_service.axum_handle.listening().await.unwrap();
+
+    let page: serde_json::Value =
+        reqwest::get(format!("http://{addr}/ledger/events/by-key?key=Nope/Nope"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert!(page["items"].as_array().unwrap().is_empty());
+    assert!(page["next_cursor"].is_null());
 }

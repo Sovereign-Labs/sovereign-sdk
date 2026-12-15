@@ -11,9 +11,10 @@ use sov_mock_da::BlockProducingConfig;
 use sov_modules_api::configurable_spec::ConfigurableSpec;
 use sov_modules_api::execution_mode::Native;
 use sov_modules_api::{Amount, CryptoSpecExt, Spec, ZkVerifier, Zkvm};
-use sov_risc0_adapter::Risc0;
+use sov_risc0_adapter::{Risc0, Risc0CryptoSpec};
 use sov_rollup_interface::da::DaSpec;
-use sov_sp1_adapter::SP1;
+use sov_rollup_interface::zk::CryptoSpec;
+use sov_sp1_adapter::{SP1CryptoSpec, SP1};
 use sov_state::nomt::prover_storage::NomtProverStorage;
 use sov_state::DefaultStorageSpec;
 use sov_test_modules::access_pattern::AccessPatternGenesisConfig;
@@ -23,7 +24,9 @@ use sov_test_utils::runtime::sov_paymaster::{
 };
 use sov_test_utils::runtime::TestRunner;
 use sov_test_utils::storage::ForklessStorageManager;
-use sov_test_utils::{MockDaSpec, MockZkvm, TestPreferredSequencer, TestProver, TestUser};
+use sov_test_utils::{
+    MockDaSpec, MockZkvm, TestPreferredSequencer, TestProver, TestSequencer, TestUser,
+};
 
 pub const DEFAULT_BLOCK_TIME_MS: u64 = 150;
 pub const DEFAULT_BLOCK_PRODUCING_CONFIG: BlockProducingConfig = BlockProducingConfig::Periodic {
@@ -42,14 +45,34 @@ pub mod bench_runner;
 /// Benchmark transaction generator. Stores the transactions generated in benchmark files.
 pub mod bench_generator;
 
-/// [`ConfigurableSpec`] with [`MockDaSpec`] and a custom inner vm
-pub type BenchSpec<Vm> = ConfigurableSpec<MockDaSpec, Vm, MockZkvm, MultiAddressEvmSolana, Native>;
-/// [`ConfigurableSpec`] with [`MockDaSpec`] and a [`Risc0`] inner vm
-pub type BenchRisc0Spec = BenchSpec<Risc0>;
-/// [`ConfigurableSpec`] with [`MockDaSpec`] and a [`SP1`] inner vm
-pub type BenchSP1Spec = BenchSpec<SP1>;
+/// [`ConfigurableSpec`] with [`MockDaSpec`] and a [`Risc0`] inner vm using NOMT storage
+pub type BenchRisc0Spec = ConfigurableSpec<
+    MockDaSpec,
+    Risc0,
+    MockZkvm,
+    MultiAddressEvmSolana,
+    Native,
+    Risc0CryptoSpec,
+    NomtProverStorage<
+        DefaultStorageSpec<<Risc0CryptoSpec as CryptoSpec>::Hasher>,
+        <MockDaSpec as DaSpec>::SlotHash,
+    >,
+>;
+/// [`ConfigurableSpec`] with [`MockDaSpec`] and a [`SP1`] inner vm using NOMT storage
+pub type BenchSP1Spec = ConfigurableSpec<
+    MockDaSpec,
+    SP1,
+    MockZkvm,
+    MultiAddressEvmSolana,
+    Native,
+    SP1CryptoSpec,
+    NomtProverStorage<
+        DefaultStorageSpec<<SP1CryptoSpec as CryptoSpec>::Hasher>,
+        <MockDaSpec as DaSpec>::SlotHash,
+    >,
+>;
 
-/// [`ConfigurableSpec`] with [`MockDaSpec`] and a custom inner vm
+/// [`ConfigurableSpec`] with [`MockDaSpec`] and [`MockZkvm`] using NOMT storage
 pub type NomtBenchSpec = ConfigurableSpec<
     MockDaSpec,
     MockZkvm,
@@ -59,7 +82,7 @@ pub type NomtBenchSpec = ConfigurableSpec<
     <<MockZkvm as Zkvm>::Verifier as ZkVerifier>::CryptoSpec,
     NomtProverStorage<
         DefaultStorageSpec<
-            <<<MockZkvm as Zkvm>::Verifier as ZkVerifier>::CryptoSpec as sov_rollup_interface::zk::CryptoSpec>::Hasher,
+            <<<MockZkvm as Zkvm>::Verifier as ZkVerifier>::CryptoSpec as CryptoSpec>::Hasher,
         >,
         <MockDaSpec as DaSpec>::SlotHash,
     >,
@@ -81,6 +104,15 @@ pub struct Roles<S: Spec> {
     pub senders: Vec<TestUser<S>>,
 }
 
+/// Creates a user whose private key is derived from `seed`.
+fn seeded_user<S: Spec>(seed: u64, balance: Amount) -> TestUser<S> {
+    let mut key = [0x5e; 32];
+    key[..8].copy_from_slice(&seed.to_le_bytes());
+    let private_key = <S::CryptoSpec as CryptoSpec>::PrivateKey::try_from(key.to_vec())
+        .unwrap_or_else(|_| panic!("Any 32 bytes are a valid ed25519 private key"));
+    TestUser::new(private_key, balance)
+}
+
 /// Setups benchmarks and returns the genesis config along with benchmark roles
 pub fn setup<S, Vm>(
     num_senders: u64,
@@ -91,12 +123,36 @@ where
     Vm: Zkvm,
     <Vm::Verifier as ZkVerifier>::CryptoSpec: CryptoSpecExt,
 {
-    let mut genesis_config =
+    let generated =
         HighLevelZkGenesisConfig::generate_with_additional_accounts_and_code_commitments(
             (3 + num_senders) as usize,
-            inner_code_commitment,
+            inner_code_commitment.clone(),
             Default::default(),
         );
+    // Replace the randomly generated keys with seeded ones so that runs are reproducible.
+    let prover_sequencer = seeded_user::<S>(
+        0,
+        generated.initial_sequencer.user_info.available_gas_balance,
+    );
+    let accounts = generated
+        .additional_accounts()
+        .iter()
+        .enumerate()
+        .map(|(i, user)| seeded_user::<S>(i as u64 + 1, user.available_gas_balance))
+        .collect();
+    let mut genesis_config = HighLevelZkGenesisConfig::with_defaults(
+        TestProver {
+            user_info: prover_sequencer.clone(),
+            ..generated.initial_prover
+        },
+        TestSequencer {
+            user_info: prover_sequencer,
+            ..generated.initial_sequencer
+        },
+        accounts,
+        inner_code_commitment,
+        Default::default(),
+    );
 
     genesis_config.initial_sequencer.bond = genesis_config
         .initial_sequencer
@@ -204,13 +260,13 @@ where
 {
     let (genesis_config, roles) = setup::<S, Vm>(num_senders, inner_code_commitment);
 
-    (
-        TestRunner::<RT<S>, S, Sm>::new_with_genesis(
-            genesis_config.into_genesis_params(),
-            Default::default(),
-        ),
-        roles,
-    )
+    let mut runner = TestRunner::<RT<S>, S, Sm>::new_with_genesis(
+        genesis_config.into_genesis_params(),
+        Default::default(),
+    );
+    // Fixed block time so that runs are reproducible.
+    runner.config.freeze_time = Some(sov_rollup_interface::da::Time::from_secs(1_700_000_000));
+    (runner, roles)
 }
 
 /// Returns the risc0 host arguments for a rollup with mock da. This is the code that is zk-proven by the rollup

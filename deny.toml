@@ -1,6 +1,7 @@
 [licenses]
 version = 2
 allow = [
+  "0BSD",
   "Apache-2.0",
   "MIT",
   "MIT-0",
@@ -17,7 +18,7 @@ allow = [
   "Apache-2.0 WITH LLVM-exception",
   "LicenseRef-Sovereign-Permissionless-Commercial-License",
   "Zlib",
-  "BSL-1.0",                                                # Relevant discussion: <https://github.com/Sovereign-Labs/sovereign-sdk-wip/pull/985#issuecomment-2242712349>.
+  "BSL-1.0",                                                # Boost Software License 1.0 — NOT Business Source License (BUSL-1.1). Relevant discussion: <https://github.com/Sovereign-Labs/sovereign-sdk-wip/pull/985#issuecomment-2242712349>.
 ]
 
 [[licenses.clarify]]
@@ -27,14 +28,17 @@ name = "ring"
 expression = "OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
-[[licenses.clarify]]
-# Halo 2 is now MIT licensed, but the update hasn't been published on crates.io
-# Its resolved license is BOSL, which is effectively proprietary.
-name = "halo2"
-expression = "LicenseRef-Proprietary"
-license-files = [{ path = "COPYING", hash = 0x106164e0 }]
-
 # Sovereign SDK packages use a custom license
+
+[[licenses.clarify]]
+name = "sov-gas-tools"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
+name = "native-gas-microbenches"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
 
 [[licenses.clarify]]
 name = "sov-hyperlane-register-module"
@@ -68,6 +72,21 @@ license-files = []
 
 [[licenses.clarify]]
 name = "sov-rpc-eth-types"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
+name = "sov-chain-config"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
+name = "sov-chain-config-patcher"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
+name = "sov-chain-config-patcher-cli"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
@@ -112,6 +131,11 @@ expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
 [[licenses.clarify]]
+name = "sov-rollup-full-node-interface"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
 name = "sov-sequencer"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
@@ -127,12 +151,22 @@ expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
 [[licenses.clarify]]
+name = "sov-timelock"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
 name = "demo-stf"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
 [[licenses.clarify]]
 name = "demo-stf-declaration"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
+name = "sov-aggregated-proof"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
@@ -402,11 +436,6 @@ expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
 [[licenses.clarify]]
-name = "sov-modules-schemas"
-expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
-license-files = []
-
-[[licenses.clarify]]
 name = "sov-soak-testing"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
@@ -418,11 +447,6 @@ license-files = []
 
 [[licenses.clarify]]
 name = "switcheroo"
-expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
-license-files = []
-
-[[licenses.clarify]]
-name = "sov-hyperlane-integration"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
@@ -447,6 +471,11 @@ expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
 [[licenses.clarify]]
+name = "sov-migrations"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
+[[licenses.clarify]]
 name = "universal-wallet-fuzz"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
@@ -461,17 +490,16 @@ name = "sov-solana-offchain-auth"
 expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
 license-files = []
 
+[[licenses.clarify]]
+name = "sov-shutdown"
+expression = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-files = []
+
 [[licenses.exceptions]]
 allow = ["LGPL-3.0-or-later"]
 # Used by `risc0-circuit-recursion` in its build script: <https://github.com/risc0/risc0/blob/3177cdedda8fad56d7acd71fe2439e8dd0d93413/risc0/circuit/recursion/build.rs>.
 name = "downloader"
 version = "0.2.8"
-
-[[licenses.exceptions]]
-# Halo 2 is now MIT licensed, but the update hasn't been published on crates.io
-allow = ["LicenseRef-Proprietary"]
-name = "halo2"
-version = "0.1.0-beta.2"
 
 [[licenses.exceptions]]
 # Used by risc0 and we use it as a library and **not as a derivative work**.

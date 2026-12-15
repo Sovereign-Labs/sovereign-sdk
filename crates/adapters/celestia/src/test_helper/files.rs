@@ -494,11 +494,7 @@ pub mod with_parity_boundary_followed_by_namespace {
                 let block_header = submit_blobs(client, blobs).await?;
                 let rollup_batch_rows = client
                     .share()
-                    .get_namespace_data(
-                        block_header.height(),
-                        APP_VERSION,
-                        ROLLUP_PARAMS.rollup_batch_namespace,
-                    )
+                    .get_namespace_data(block_header.height(), ROLLUP_PARAMS.rollup_batch_namespace)
                     .await?;
 
                 if !has_parity_boundary_followed_by_namespace(
@@ -710,8 +706,7 @@ pub mod with_mixed_v0_and_v1_blobs {
         // First blob: V0
         let mut data = vec![0u8; MEDIUM_BATCH_BYTES];
         rng.fill_bytes(&mut data);
-        let blob =
-            celestia_types::Blob::new(ROLLUP_BATCH_NAMESPACE, data, None, APP_VERSION).unwrap();
+        let blob = celestia_types::Blob::new(ROLLUP_BATCH_NAMESPACE, data, None).unwrap();
 
         blobs.push(blob);
 
@@ -725,8 +720,7 @@ pub mod with_mixed_v0_and_v1_blobs {
         for size in [SMALL_BATCH_BYTES, MEDIUM_BATCH_BYTES] {
             let mut data = vec![0u8; size];
             rng.fill_bytes(&mut data);
-            let blob =
-                celestia_types::Blob::new(ROLLUP_BATCH_NAMESPACE, data, None, APP_VERSION).unwrap();
+            let blob = celestia_types::Blob::new(ROLLUP_BATCH_NAMESPACE, data, None).unwrap();
             blobs.push(blob);
         }
 
@@ -837,7 +831,6 @@ pub mod with_mixed_v0_and_v1_multi_v1_parity_boundary {
                                     ROLLUP_BATCH_NAMESPACE,
                                     payload_v0_a,
                                     None,
-                                    APP_VERSION,
                                 )?);
 
                                 let mut payload_v1_a =
@@ -856,7 +849,6 @@ pub mod with_mixed_v0_and_v1_multi_v1_parity_boundary {
                                     ROLLUP_BATCH_NAMESPACE,
                                     payload_v0_b,
                                     None,
-                                    APP_VERSION,
                                 )?);
 
                                 let mut payload_v1_b =
@@ -882,7 +874,6 @@ pub mod with_mixed_v0_and_v1_multi_v1_parity_boundary {
                                     .share()
                                     .get_namespace_data(
                                         block_header.height(),
-                                        APP_VERSION,
                                         ROLLUP_PARAMS.rollup_batch_namespace,
                                     )
                                     .await?;
@@ -1025,6 +1016,94 @@ pub mod from_mocha_multi_candidate_rows_10261831 {
     }
 }
 
+#[allow(dead_code)]
+pub mod from_mainnet_real_rollup_average {
+    use super::*;
+    pub const DATA_PATH: &str = "test_data/block_mainnet_real_rollup_average";
+    const HEIGHT: u64 = 11_384_661;
+    pub const ROLLUP_PARAMS: RollupParams = RollupParams {
+        rollup_batch_namespace: Namespace::const_v0(*b"bltbatch-t"),
+        // Does not matter here
+        rollup_proof_namespace: Namespace::const_v0(*b"bltbatch-z"),
+    };
+
+    pub fn filtered_block() -> FilteredCelestiaBlock {
+        let path = make_test_path(DATA_PATH);
+        filtered_block_from_path(
+            ROLLUP_PARAMS.rollup_batch_namespace,
+            ROLLUP_PARAMS.rollup_proof_namespace,
+            &path,
+        )
+        .unwrap()
+    }
+
+    pub fn test_case() -> (FilteredCelestiaBlock, RollupParams, Vec<CelestiaAddress>) {
+        (filtered_block(), ROLLUP_PARAMS, read_signers(DATA_PATH))
+    }
+
+    pub async fn update_test_data(client: &celestia_client::Client) {
+        let path = make_test_path(DATA_PATH);
+
+        let signers =
+            serde_json::json!({"signers": vec!["celestia1zwpvejau8kzhttlc39wmfggyf8n3eaxlpvd86u"]});
+        write_to_file(&path.join(SIGNERS_JSON), &signers).unwrap();
+
+        let block_header = client.header().get_by_height(HEIGHT).await.unwrap();
+        save_blobs(
+            client,
+            &path,
+            &block_header,
+            ROLLUP_PARAMS.rollup_batch_namespace,
+            ROLLUP_PARAMS.rollup_proof_namespace,
+        )
+        .await;
+    }
+}
+
+#[allow(dead_code)]
+pub mod from_mainnet_real_rollup_p99 {
+    use super::*;
+    pub const DATA_PATH: &str = "test_data/block_mainnet_real_rollup_p99";
+    const HEIGHT: u64 = 11_385_636;
+    pub const ROLLUP_PARAMS: RollupParams = RollupParams {
+        rollup_batch_namespace: Namespace::const_v0(*b"bltbatch-t"),
+        // Does not matter here
+        rollup_proof_namespace: Namespace::const_v0(*b"bltbatch-z"),
+    };
+
+    pub fn filtered_block() -> FilteredCelestiaBlock {
+        let path = make_test_path(DATA_PATH);
+        filtered_block_from_path(
+            ROLLUP_PARAMS.rollup_batch_namespace,
+            ROLLUP_PARAMS.rollup_proof_namespace,
+            &path,
+        )
+        .unwrap()
+    }
+
+    pub fn test_case() -> (FilteredCelestiaBlock, RollupParams, Vec<CelestiaAddress>) {
+        (filtered_block(), ROLLUP_PARAMS, read_signers(DATA_PATH))
+    }
+
+    pub async fn update_test_data(client: &celestia_client::Client) {
+        let path = make_test_path(DATA_PATH);
+
+        let signers =
+            serde_json::json!({"signers": vec!["celestia1zwpvejau8kzhttlc39wmfggyf8n3eaxlpvd86u"]});
+        write_to_file(&path.join(SIGNERS_JSON), &signers).unwrap();
+
+        let block_header = client.header().get_by_height(HEIGHT).await.unwrap();
+        save_blobs(
+            client,
+            &path,
+            &block_header,
+            ROLLUP_PARAMS.rollup_batch_namespace,
+            ROLLUP_PARAMS.rollup_proof_namespace,
+        )
+        .await;
+    }
+}
+
 fn generate_payload_with_batches(batches: usize, batch_size: usize) -> PayloadData {
     // Not random, but not the same bytes
     let mut rng = rand::rngs::SmallRng::from_seed([1; 32]);
@@ -1149,17 +1228,44 @@ async fn save_blobs(
 
     let rollup_batch_rows = client
         .share()
-        .get_namespace_data(block_header.height(), APP_VERSION, batch_namespace)
+        .get_namespace_data(block_header.height(), batch_namespace)
         .await
         .unwrap();
     write_to_file(&path.join(ROLLUP_BATCH_ROWS_JSON), &rollup_batch_rows).unwrap();
 
     let rollup_proof_rows = client
         .share()
-        .get_namespace_data(block_header.height(), APP_VERSION, proof_namespace)
+        .get_namespace_data(block_header.height(), proof_namespace)
         .await
         .unwrap();
     write_to_file(&path.join(ROLLUP_PROOF_ROWS_JSON), &rollup_proof_rows).unwrap();
+}
+
+/// Submit a single batch blob whose payload is already in final on-DA form (`da_bytes` — the
+/// rollup payload verbatim, or a compression envelope) and save the resulting block as a fixture
+/// at `path`, creating the directory if needed. Used by the compression-benchmark fixture
+/// generator.
+pub(crate) async fn save_single_batch_fixture(
+    path: &Path,
+    client: &celestia_client::Client,
+    signer: &CelestiaAddress,
+    da_bytes: Vec<u8>,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let blob = blob_from_data(ROLLUP_BATCH_NAMESPACE, da_bytes, signer)?;
+    let signers = serde_json::json!({ "signers": vec![signer.to_string()] });
+    write_to_file(&path.join(SIGNERS_JSON), &signers)?;
+
+    let block_header = submit_blobs(client, vec![blob]).await?;
+    save_blobs(
+        client,
+        path,
+        &block_header,
+        ROLLUP_BATCH_NAMESPACE,
+        ROLLUP_PROOF_NAMESPACE,
+    )
+    .await;
+    Ok(())
 }
 
 pub(crate) async fn submit_blobs(

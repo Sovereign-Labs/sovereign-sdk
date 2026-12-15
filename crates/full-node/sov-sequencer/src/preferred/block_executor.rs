@@ -2,32 +2,33 @@ use std::collections::{BTreeMap, VecDeque};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::preferred::cache_warm_up_executor::FullyBakedTxWithMaybeChangeSet;
 use anyhow::Context;
 use axum::http::StatusCode;
 use borsh::BorshDeserialize;
 use sov_blob_storage::PreferredProofData;
+use sov_modules_api::capabilities::prune_sequencing_data;
 use sov_modules_api::capabilities::{
-    get_maybe_timestamp_from_sequencing_data, BlobSelector, BlobSelectorOutput, ChainState,
-    FatalError, RollupHeight, TransactionAuthenticator,
+    get_timestamp_from_sequencing_data, BlobSelector, BlobSelectorOutput, ChainState, FatalError,
+    RollupHeight, TransactionAuthenticator,
 };
 use sov_modules_api::macros::config_value;
 use sov_modules_api::{
     call_message_repr, BlobDataWithId, ChangeSet, DaSpec, ExecutionContext, FullyBakedTx, Gas,
     GasSpec, HexString, KernelStateAccessor, NoOpControlFlow, RejectReason, Runtime,
     RuntimeEventProcessor, RuntimeEventResponse, SelectedBlob, Spec, StateCheckpoint,
-    StateUpdateInfo, TransactionReceipt, TxChangeSet, TxHash, VersionReader, VisibleSlotNumber,
+    TransactionReceipt, TxChangeSet, TxHash, VersionReader, VisibleSlotNumber,
 };
 use sov_modules_api::{CryptoSpec, HDTimestamp};
 use sov_modules_stf_blueprint::{BatchReceipt, StfBlueprint};
 use sov_rest_utils::{json_obj, ErrorObject};
-use sov_state::pinned_cache::PinnedCache;
+use sov_rollup_full_node_interface::StateUpdateInfo;
+use sov_shutdown::PrimaryShutdownController;
 use sov_state::sequencer_state::SequencerStateChanges;
 use sov_state::{StateRoot, Storage};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Sender};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::trace;
 use uuid::Uuid;
@@ -134,8 +135,7 @@ pub struct StartBlockData<S: Spec> {
 pub struct RollupBlockExecutorConfig<S: Spec> {
     pub da_address: <S::Da as DaSpec>::Address,
     pub shutdown_notifier: Sender<()>,
-    pub shutdown_receiver: watch::Receiver<()>,
-    pub shutdown_sender: watch::Sender<()>,
+    pub primary_shutdown: PrimaryShutdownController,
     pub state_root_request_sender: Sender<StateRootComputeRequest<S>>,
     pub forced_tx_batch_notifier: broadcast::Sender<ForcedTxBatchNotification>,
 }
@@ -149,8 +149,7 @@ where
 {
     pub checkpoint: StateCheckpoint<S>,
     seq_config: SequencerConfig<S::Address, PreferredSequencerConfig<S::Address>>,
-    shutdown_receiver: watch::Receiver<()>,
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
 
     rollup_block_task_state: Option<BackgroundTaskState<S>>,
     next_event_number: u64,
@@ -192,7 +191,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         rollup_exec_config: RollupBlockExecutorConfig<S>,
         seq_config: SequencerConfig<S::Address, PreferredSequencerConfig<S::Address>>,
         uncommitted_changes: SequencerStateChanges<Hasher<S>>,
-        pinned_cache: Option<PinnedCache>,
     ) -> RollupBlockExecutor<S, Rt> {
         Self::new_helper(
             info,
@@ -200,7 +198,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             rollup_exec_config,
             seq_config,
             uncommitted_changes,
-            pinned_cache,
         )
     }
 
@@ -210,7 +207,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         rollup_exec_config: RollupBlockExecutorConfig<S>,
         seq_config: SequencerConfig<S::Address, PreferredSequencerConfig<S::Address>>,
         uncommitted_changes: SequencerStateChanges<Hasher<S>>,
-        pinned_cache: Option<PinnedCache>,
     ) -> RollupBlockExecutor<S, Rt> {
         Self::new_helper(
             info,
@@ -218,7 +214,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             rollup_exec_config,
             seq_config,
             uncommitted_changes,
-            pinned_cache,
         )
     }
 
@@ -228,17 +223,15 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         rollup_exec_config: RollupBlockExecutorConfig<S>,
         seq_config: SequencerConfig<S::Address, PreferredSequencerConfig<S::Address>>,
         uncommitted_changes: SequencerStateChanges<Hasher<S>>,
-        pinned_cache: Option<PinnedCache>,
     ) -> Self {
         let mut rt = Rt::default();
-        let checkpoint = StateCheckpoint::new(info.storage.clone(), &rt.kernel(), pinned_cache);
+        let checkpoint = StateCheckpoint::new(info.storage.clone(), &rt.kernel());
 
         let RollupBlockExecutorConfig {
             da_address,
             shutdown_notifier,
             state_root_request_sender,
-            shutdown_receiver,
-            shutdown_sender,
+            primary_shutdown,
             forced_tx_batch_notifier,
         } = rollup_exec_config;
 
@@ -254,8 +247,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             state_roots: Default::default(),
             state_root_responses: Default::default(),
             id: Uuid::now_v7(),
-            shutdown_receiver,
-            shutdown_sender,
+            primary_shutdown,
             startup_transaction_cache_writer: tx_cache_writer,
             uncommitted_changes,
             forced_tx_batch_notifier,
@@ -267,9 +259,18 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         self.rollup_block_task_state.is_some()
     }
 
+    /// The number the next event emitted by this executor will be given, i.e. one past the last
+    /// event reflected in [`Self::checkpoint`].
+    ///
+    /// Publish this alongside any checkpoint handed to the API so that readers can pair a state
+    /// snapshot with the event stream.
+    pub(crate) fn next_event_number(&self) -> u64 {
+        self.next_event_number
+    }
+
     #[tracing::instrument(skip_all, level = "trace")]
     pub async fn replace_state(&mut self, other: Self) {
-        if self.shutdown_receiver.has_changed().unwrap_or(true) {
+        if self.primary_shutdown.is_triggered() {
             tracing::info!("The sequencer is shutting down. Exiting replace_state");
             return;
         }
@@ -285,6 +286,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         self.next_event_number = other.next_event_number;
         self.next_tx_number = other.next_tx_number;
         self.uncommitted_changes = other.uncommitted_changes;
+        self.id = other.id;
 
         // Update our list of state roots from the other executor.
         self.state_roots = other.state_roots;
@@ -297,18 +299,21 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
     #[tracing::instrument(skip_all, level = "trace")]
     pub async fn apply_tx_to_in_progress_batch(
         &mut self,
-        baked_tx: FullyBakedTxWithMaybeChangeSet,
+        baked_tx: FullyBakedTx,
     ) -> Result<(AcceptedTxWithBudgetInfo<S, Rt>, TxChangeSet), RollupBlockExecutorErrorWithBudget<S>>
     {
-        // Extract the timestamp from the sequencing data. We do this even though we could pass the timestamp directly from the place where it is generated
-        // for symmetry with the replicas. Replicas have to extract the timestamp from the sequencing data, but they can only do so if the runtime is using the standard
-        // sequencing data handler. Doing it the same way here ensures that the replica and the master agree on the timestamp in all cases.
-        let timestamp = get_maybe_timestamp_from_sequencing_data::<S, Rt>(&baked_tx.tx, true);
         let result = self.apply_tx_to_in_progress_batch_inner(baked_tx).await;
 
         match result {
-            Ok((receipt, remaining_slot_gas, execution_time_micros, tx_changes)) => {
-                let accepted_tx = self.process_tx_receipt(&receipt, timestamp);
+            Ok((receipt, tx, remaining_slot_gas, execution_time_micros, tx_changes)) => {
+                // Extract the HDTimestamp from the finalized (pruned) tx body, rather than from
+                // the pre-pruning bytes or the locally generated value, so the preferred
+                // sequencer and replicas derive confirmation metadata from the same published
+                // transaction bytes. If pruning removed the timestamp, the confirmation must
+                // not report one either, since nodes deriving it from the stored body cannot
+                // reproduce it.
+                let timestamp = get_timestamp_from_sequencing_data(&tx, true);
+                let accepted_tx = self.process_tx_receipt(receipt, tx, timestamp);
                 if let Some(writer) = self.startup_transaction_cache_writer.as_mut() {
                     writer.insert(accepted_tx.clone()).await;
                 }
@@ -327,16 +332,22 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
 
     async fn apply_tx_to_in_progress_batch_inner(
         &mut self,
-        baked_tx: FullyBakedTxWithMaybeChangeSet,
+        baked_tx: FullyBakedTx,
     ) -> Result<
-        (TransactionReceipt<S>, <S as Spec>::Gas, u64, TxChangeSet),
+        (
+            TransactionReceipt<S>,
+            FullyBakedTx,
+            <S as Spec>::Gas,
+            u64,
+            TxChangeSet,
+        ),
         RollupBlockExecutorErrorWithBudget<S>,
     > {
         let Some(task_state) = self.rollup_block_task_state.as_mut() else {
             panic!("Accepting a transaction, yet there's no in-progress batch. This is a bug in the sequencer, please report it.");
         };
 
-        let call = Rt::Auth::decode_serialized_tx(&baked_tx.tx).map_err(|e| {
+        let call = Rt::Auth::decode_serialized_tx(&baked_tx).map_err(|e| {
             RollupBlockExecutorErrorWithBudget {
                 execution_time_micros: 0,
                 gas_used: <S as Spec>::Gas::zero(),
@@ -355,7 +366,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
 
         let Some(result) = task_state.result_receiver.recv().await else {
             tracing::error!("The rollup block executor task failed unexpectedly. Gracefully shutting down the sequencer.");
-            let _ = self.shutdown_sender.send(()); // We don't care if this fails, because that would mean the sequencer is already shutting down - which is exactly what we want.
+            self.primary_shutdown.shutdown(); // We don't care if this was already triggered, because that would mean the sequencer is already shutting down - which is exactly what we want.
             return Err(RollupBlockExecutorErrorWithBudget {
                 execution_time_micros: 0,
                 gas_used: <S as Spec>::Gas::zero(),
@@ -370,9 +381,10 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         } = result;
 
         let ExecutedTxResponse {
-            receipt,
+            mut receipt,
             tx_changes,
             remaining_slot_gas,
+            sequencing_scratchpad,
         } = inner_result.map_err(|reason| RollupBlockExecutorErrorWithBudget {
             execution_time_micros,
             gas_used,
@@ -390,10 +402,17 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             });
         }
 
+        let mut tx = receipt
+            .body_to_save
+            .take()
+            .expect("Transaction receipts contain bodies when using sov-modules-stf-blueprint");
+        Self::finalize_tx_sequencing_data(&mut tx, sequencing_scratchpad);
+
         self.checkpoint.apply_tx_changes(tx_changes.clone());
 
         Ok((
             receipt,
+            tx,
             remaining_slot_gas,
             execution_time_micros,
             tx_changes,
@@ -417,7 +436,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         )
         .await;
 
-        if self.shutdown_receiver.has_changed().unwrap_or(true) {
+        if self.primary_shutdown.is_triggered() {
             tracing::info!("The sequencer is shutting down. Exiting replay_batch");
             return Ok(());
         }
@@ -497,8 +516,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             "Re-applying state changes for the soft-confirmed transaction"
         );
 
-        let tx = FullyBakedTxWithMaybeChangeSet::new(tx);
-
         match self.apply_tx_to_in_progress_batch(tx).await {
             Ok((output, _tx_changes)) => {
                 if tx_hash != output.accepted_tx.tx_hash {
@@ -507,7 +524,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
                         executor_output_hash = %output.accepted_tx.tx_hash,
                         "The executor returned a different tx hash than expected"
                     );
-                    exit_rollup(&self.shutdown_sender).await;
+                    exit_rollup(&self.primary_shutdown).await;
                     unreachable!()
                 }
                 output.execution_time_micros
@@ -519,30 +536,10 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
                     "Transaction was soft-confirmed but failed to be re-applied; this is a bug, please report it",
                 );
 
-                exit_rollup(&self.shutdown_sender).await;
+                exit_rollup(&self.primary_shutdown).await;
                 unreachable!()
             }
         }
-    }
-
-    pub async fn start_rollup_block_with_provided_state_roots(
-        &mut self,
-        start_block_data: StartBlockData<S>,
-        checkpoint: StateCheckpoint<S>,
-        state_roots: BTreeMap<RollupHeight, <S::Storage as Storage>::Root>,
-    ) {
-        self.checkpoint = checkpoint;
-
-        assert!(
-            self.rollup_block_task_state.is_none(),
-            "Starting a rollup block, but there's already one in progress {:?}. This is a bug, please report it.",
-            self.rollup_block_task_state
-        );
-
-        self.state_roots = state_roots;
-        self.update_kernel_with_user_state_root();
-        self.spawn_exec_task(start_block_data, ExecutionContext::SequencerWarmUp)
-            .await;
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
@@ -600,7 +597,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             let ctx = RollupBlockTaskContext {
                 checkpoint: self
                     .checkpoint
-                    .clone_with_empty_witness_dropping_temp_cache_but_taking_pinned_cache(), // Pass the pinned cache through to the actual executor
+                    .clone_with_empty_witness_dropping_temp_cache(),
                 tx_receiver,
                 setup_sender,
                 old_visible_slot_number,
@@ -643,12 +640,18 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
 
     fn process_tx_receipt(
         &mut self,
-        tx_receipt: &TransactionReceipt<S>,
+        tx_receipt: TransactionReceipt<S>,
+        tx: FullyBakedTx,
         timestamp: Option<HDTimestamp>,
     ) -> AcceptedTx<Confirmation<S, Rt>> {
+        let TransactionReceipt {
+            tx_hash,
+            body_to_save: _,
+            events,
+            receipt,
+        } = tx_receipt;
         let tx_number = self.next_tx_number;
-        let events = tx_receipt
-            .events
+        let events = events
             .iter()
             .zip(self.next_event_number..)
             .map(|(event, number)| {
@@ -662,17 +665,32 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         self.next_event_number += events.len() as u64;
         self.next_tx_number += 1;
         AcceptedTx {
-            tx: tx_receipt
-                .body_to_save
-                .clone()
-                .expect("Transaction receipts contain bodies when using sov-modules-stf-blueprint"),
-            tx_hash: tx_receipt.tx_hash,
+            tx,
+            tx_hash,
+            credential_id: None,
             confirmation: Confirmation {
                 events,
-                receipt: tx_receipt.receipt.clone().into(),
+                receipt: receipt.into(),
                 tx_number,
                 timestamp_nanos: timestamp,
             },
+        }
+    }
+
+    fn finalize_tx_sequencing_data(
+        tx: &mut FullyBakedTx,
+        scratchpad: sov_modules_api::SequencingScratchpadContents,
+    ) {
+        // data is `Bytes` so cloning is cheap
+        let Some(data) = tx.sequencing_data.clone() else {
+            return;
+        };
+
+        match prune_sequencing_data::<Rt::SequencingData>(data, scratchpad) {
+            Ok(finalized) => tx.sequencing_data = finalized,
+            Err(error) => {
+                tracing::warn!(%error, "Failed to prune sequencing data; keeping original data");
+            }
         }
     }
 
@@ -757,17 +775,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         }
     }
 
-    pub async fn shutdown(&mut self) -> Option<BlockExecutionOutput<S>> {
-        let task_state = self.rollup_block_task_state.take();
-        match task_state {
-            Some(task) => {
-                let ret = task.shutdown().await.expect("Transaction acceptor task failed unexpectedly! This is a bug, please report it.");
-                Some(ret)
-            }
-            None => None,
-        }
-    }
-
     #[tracing::instrument(skip_all, level = "trace")]
     #[must_use]
     /// Closes the current batch and returns confirmations for all of the non-preferred txs included in the batch.
@@ -775,7 +782,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
         trace!("Ending rollup block");
 
         let rollup_height = self.checkpoint.rollup_height_to_access();
-        let (batch_receipts, mut new_checkpoint) = self
+        let (batch_receipts, new_checkpoint) = self
             .rollup_block_task_state
             .take()
             .expect("No in-progress rollup block, nothing to do. This is a bug, please report it")
@@ -790,8 +797,11 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             if batch_receipt.inner.da_address == self.da_address {
                 continue;
             }
-            for tx_receipt in batch_receipt.tx_receipts {
-                let accepted_tx = self.process_tx_receipt(&tx_receipt, None);
+            for mut tx_receipt in batch_receipt.tx_receipts {
+                let tx = tx_receipt.body_to_save.take().expect(
+                    "Transaction receipts contain bodies when using sov-modules-stf-blueprint",
+                );
+                let accepted_tx = self.process_tx_receipt(tx_receipt, tx, None);
                 forced_txs.push(accepted_tx);
             }
         }
@@ -807,13 +817,12 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             "Sending state root computation request to background task");
         let (response_channel, response_receiver) = oneshot::channel();
         self.state_root_responses.push_back(response_receiver);
-        // TODO: Combine these methods into one
-        let pinned_cache = new_checkpoint.take_pinned_cache();
         let changes = Arc::new(new_checkpoint.to_raw_state_changes());
 
         if self
             .state_root_request_sender
             .send(StateRootComputeRequest {
+                executor_id: self.id,
                 raw_state_changes: changes.clone(),
                 uncommitted_changes: self.uncommitted_changes.clone(),
                 storage: self.checkpoint.storage().clone(),
@@ -833,7 +842,6 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
             self.checkpoint.storage().clone(),
             &Rt::default().kernel(),
             Box::new(self.uncommitted_changes.clone()),
-            pinned_cache,
         );
 
         trace!(%rollup_height, "Successfully ended rollup block");
@@ -844,7 +852,7 @@ impl<S: Spec, Rt: Runtime<S>> RollupBlockExecutor<S, Rt> {
 #[derive(Debug)]
 struct BackgroundTaskState<S: Spec> {
     handle: JoinHandle<BlockExecutionOutput<S>>,
-    tx_sender: mpsc::Sender<FullyBakedTxWithMaybeChangeSet>,
+    tx_sender: mpsc::Sender<FullyBakedTx>,
     result_receiver: mpsc::Receiver<AsyncBatchResult<S>>,
 }
 
@@ -864,7 +872,7 @@ struct RollupBlockTaskContext<S: Spec> {
     visible_increase: VisibleSlotNumberIncrease,
     // Channels
     // --------
-    tx_receiver: mpsc::Receiver<FullyBakedTxWithMaybeChangeSet>,
+    tx_receiver: mpsc::Receiver<FullyBakedTx>,
     setup_sender: oneshot::Sender<ChangeSet>,
     result_sender: mpsc::Sender<AsyncBatchResult<S>>,
     shutdown_notifier: mpsc::Sender<()>,
@@ -907,9 +915,6 @@ where
 
     let _span = match executor_context {
         ExecutionContext::Sequencer => tracing::trace_span!(ExecutionContext::SEQUENCER),
-        ExecutionContext::SequencerWarmUp => {
-            tracing::trace_span!(ExecutionContext::SEQUENCER_WARM_UP)
-        }
         ExecutionContext::Node => tracing::trace_span!(ExecutionContext::NODE),
     }
     .entered();
@@ -933,10 +938,11 @@ where
         .base_fee_per_gas(&mut accessor)
         .unwrap_or(S::initial_base_fee_per_gas());
     // Note that we need to escrow gas for each batch and proof. The escrow amount is `max_tx_check_costs` in each case.
-    let needed_gas_escrow = S::max_tx_check_costs()
+    let standard_gas_escrow = S::max_tx_check_costs()
         .checked_value(next_gas_price)
         .expect("Gas price overflow! This is a bug, please report it.");
-    kernel.escrow_funds_for_preferred_sequencer(needed_gas_escrow, &mut accessor).expect("Failed to escrow funds for the preferred sequencer. The sequencer is too low on funds, which could cause soft confirmations to be invalidated. Increase your bond and restart the sequencer.");
+    let needed_gas_escrow_for_preferred_sequencer = standard_gas_escrow;
+    kernel.escrow_funds_for_preferred_sequencer(needed_gas_escrow_for_preferred_sequencer, &mut accessor).expect("Failed to escrow funds for the preferred sequencer. The sequencer is too low on funds, which could cause soft confirmations to be invalidated. Increase your bond and restart the sequencer.");
 
     let blob_selector_output = {
         let preferred_blob = SelectedBlob {
@@ -949,7 +955,7 @@ where
                 sequencer_rollup_address,
                 is_responsible_for_gating_admins,
             )),
-            reserved_gas_tokens: Some(needed_gas_escrow),
+            reserved_gas_tokens: Some(needed_gas_escrow_for_preferred_sequencer),
             sender: sequencer_da_address,
         };
 
@@ -959,18 +965,12 @@ where
                     .as_true()
                     .next()
                     .range_inclusive(next_visible_slot_number.as_true()),
+                &next_gas_price,
                 &mut accessor,
                 NoOpControlFlow,
             )
             .into_iter()
-            .map(|mut b| {
-                // Batches from unregistered sequencers don't reserve any gas
-                // tokens.
-                if b.reserved_gas_tokens.is_some() {
-                    b.reserved_gas_tokens = Some(needed_gas_escrow);
-                }
-                b.map_batch(MaybeAsyncBatch::<S>::new_sync)
-            })
+            .map(|b| b.map_batch(MaybeAsyncBatch::<S>::new_sync))
             .collect::<Vec<_>>();
 
         tracing::debug!(count = %non_preferred_blobs.len(), "Extracted non-preferred blobs");
@@ -978,7 +978,7 @@ where
         let selected_blobs = proofs_to_replay
             .into_iter()
             .map(|p| {
-                kernel.escrow_funds_for_preferred_sequencer(needed_gas_escrow, &mut accessor).expect("Failed to escrow funds for the preferred sequencer. The sequencer is too low on funds, which could cause soft confirmations to be invalidated. Increase your bond and restart the sequencer.");
+                kernel.escrow_funds_for_preferred_sequencer(needed_gas_escrow_for_preferred_sequencer, &mut accessor).expect("Failed to escrow funds for the preferred sequencer. The sequencer is too low on funds, which could cause soft confirmations to be invalidated. Increase your bond and restart the sequencer.");
                 let proof_with_sequence_number = PreferredProofData::try_from_slice(&p.data.0).expect("Failed to deserialize trusted proof data within the sequencer. This is a bug, please report it.");
                 SelectedBlob {
                 blob_data: BlobDataWithId::Proof {
@@ -986,7 +986,7 @@ where
                     id: [0u8; 32], // Following the preferred batch logic, we use the zero hash for proofs whose blob ID is unknown because they haven't been published yet
                     sequencer_address: sequencer_rollup_address,
                 },
-                reserved_gas_tokens: Some(needed_gas_escrow),
+                reserved_gas_tokens: Some(needed_gas_escrow_for_preferred_sequencer),
                 sender: sequencer_da_address,
             }})
             .chain(std::iter::once(preferred_blob))

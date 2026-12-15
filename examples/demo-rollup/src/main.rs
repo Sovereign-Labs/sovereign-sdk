@@ -5,23 +5,21 @@ use anyhow::Context as _;
 use clap::Parser;
 use demo_stf::genesis_config::GenesisPaths;
 use demo_stf::MultiAddressEvmSolana;
-use sov_celestia_adapter::CelestiaService;
-use sov_demo_rollup::ExternalMockNomtDemoRollup;
-use sov_demo_rollup::{
-    celestia_nomt_risc0_host_args, celestia_risc0_host_args, mock_da_nomt_risc0_host_args,
-    mock_da_risc0_host_args, CelestiaDemoRollup, CelestiaNomtDemoRollup, ExternalMockDemoRollup,
-    MockDemoRollup, MockNomtDemoRollup,
+use sov_db::config::{
+    RocksDbKind, RocksdbCfCustomization, RocksdbOptionsCustomization, RollupDbConfig,
+    RollupDbConfigWithCustomizations, VersionedColumnFamilyKind,
 };
-use sov_mock_da::storable::rpc::StorableMockDaClient;
-use sov_mock_da::storable::StorableMockDaService;
+use sov_demo_rollup::{override_code_commitments_in_chain_state, SupportedZkVm};
 use sov_modules_api::capabilities::RollupHeight;
 use sov_modules_api::execution_mode::Native;
 use sov_modules_rollup_blueprint::logging::initialize_logging;
 use sov_modules_rollup_blueprint::{FullNodeBlueprint, Rollup};
-use sov_risc0_adapter::Risc0;
-use sov_stf_runner::processes::{RollupProverConfig, RollupProverConfigDiscriminants};
+use sov_stf_runner::processes::RollupProverConfig;
 use sov_stf_runner::{from_toml_path, RollupConfig};
 use tracing::debug;
+
+#[cfg(not(any(feature = "mock_da", feature = "celestia_da")))]
+compile_error!("enable at least one DA feature: `mock_da` or `celestia_da`");
 
 /// Main demo runner. Initializes a DA chain, and starts a demo-rollup using the provided.
 /// If you're trying to sign or submit transactions to the rollup, the `sov-cli` binary
@@ -29,25 +27,40 @@ use tracing::debug;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// The data layer type.
-    #[arg(long, default_value = "mock")]
+    /// The data layer type. Defaults to `mock` whenever `mock_da` is compiled in
+    /// (so `--all-features` picks mock DA), and to `celestia` for a celestia-only build.
+    #[cfg_attr(feature = "mock_da", arg(long, default_value = "mock"))]
+    #[cfg_attr(
+        all(feature = "celestia_da", not(feature = "mock_da")),
+        arg(long, default_value = "celestia")
+    )]
     da_layer: SupportedDaLayer,
 
-    /// The storage implementation
-    #[arg(long, default_value = "nomt")]
-    storage: SupportedStorage,
+    /// The zk VM to use.
+    #[arg(long, default_value = "mock")]
+    zk_vm: SupportedZkVm,
 
     /// The path to the rollup config.
-    #[arg(long, default_value = "configs/mock_rollup_config.toml")]
+    #[cfg_attr(
+        feature = "mock_da",
+        arg(long, default_value = "configs/mock_rollup_config.toml")
+    )]
+    #[cfg_attr(
+        all(feature = "celestia_da", not(feature = "mock_da")),
+        arg(long, default_value = "configs/celestia_rollup_config.toml")
+    )]
     rollup_config_path: String,
 
     /// The path to the genesis configs.
-    #[arg(long, default_value = "../test-data/genesis/demo/mock")]
+    #[cfg_attr(
+        feature = "mock_da",
+        arg(long, default_value = "../test-data/genesis/demo/mock")
+    )]
+    #[cfg_attr(
+        all(feature = "celestia_da", not(feature = "mock_da")),
+        arg(long, default_value = "../test-data/genesis/demo/celestia")
+    )]
     genesis_config_dir: PathBuf,
-
-    /// Listen address for Prometheus exporter.
-    #[arg(long, default_value = "127.0.0.1:9845")]
-    prometheus_exporter_bind: String,
 
     /// Stops the rollup at a given height.
     #[arg(long, default_value = None)]
@@ -56,6 +69,17 @@ struct Args {
     /// Asserts that the rollup starts at a given height.
     #[arg(long, default_value = None)]
     start_at_rollup_height: Option<u64>,
+
+    /// When true, overrides `inner_code_commitment` and `outer_code_commitment`
+    /// in `chain_state.json` with values computed from the selected rollup's
+    /// zkVM guest ELFs before starting the rollup.
+    #[arg(long, default_value_t = false)]
+    override_code_commitments: bool,
+
+    /// When true, the rollup skips proving unsynced blocks; once it catches up,
+    /// it issues a fresh outer proof that replaces any previous one.
+    #[arg(long, default_value_t = false)]
+    start_fresh_outer_proof_on_resync: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -63,12 +87,6 @@ enum SupportedDaLayer {
     Celestia,
     Mock,
     ExternalMock,
-}
-
-#[derive(clap::ValueEnum, Clone, Debug)]
-enum SupportedStorage {
-    Jmt,
-    Nomt,
 }
 
 #[tokio::main]
@@ -89,8 +107,6 @@ async fn main() {
 
 async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
-    prometheus_exporter::start(args.prometheus_exporter_bind.parse()?)
-        .context("Prometheus exporter start failed")?;
 
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -98,136 +114,224 @@ async fn run() -> anyhow::Result<()> {
 
     let rollup_config_path = args.rollup_config_path.as_str();
 
-    let prover_config_disc = parse_prover_config().expect("Failed to parse prover config");
-    tracing::info!(
-        ?prover_config_disc,
-        "Running demo rollup with prover config"
-    );
+    let prover_config = parse_prover_config().expect("Failed to parse prover config");
+    tracing::info!(?prover_config, "Running demo rollup with prover config");
 
     let start_at_rollup_height = args.start_at_rollup_height.map(RollupHeight::new);
     let stop_at_rollup_height = args.stop_at_rollup_height.map(RollupHeight::new);
 
-    match (args.da_layer, args.storage) {
-        (SupportedDaLayer::Mock, SupportedStorage::Jmt) => {
-            let prover_config = prover_config_disc
-                .map(|config_disc| config_disc.into_config(mock_da_risc0_host_args()));
-            let rollup = new_rollup_with_mock_da_and_jmt(
+    match (args.da_layer, args.zk_vm) {
+        #[cfg(feature = "mock_da")]
+        (SupportedDaLayer::Mock, SupportedZkVm::Mock) => {
+            let rollup = new_rollup_with_mock_da(
                 &GenesisPaths::from_dir(&args.genesis_config_dir),
                 rollup_config_path,
                 prover_config,
                 start_at_rollup_height,
                 stop_at_rollup_height,
+                args.override_code_commitments,
+                args.start_fresh_outer_proof_on_resync,
             )
             .await
             .context("Failed to initialize MockDa rollup")?;
             rollup.run().await
         }
-        (SupportedDaLayer::Mock, SupportedStorage::Nomt) => {
-            let prover_config = prover_config_disc
-                .map(|config_disc| config_disc.into_config(mock_da_nomt_risc0_host_args()));
-            let rollup = new_rollup_with_mock_da_and_nomt(
+        #[cfg(feature = "mock_da")]
+        (SupportedDaLayer::Mock, SupportedZkVm::Sp1) => {
+            let rollup = new_rollup_with_sp1_mock_da(
                 &GenesisPaths::from_dir(&args.genesis_config_dir),
                 rollup_config_path,
                 prover_config,
                 start_at_rollup_height,
                 stop_at_rollup_height,
+                args.override_code_commitments,
+                args.start_fresh_outer_proof_on_resync,
             )
             .await
-            .context("Failed to initialize NOMT based MockDa rollup")?;
+            .context("Failed to initialize SP1 MockDa rollup")?;
             rollup.run().await
         }
-        (SupportedDaLayer::ExternalMock, SupportedStorage::Jmt) => {
-            let prover_config = prover_config_disc
-                .map(|config_disc| config_disc.into_config(mock_da_risc0_host_args()));
-
-            let rollup = new_rollup_with_external_mock_da_and_jmt(
+        #[cfg(feature = "mock_da")]
+        (SupportedDaLayer::ExternalMock, SupportedZkVm::Mock) => {
+            let rollup = new_rollup_with_external_mock_da(
                 &GenesisPaths::from_dir(&args.genesis_config_dir),
                 rollup_config_path,
                 prover_config,
                 start_at_rollup_height,
                 stop_at_rollup_height,
+                args.override_code_commitments,
+                args.start_fresh_outer_proof_on_resync,
             )
             .await
-            .context("Failed to initialize JMT based ExternalMockDa rollup")?;
+            .context("Failed to initialize ExternalMockDa rollup")?;
             rollup.run().await
         }
-        (SupportedDaLayer::ExternalMock, SupportedStorage::Nomt) => {
-            let prover_config = prover_config_disc
-                .map(|config_disc| config_disc.into_config(mock_da_nomt_risc0_host_args()));
-            let rollup = new_rollup_with_external_mock_da_and_nomt(
+        #[cfg(feature = "mock_da")]
+        (SupportedDaLayer::ExternalMock, SupportedZkVm::Sp1) => {
+            let rollup = new_rollup_with_external_mock_sp1_da(
                 &GenesisPaths::from_dir(&args.genesis_config_dir),
                 rollup_config_path,
                 prover_config,
                 start_at_rollup_height,
                 stop_at_rollup_height,
+                args.override_code_commitments,
+                args.start_fresh_outer_proof_on_resync,
             )
             .await
-            .context("Failed to initialize NOMT based ExternalMockDa rollup")?;
+            .context("Failed to initialize SP1 ExternalMockDa rollup")?;
             rollup.run().await
         }
-        (SupportedDaLayer::Celestia, SupportedStorage::Jmt) => {
-            let prover_config = prover_config_disc
-                .map(|config_disc| config_disc.into_config(celestia_risc0_host_args()));
+        #[cfg(feature = "celestia_da")]
+        (SupportedDaLayer::Celestia, SupportedZkVm::Mock) => {
             let rollup = new_rollup_with_celestia_da(
                 &GenesisPaths::from_dir(&args.genesis_config_dir),
                 rollup_config_path,
                 prover_config,
                 start_at_rollup_height,
                 stop_at_rollup_height,
+                args.override_code_commitments,
+                args.start_fresh_outer_proof_on_resync,
             )
             .await
             .context("Failed to initialize Celestia rollup")?;
             rollup.run().await
         }
-        (SupportedDaLayer::Celestia, SupportedStorage::Nomt) => {
-            let prover_config = prover_config_disc
-                .map(|config_disc| config_disc.into_config(celestia_nomt_risc0_host_args()));
-            let rollup = new_rollup_with_celestia_da_and_nomt(
-                &GenesisPaths::from_dir(&args.genesis_config_dir),
-                rollup_config_path,
-                prover_config,
-                start_at_rollup_height,
-                stop_at_rollup_height,
-            )
-            .await
-            .context("Failed to initialize Celestia rollup")?;
-            rollup.run().await
+        (da, zk) => {
+            anyhow::bail!(
+                "da_layer={da:?} + zk_vm={zk:?} is not available in this build. \
+                 Celestia runs only with `--zk-vm mock`; mock / external-mock need the \
+                 `mock_da` feature, and celestia needs the `celestia_da` feature.",
+            );
         }
     }
 }
 
-fn parse_prover_config() -> anyhow::Result<Option<RollupProverConfigDiscriminants>> {
-    if let Some(value) = option_env!("SOV_PROVER_MODE") {
-        let config = std::str::FromStr::from_str(value).inspect_err(|&error| {
-            tracing::error!(value, ?error, "Unknown `SOV_PROVER_MODE` value; aborting");
-        })?;
-        #[cfg(debug_assertions)]
-        {
-            if config == RollupProverConfigDiscriminants::Prove {
-                tracing::warn!(prover_config = ?config, "Given RollupProverConfig might cause slow rollup progression if not compiled in release mode.");
+fn parse_prover_config() -> anyhow::Result<RollupProverConfig> {
+    let value = match std::env::var("SOV_PROVER_MODE") {
+        Ok(v) => v,
+        Err(std::env::VarError::NotPresent) => return Ok(RollupProverConfig::Disabled),
+        Err(e) => return Err(e.into()),
+    };
+    let config = std::str::FromStr::from_str(&value).inspect_err(|&error| {
+        tracing::error!(value, ?error, "Unknown `SOV_PROVER_MODE` value; aborting");
+    })?;
+
+    if config == RollupProverConfig::Prove {
+        tracing::warn!(prover_config = ?config, "Given RollupProverConfig might cause slow rollup progression if not compiled in release mode.");
+    }
+
+    Ok(config)
+}
+
+/// Example: tune the live flat-state RocksDB instance for a workload with frequent small writes.
+///
+/// Call this after loading `RollupDbConfig` and before constructing
+/// `NomtStorageManager::new_with_custom_config`.
+/// This example does all three of...
+/// - Setting db_wide options, setting cf-specific options, and setting table-specific options.
+#[allow(dead_code)]
+fn example_tune_live_nomt_table_for_small_writes(
+    storage: RollupDbConfig,
+) -> RollupDbConfigWithCustomizations {
+    RollupDbConfigWithCustomizations::new(storage)
+        .with_rocksdb_options(RocksdbOptionsCustomization::new(|db_kind, db_opts| {
+            if db_kind != RocksDbKind::FlatStateLive {
+                return;
             }
-        }
-        Ok(Some(config))
-    } else {
-        Ok(None)
-    }
+
+            // Keep background flushing steady so bursts of small writes do not stall as hard.
+            db_opts.set_bytes_per_sync(1 << 20);
+            db_opts.set_max_background_jobs(4);
+        }))
+        // Set some options at the cf and table levels. Note that this function is shared
+        // across all DBs, so you'll want to filter on db_kind if you need separate
+        // cf-level options for different DBs.
+        .with_rocksdb_cf_options(RocksdbCfCustomization::new(
+            |db_kind, _cf_name, versioned_kind, builder| {
+                // Apply these changes to the live nomt tables. We could also filter on
+                // cf_name if we wanted.
+                // Note that all 3 of db_kind, cf_name, and versioned_kind are provided to
+                // support easy filtering but can be safely ignored if you want to apply
+                // the changes indiscriminately.
+                if db_kind != RocksDbKind::FlatStateLive
+                    || versioned_kind != Some(VersionedColumnFamilyKind::Live)
+                {
+                    return;
+                }
+
+                // Set some options at the cf level.
+                let cf_opts = builder.options_mut();
+                cf_opts.set_write_buffer_size(8 * 1024 * 1024);
+                cf_opts.set_target_file_size_base(64 * 1024 * 1024);
+
+                // Set some options at the table level.
+                let table_opts = builder.block_based_table_options_mut();
+                table_opts.set_block_size(4 * 1024);
+                table_opts.set_cache_index_and_filter_blocks(true);
+                table_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+                table_opts.set_whole_key_filtering(true);
+            },
+        ))
 }
 
+/// Computes code commitments for `B` and rewrites them into `chain_state.json`
+/// when `override_code_commitments` is true. No-op otherwise.
+async fn apply_code_commitments_override<B>(
+    rt_genesis_paths: &GenesisPaths,
+    override_code_commitments: bool,
+) -> anyhow::Result<()>
+where
+    B: FullNodeBlueprint<Native>,
+{
+    if !override_code_commitments {
+        return Ok(());
+    }
+
+    let (inner, outer) = tokio::task::spawn_blocking(B::compute_code_commitments)
+        .await
+        .context("Code-commitment computation task panicked")?
+        .context("Failed to compute code commitments")?;
+
+    let chain_state_path = &rt_genesis_paths.chain_state_genesis_path;
+    override_code_commitments_in_chain_state::<B::Spec>(chain_state_path, &inner, &outer)
+        .with_context(|| {
+            format!(
+                "Failed to override code commitments in {}",
+                chain_state_path.display()
+            )
+        })?;
+
+    tracing::info!(
+        path = %chain_state_path.display(),
+        "Overrode inner/outer code commitments in chain_state.json",
+    );
+    Ok(())
+}
+
+#[cfg(feature = "celestia_da")]
 async fn new_rollup_with_celestia_da(
     rt_genesis_paths: &GenesisPaths,
     rollup_config_path: &str,
-    prover_config: Option<RollupProverConfig<Risc0>>,
+    prover_config: RollupProverConfig,
     start_at_rollup_height: Option<RollupHeight>,
     stop_at_rollup_height: Option<RollupHeight>,
-) -> anyhow::Result<Rollup<CelestiaDemoRollup<Native>, Native>> {
+    override_code_commitments: bool,
+    start_fresh_outer_proof_on_resync: bool,
+) -> anyhow::Result<Rollup<sov_demo_rollup::CelestiaDemoRollup<Native>, Native>> {
     debug!(config_path = rollup_config_path, "Starting Celestia rollup");
 
-    let rollup_config: RollupConfig<MultiAddressEvmSolana, CelestiaService> =
+    apply_code_commitments_override::<sov_demo_rollup::CelestiaDemoRollup<Native>>(
+        rt_genesis_paths,
+        override_code_commitments,
+    )
+    .await?;
+
+    let rollup_config: RollupConfig<MultiAddressEvmSolana, sov_celestia_adapter::CelestiaService> =
         from_toml_path(rollup_config_path).with_context(|| {
             format!("Failed to read rollup configuration from {rollup_config_path}")
         })?;
 
-    let celestia_rollup = CelestiaDemoRollup::<Native>::default();
+    let celestia_rollup = sov_demo_rollup::CelestiaDemoRollup::<Native>::default();
     celestia_rollup
         .create_new_rollup(
             rt_genesis_paths,
@@ -236,55 +340,40 @@ async fn new_rollup_with_celestia_da(
             start_at_rollup_height,
             stop_at_rollup_height,
             None,
+            start_fresh_outer_proof_on_resync,
         )
         .await
 }
 
-async fn new_rollup_with_celestia_da_and_nomt(
+#[cfg(feature = "mock_da")]
+async fn new_rollup_with_mock_da(
     rt_genesis_paths: &GenesisPaths,
     rollup_config_path: &str,
-    prover_config: Option<RollupProverConfig<Risc0>>,
+    prover_config: RollupProverConfig,
     start_at_rollup_height: Option<RollupHeight>,
     stop_at_rollup_height: Option<RollupHeight>,
-) -> anyhow::Result<Rollup<CelestiaNomtDemoRollup<Native>, Native>> {
-    debug!(config_path = rollup_config_path, "Starting Celestia rollup");
-
-    let rollup_config: RollupConfig<MultiAddressEvmSolana, CelestiaService> =
-        from_toml_path(rollup_config_path).with_context(|| {
-            format!("Failed to read rollup configuration from {rollup_config_path}")
-        })?;
-
-    let celestia_rollup = CelestiaNomtDemoRollup::<Native>::default();
-    celestia_rollup
-        .create_new_rollup(
-            rt_genesis_paths,
-            rollup_config,
-            prover_config,
-            start_at_rollup_height,
-            stop_at_rollup_height,
-            None,
-        )
-        .await
-}
-
-async fn new_rollup_with_mock_da_and_jmt(
-    rt_genesis_paths: &GenesisPaths,
-    rollup_config_path: &str,
-    prover_config: Option<RollupProverConfig<Risc0>>,
-    start_at_rollup_height: Option<RollupHeight>,
-    stop_at_rollup_height: Option<RollupHeight>,
-) -> anyhow::Result<Rollup<MockDemoRollup<Native>, Native>> {
+    override_code_commitments: bool,
+    start_fresh_outer_proof_on_resync: bool,
+) -> anyhow::Result<Rollup<sov_demo_rollup::MockDemoRollup<Native>, Native>> {
     debug!(
         config_path = rollup_config_path,
         "Starting rollup on mock DA"
     );
 
-    let rollup_config: RollupConfig<MultiAddressEvmSolana, StorableMockDaService> =
-        from_toml_path(rollup_config_path).with_context(|| {
-            format!("Failed to read rollup configuration from {rollup_config_path}")
-        })?;
+    apply_code_commitments_override::<sov_demo_rollup::MockDemoRollup<Native>>(
+        rt_genesis_paths,
+        override_code_commitments,
+    )
+    .await?;
 
-    let mock_rollup = MockDemoRollup::<Native>::default();
+    let rollup_config: RollupConfig<
+        MultiAddressEvmSolana,
+        sov_mock_da::storable::StorableMockDaService,
+    > = from_toml_path(rollup_config_path).with_context(|| {
+        format!("Failed to read rollup configuration from {rollup_config_path}")
+    })?;
+
+    let mock_rollup = sov_demo_rollup::MockDemoRollup::<Native>::default();
     mock_rollup
         .create_new_rollup(
             rt_genesis_paths,
@@ -293,28 +382,124 @@ async fn new_rollup_with_mock_da_and_jmt(
             start_at_rollup_height,
             stop_at_rollup_height,
             None,
+            start_fresh_outer_proof_on_resync,
         )
         .await
 }
 
-async fn new_rollup_with_external_mock_da_and_jmt(
+#[cfg(feature = "mock_da")]
+async fn new_rollup_with_sp1_mock_da(
     rt_genesis_paths: &GenesisPaths,
     rollup_config_path: &str,
-    prover_config: Option<RollupProverConfig<Risc0>>,
+    prover_config: RollupProverConfig,
     start_at_rollup_height: Option<RollupHeight>,
     stop_at_rollup_height: Option<RollupHeight>,
-) -> anyhow::Result<Rollup<ExternalMockDemoRollup<Native>, Native>> {
+    override_code_commitments: bool,
+    start_fresh_outer_proof_on_resync: bool,
+) -> anyhow::Result<Rollup<sov_demo_rollup::MockSp1DemoRollup<Native>, Native>> {
+    debug!(
+        config_path = rollup_config_path,
+        "Starting rollup on mock DA with SP1 zkVM"
+    );
+
+    apply_code_commitments_override::<sov_demo_rollup::MockSp1DemoRollup<Native>>(
+        rt_genesis_paths,
+        override_code_commitments,
+    )
+    .await?;
+
+    let rollup_config: RollupConfig<
+        MultiAddressEvmSolana,
+        sov_mock_da::storable::StorableMockDaService,
+    > = from_toml_path(rollup_config_path).with_context(|| {
+        format!("Failed to read rollup configuration from {rollup_config_path}")
+    })?;
+
+    let mock_rollup = sov_demo_rollup::MockSp1DemoRollup::<Native>::default();
+    mock_rollup
+        .create_new_rollup(
+            rt_genesis_paths,
+            rollup_config,
+            prover_config,
+            start_at_rollup_height,
+            stop_at_rollup_height,
+            None,
+            start_fresh_outer_proof_on_resync,
+        )
+        .await
+}
+
+#[cfg(feature = "mock_da")]
+async fn new_rollup_with_external_mock_sp1_da(
+    rt_genesis_paths: &GenesisPaths,
+    rollup_config_path: &str,
+    prover_config: RollupProverConfig,
+    start_at_rollup_height: Option<RollupHeight>,
+    stop_at_rollup_height: Option<RollupHeight>,
+    override_code_commitments: bool,
+    start_fresh_outer_proof_on_resync: bool,
+) -> anyhow::Result<Rollup<sov_demo_rollup::ExternalMockSp1DemoRollup<Native>, Native>> {
+    debug!(
+        config_path = rollup_config_path,
+        "Starting rollup on external-mock DA with SP1 zkVM"
+    );
+
+    apply_code_commitments_override::<sov_demo_rollup::ExternalMockSp1DemoRollup<Native>>(
+        rt_genesis_paths,
+        override_code_commitments,
+    )
+    .await?;
+
+    let rollup_config: RollupConfig<
+        MultiAddressEvmSolana,
+        sov_mock_da::storable::rpc::StorableMockDaClient,
+    > = from_toml_path(rollup_config_path).with_context(|| {
+        format!("Failed to read rollup configuration from {rollup_config_path}")
+    })?;
+
+    let mock_rollup = sov_demo_rollup::ExternalMockSp1DemoRollup::<Native>::default();
+    mock_rollup
+        .create_new_rollup(
+            rt_genesis_paths,
+            rollup_config,
+            prover_config,
+            start_at_rollup_height,
+            stop_at_rollup_height,
+            None,
+            start_fresh_outer_proof_on_resync,
+        )
+        .await
+}
+
+#[cfg(feature = "mock_da")]
+async fn new_rollup_with_external_mock_da(
+    rt_genesis_paths: &GenesisPaths,
+    rollup_config_path: &str,
+    prover_config: RollupProverConfig,
+    start_at_rollup_height: Option<RollupHeight>,
+    stop_at_rollup_height: Option<RollupHeight>,
+    override_code_commitments: bool,
+    start_fresh_outer_proof_on_resync: bool,
+) -> anyhow::Result<Rollup<sov_demo_rollup::ExternalMockDemoRollup<Native>, Native>> {
     debug!(
         config_path = rollup_config_path,
         "Starting rollup on external-mock DA"
     );
 
-    let rollup_config: RollupConfig<MultiAddressEvmSolana, StorableMockDaClient> =
-        from_toml_path(rollup_config_path).with_context(|| {
-            format!("Failed to read rollup configuration from {rollup_config_path}")
-        })?;
+    apply_code_commitments_override::<sov_demo_rollup::ExternalMockDemoRollup<Native>>(
+        rt_genesis_paths,
+        override_code_commitments,
+    )
+    .await?;
 
-    let mock_rollup = ExternalMockDemoRollup::<Native>::default();
+    let rollup_config: RollupConfig<
+        MultiAddressEvmSolana,
+        sov_mock_da::storable::rpc::StorableMockDaClient,
+    > = from_toml_path(rollup_config_path).with_context(|| {
+        format!("Failed to read rollup configuration from {rollup_config_path}")
+    })?;
+
+    let mock_rollup = sov_demo_rollup::ExternalMockDemoRollup::<Native>::default();
     mock_rollup
         .create_new_rollup(
             rt_genesis_paths,
@@ -323,66 +508,7 @@ async fn new_rollup_with_external_mock_da_and_jmt(
             start_at_rollup_height,
             stop_at_rollup_height,
             None,
-        )
-        .await
-}
-
-async fn new_rollup_with_mock_da_and_nomt(
-    rt_genesis_paths: &GenesisPaths,
-    rollup_config_path: &str,
-    prover_config: Option<RollupProverConfig<Risc0>>,
-    start_at_rollup_height: Option<RollupHeight>,
-    stop_at_rollup_height: Option<RollupHeight>,
-) -> anyhow::Result<Rollup<MockNomtDemoRollup<Native>, Native>> {
-    debug!(
-        config_path = rollup_config_path,
-        "Starting NOMT rollup on mock DA"
-    );
-
-    let rollup_config: RollupConfig<MultiAddressEvmSolana, StorableMockDaService> =
-        from_toml_path(rollup_config_path).with_context(|| {
-            format!("Failed to read rollup configuration from {rollup_config_path}")
-        })?;
-
-    let mock_rollup = MockNomtDemoRollup::<Native>::default();
-    mock_rollup
-        .create_new_rollup(
-            rt_genesis_paths,
-            rollup_config,
-            prover_config,
-            start_at_rollup_height,
-            stop_at_rollup_height,
-            None,
-        )
-        .await
-}
-
-async fn new_rollup_with_external_mock_da_and_nomt(
-    rt_genesis_paths: &GenesisPaths,
-    rollup_config_path: &str,
-    prover_config: Option<RollupProverConfig<Risc0>>,
-    start_at_rollup_height: Option<RollupHeight>,
-    stop_at_rollup_height: Option<RollupHeight>,
-) -> anyhow::Result<Rollup<ExternalMockNomtDemoRollup<Native>, Native>> {
-    debug!(
-        config_path = rollup_config_path,
-        "Starting NOMT rollup on external-mock DA"
-    );
-
-    let rollup_config: RollupConfig<MultiAddressEvmSolana, StorableMockDaClient> =
-        from_toml_path(rollup_config_path).with_context(|| {
-            format!("Failed to read rollup configuration from {rollup_config_path}")
-        })?;
-
-    let mock_rollup = ExternalMockNomtDemoRollup::<Native>::default();
-    mock_rollup
-        .create_new_rollup(
-            rt_genesis_paths,
-            rollup_config,
-            prover_config,
-            start_at_rollup_height,
-            stop_at_rollup_height,
-            None,
+            start_fresh_outer_proof_on_resync,
         )
         .await
 }

@@ -10,17 +10,27 @@ freeze = [1, 1]
 # We use the ID 4321 for demo purposes. Change this value before deploying!
 CHAIN_ID = 4321
 CHAIN_NAME = "TestChain"
+# The global on-chain Sovereign state version expected by this binary.
+# This must match the `sov_chain_state::state_version` value in the current on-disk state. The compiled
+# rollup will refuse to run if there is a mismatch.
+# Increment this whenever an SDK upgrade requires an out-of-band state migration.
+STATE_VERSION = 1
 
 # Chain hash overrides by rollup block height range.
 # When the rollup schema changes (e.g., adding a new transaction type), the CHAIN_HASH changes.
 # To avoid rejecting previously signed transactions, define overrides for old chain hashes.
 # Format: [{ start_height = <height>, end_height = <height>, chain_hash = "0x...", grace_period = <blocks> }, ...]
 # Ranges are [start_height, end_height) - start is inclusive, end is exclusive.
-# Falls back to Runtime::CHAIN_HASH when no override applies.
+# Falls back to Runtime::chain_hash() when no override applies.
 # The optional `grace_period` field (defaults to 0) specifies how many blocks after end_height
 # the old hash will still be accepted alongside the new hash, allowing for smooth transitions.
 # Example: CHAIN_HASH_OVERRIDES = [{ start_height = 0, end_height = 1000, chain_hash = "0xabc...32_bytes_hex", grace_period = 100 }]
 CHAIN_HASH_OVERRIDES = []
+
+# Legacy V0 transactions are accepted only below this rollup execution height.
+# Note that rollup height obviously counts from genesis; so if the rollup upgrades at height N,
+# then to give M blocks of grace period for clients to update, set this to N + M.
+ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT = 0
 
 # The namespace used by the rollup to store its data.
 # Using byte_string to convert "sov-test-b" to ASCII bytes
@@ -35,15 +45,28 @@ PROOF_NAMESPACE = { hex = "0x736f762d746573742d70" }
 
 # The number of bytes a transaction can have.
 MAX_TX_SIZE=1_048_576
+
+# Celestia compression — max UNCOMPRESSED (decoded) bytes in one envelope chunk: 16 KiB.
+# This is the decompression-bomb bound: the verifier allocates at most this many bytes per
+# chunk and rejects any chunk claiming to decode larger. Consensus-relevant — every reader
+# (native node + ZK guest) compiled for a deployment must agree; only change it before
+# compression is ever emitted on a live network. Must fit u16 and stay well below 65535.
+CELESTIA_MAX_ROLLUP_CHUNK_LEN = { const = 16384 }
+# Celestia compression — max COMPRESSED (on-DA) bytes in one envelope chunk: sized so a single
+# chunk never spills past the FIRST Celestia share. Bounds how many shares a single chunk read
+# forces the prover to authenticate in ZK (DoS protection against spam that overloads the prover).
+# 430 = one signed-v1 first share (458 payload bytes) minus the 24-byte envelope header minus the
+# 4-byte chunk header. Conservative: the first chunk is the tightest (it follows the envelope
+# header), so capping it here keeps a chunk read to a single authenticated share. Consensus-relevant
+# — same rules as above.
+CELESTIA_MAX_COMPRESSED_CHUNK_SIZE = { const = 430 }
+
 # We will keep only this many blocks in the EVM module.
 EVM_BLOCK_PRUNING_THRESHOLD = 10000
 # Rollup for production and EVM for benchmarks
 EVM_GAS_METERING_MODE = "Rollup"
 # After this evm block height, the max_fee check will be enforced.
 EVM_MAX_FEE_CHECK_HEIGHT = 0
-# After this evm block height, RPC receipts derive effectiveGasPrice
-# from the actual fee charged by the Sovereign gas meter.
-EVM_RECEIPT_ACTUAL_FEE_HEIGHT = 0
 # How many rollup blocks to wait before terminating setup mode. While setup mode is enabled,
 # the rollup does not charge gas. This is useful when initializing the rollup with a bridged gas token.
 SETUP_MODE_TERMINATION_HEIGHT = 0 # Disable setup mode entirely by default.
@@ -63,7 +86,7 @@ DEFERRED_SLOTS_COUNT = 120
 MAX_VISIBLE_HEIGHT_INCREASE_PER_SLOT = 10
 # How many *rollup blocks* we wait before making a state root visible to the rollup.
 # This value should always be set to at least 1
-STATE_ROOT_DELAY_BLOCKS = 3
+STATE_ROOT_DELAY_BLOCKS = 5
 # How many blobs from unregistered sequencers we will accept per slot
 # We can't slash misbehaving senders because they aren't a registered sequencer with a stake so
 # this serves as protection against spam.
@@ -72,6 +95,9 @@ UNREGISTERED_BLOBS_PER_SLOT = 5
 # Higher numbers give more flexibility to avoid collisions, lower numbers reduce the maximum amount of storage used
 # Preferrably to use milliseconds as a value in tx
 PAST_TRANSACTION_GENERATIONS = 5_000
+# The maximum number of past transactions to keep in the windowed uniqueness.
+PAST_TRANSACTIONS_WINDOW = { const = 1_000 }
+
 # The maximum number of transactions hashes we remember per credential. 
 # Higher numbers allow accounts to send more transactions without updating their generation number. 
 # This is more user friendly for power users, but increases the worst case cost of the uniqueness check.
@@ -88,6 +114,10 @@ GAS_DIMENSIONS = { const = 2 }
 GAS_FORCED_SEQUENCER_REGISTRATION_COST = [100000, 100000]
 # The ID of the "native token" of the rollup, which is used to pay gas fees.
 GAS_TOKEN_ID = { bech32 = "token_1nyl0e0yweragfsatygt24zmd8jrr2vqtvdfptzjhxkguz2xxx3vs0y07u7", type = "TokenId" }
+# The number of decimal places of the rollup's gas token. This is the authoritative source of
+# truth for the gas token's decimals: unlike normal tokens (whose decimals are encoded in the last
+# byte of their id), the gas token id is a fixed constant whose last byte might not always encode the decimals.
+GAS_TOKEN_DECIMALS = 6
 # The HRP prefix that appears in all rollup addresses.
 ADDRESS_PREFIX = { const = "sov" }
 # --- Gas parameters to charge for state accesses ---
@@ -132,25 +162,17 @@ PROCESS_TX_PRE_EXEC_GAS = [1, 1]
 PROCESS_TX_PRE_EXEC_GAS_PER_TX_BYTE = [1, 1]
 # --- End Gas parameters to specify how to charge gas for signature verification ---
 
-# The cost of deserializing a message using Borsh
-DEFAULT_GAS_TO_CHARGE_PER_BYTE_BORSH_DESERIALIZATION = [1, 1]
+# --- Borsh deserialization gas constants ---
+# Entry bias charged once per borsh decode.
 BIAS_BORSH_DESERIALIZATION = [1, 1]
+# Per-byte cost charged inside `MeteredReader` and upfront against opaque payloads.
+BORSH_PER_BYTE_READ = [1, 1]
+# Per-read fixed cost charged inside `MeteredReader`.
+BORSH_PER_READ_BIAS = [0, 0]
 
-# The cost of deserializing a tx using Borsh
-TX_GAS_TO_CHARGE_PER_BYTE_BORSH_DESERIALIZATION = [1, 1]
-TX_BIAS_BORSH_DESERIALIZATION = [1, 1]
-
-# The cost of deserializing a tx using JSON
+# --- JSON deserialization gas constants ---
 TX_GAS_TO_CHARGE_PER_BYTE_JSON_DESERIALIZATION = [1, 1]
 TX_BIAS_JSON_DESERIALIZATION = [1, 1]
-
-# The cost of deserializing a proof using Borsh
-PROOF_GAS_TO_CHARGE_PER_BYTE_BORSH_DESERIALIZATION = [1, 1]
-PROOF_BIAS_BORSH_DESERIALIZATION = [1, 1]
-
-# The cost of deserializing a string using Borsh
-STRING_GAS_TO_CHARGE_PER_BYTE_BORSH_DESERIALIZATION = [1, 1]
-STRING_BIAS_BORSH_DESERIALIZATION = [1, 1]
 
 # The percentage of the "base fee" that is burned when a transaction is processed.
 # The portion that is not burned is awarded to provers and/or attesters on the network.
@@ -162,8 +184,8 @@ GAS_TO_CHARGE_PER_PROOF_BYTE = [1, 1]
 FIXED_GAS_TO_CHARGE_PER_PROOF = [100, 100]
 
 # --- Gas fee adjustment parameters: See https://eips.ethereum.org/EIPS/eip-1559 for a detailed description ---
-# The initial gas limit of the rollup.
-INITIAL_GAS_LIMIT = [100_000_000_000, 100_000_000_000]
+# The gas limit applied to every rollup block.
+BLOCK_GAS_LIMIT = [100_000_000_000, 100_000_000_000]
 # The initial "base fee" that every transaction emits when executed.
 INITIAL_BASE_FEE_PER_GAS = [10, 10]
 # The maximum change denominator of the base fee.
@@ -199,12 +221,14 @@ REVENUE_SHARE_DISCRIMINANT = 17
 SOLANA_REGISTRATION_DISCRIMINANT = 18
 SESSION_REGISTRY_DISCRIMINANT = 19
 BLACKLIST_DISCRIMINANT = 20
+TIMELOCK_DISCRIMINANT = 21
 
 # Test modules
+TX_HOOKS_COUNT_DISCRIMINANT = 226
 EVENT_EMITTER_MODULE_DISCRIMINANT = 227
 TEST_DEX_DISCRIMINANT = 228
 SEQUENCING_DATA_TESTER_DISCRIMINANT = 229
-PINNED_CACHE_TESTER_DISCRIMINANT = 230
+STATE_MAP_TESTER_DISCRIMINANT = 230
 STATE_CONSISTENCY_DISCRIMINANT = 231
 MODULE_WITH_VERSIONED_STATE_ACCESS_IN_SLOT_HOOK_DISCRIMINANT = 232
 GAS_TESTER_DISCRIMINANT = 233

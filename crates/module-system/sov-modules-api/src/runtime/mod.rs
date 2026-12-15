@@ -1,27 +1,29 @@
 //! Module system runtime types and traits
 pub mod capabilities;
+mod chain_config;
+
+pub use chain_config::*;
 
 #[cfg(feature = "native")]
 use std::io;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use capabilities::{HasCapabilities, HasKernel, TransactionAuthenticator};
+use capabilities::{
+    HasCapabilities, HasKernel, HasSequencingData, TimelockPolicy, TransactionAuthenticator,
+};
 use serde::{Deserialize, Serialize};
+
 #[cfg(feature = "native")]
 use sov_rollup_interface::stf::GenesisParams;
-#[cfg(feature = "native")]
-use sov_state::pinned_cache::PinnedCache;
-#[cfg(feature = "native")]
-use sov_state::User;
 
 #[cfg(feature = "native")]
 use crate::hooks::FinalizeHook;
 use crate::hooks::{BlockHooks, TxHooks};
 use crate::transaction::TransactionCallable;
 use crate::Context;
-use crate::{DispatchCall, Genesis, RuntimeEventProcessor, Spec};
 #[cfg(feature = "native")]
-use crate::{FullyBakedTx, StateReader};
+use crate::FullyBakedTx;
+use crate::{DispatchCall, Genesis, RuntimeEventProcessor, Spec};
 
 /// Flag indicating what mode the rollup is operating in.
 #[derive(
@@ -65,7 +67,6 @@ impl ModuleExecutionConfig for () {
         Ok(())
     }
 }
-
 #[cfg(feature = "native")]
 /// This trait has to be implemented by a runtime in order to be used in `StfBlueprint`.
 ///
@@ -74,6 +75,7 @@ impl ModuleExecutionConfig for () {
 pub trait Runtime<S: Spec>:
     DispatchCall<Spec = S>
     + HasCapabilities<S>
+    + HasSequencingData<S>
     + HasKernel<S>
     + Genesis<Spec = S, Config = Self::GenesisConfig>
     + TxHooks<Spec = S>
@@ -83,10 +85,6 @@ pub trait Runtime<S: Spec>:
     + RuntimeEventProcessor
     + 'static
 {
-    /// Chain root hash used for transaction verification. Generated from a
-    /// [schema](sov_rollup_interface::sov_universal_wallet::schema::Schema).
-    const CHAIN_HASH: [u8; 32];
-
     /// GenesisConfig type.
     type GenesisConfig: Clone + Send + Sync + GenesisParams;
 
@@ -108,6 +106,10 @@ pub trait Runtime<S: Spec>:
 
     /// Default RPC methods and Axum router.
     fn endpoints(storage: crate::rest::ApiState<S>) -> NodeEndpoints;
+
+    /// Chain root hash used for transaction verification. Generated from a
+    /// [schema](crate::sov_universal_wallet::schema::Schema).
+    fn chain_hash() -> [u8; 32];
 
     /// Reads genesis configs.
     fn genesis_config(input: &Self::GenesisInput) -> anyhow::Result<Self::GenesisConfig>;
@@ -138,6 +140,20 @@ pub trait Runtime<S: Spec>:
         0
     }
 
+    /// The sequencer assigns a baseline probability of accepting each transaction given the current load.
+    /// When load is low, the probability is `1`. As load increases, the probability decreases to 0 in increments of about .1.
+    /// This function allows a modifier be applied to the probability given the priority of the transaction and the current acceptance probability.
+    fn accept_tx_probability(
+        &self,
+        priority: u32,
+        current_baseline_acceptance_probability: f64,
+    ) -> f64 {
+        #[allow(clippy::match_single_binding)]
+        match priority {
+            _ => current_baseline_acceptance_probability,
+        }
+    }
+
     /// Checks if a system transaction should be rejected based on the totality of its context.
     fn is_unauthorized_system_tx(
         &self,
@@ -148,18 +164,10 @@ pub trait Runtime<S: Spec>:
         false
     }
 
-    /// Populates the pinned state cache for the given storage if supported
-    fn populate_pinned_cache(_storage: &S::Storage) -> Option<PinnedCache> {
+    /// Gets the timelock policy for a call message, if the call must be timelocked.
+    fn timelock_for_callmessage(&self, _call: &Self::Decodable) -> Option<TimelockPolicy> {
         None
     }
-
-    /// Resolve CredentialId to address.
-    fn resolve_address<ST: StateReader<User>>(
-        &self,
-        default_address: &S::Address,
-        credential_id: &crate::CredentialId,
-        state: &mut ST,
-    ) -> Result<S::Address, ST::Error>;
 }
 
 #[cfg(feature = "native")]
@@ -186,6 +194,7 @@ pub fn decode_borsh_serialized_message<T: borsh::BorshDeserialize>(
 pub trait Runtime<S: Spec>:
     DispatchCall<Spec = S>
     + HasCapabilities<S>
+    + HasSequencingData<S>
     + HasKernel<S>
     + Genesis<Spec = S, Config = Self::GenesisConfig>
     + TxHooks<Spec = S>
@@ -195,8 +204,8 @@ pub trait Runtime<S: Spec>:
     + 'static
 {
     /// Chain root hash used for transaction verification. Generated from a
-    /// [schema](sov_rollup_interface::sov_universal_wallet::schema::Schema).
-    const CHAIN_HASH: [u8; 32];
+    /// [schema](crate::sov_universal_wallet::schema::Schema).
+    fn chain_hash() -> [u8; 32];
 
     /// `GenesisConfig` type.
     type GenesisConfig: Clone + Send + Sync;
@@ -221,6 +230,11 @@ pub trait Runtime<S: Spec>:
     ) -> bool {
         false
     }
+
+    /// Gets the timelock policy for a call message, if the call must be timelocked.
+    fn timelock_for_callmessage(&self, _call: &Self::Decodable) -> Option<TimelockPolicy> {
+        None
+    }
 }
 
 /// The return type of [`Runtime::endpoints`].
@@ -230,10 +244,6 @@ pub struct NodeEndpoints {
     pub axum_router: axum::Router<()>,
     /// A [`jsonrpsee::RpcModule`] for the runtime's JSON-RPC server.
     pub jsonrpsee_module: jsonrpsee::RpcModule<()>,
-    /// A list of optional background tasks that have been spawned for the endpoints' purposes.
-    ///
-    /// These will be joined upon node shutdown.
-    pub background_handles: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
 #[cfg(feature = "native")]
@@ -242,7 +252,6 @@ impl Default for NodeEndpoints {
         Self {
             axum_router: Default::default(),
             jsonrpsee_module: jsonrpsee::RpcModule::new(()),
-            background_handles: Vec::new(),
         }
     }
 }
@@ -252,54 +261,68 @@ pub fn get_runtime_schema<S: Spec, R: TransactionCallable + DispatchCall + 'stat
 ) -> anyhow::Result<sov_universal_wallet::schema::Schema> {
     let schema = sov_universal_wallet::schema::Schema::of_rollup_types_with_chain_data::<
         crate::transaction::Transaction<R, S>,
-        crate::transaction::UnsignedTransaction<R, S>,
+        crate::transaction::TransactionSigningPayload<R, S>,
         R::Decodable,
         S::Address,
-    >(sov_universal_wallet::schema::ChainData {
-        chain_id: sov_modules_macros::config_value!("CHAIN_ID"),
-        chain_name: sov_modules_macros::config_value!("CHAIN_NAME").to_string(),
-    })?;
+    >(chain_data())?;
+    // Validate against the embedded (patchable) override schedule — the same source
+    // authentication resolves hashes from — not the compile-time constant.
+    validate_chain_hash_fragments(chain_hash_overrides(), schema.chain_hash()?)?;
     Ok(schema)
 }
 
-/// A chain hash override for a range of block heights.
+/// Rejects fragment collisions between distinct chain hashes that can be valid simultaneously.
 ///
-/// This allows SDK consumers to define different chain hashes for different height ranges,
-/// enabling non-breaking upgrades when the rollup schema changes (e.g., adding a new transaction type).
-///
-/// The range is `[start_height, end_height)` - start is inclusive, end is exclusive.
-/// The `grace_period` allows the hash to remain valid for additional blocks after `end_height`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct ChainHashOverride {
-    /// The start height (inclusive).
-    pub start_height: u64,
-    /// The end height (exclusive).
-    pub end_height: u64,
-    /// The chain hash to use for this range.
-    pub chain_hash: [u8; 32],
-    /// Number of blocks after `end_height` during which this hash is still accepted.
-    /// During the grace period `[end_height, end_height + grace_period)`, both this
-    /// hash and the next override's hash (or default) are valid.
-    #[serde(default)]
-    pub grace_period: u64,
+/// `default_hash` is the runtime's own chain hash, which applies after the last override.
+pub fn validate_chain_hash_fragments(
+    overrides: &[ChainHashOverride],
+    default_hash: [u8; 32],
+) -> anyhow::Result<()> {
+    for (index, first) in overrides.iter().enumerate() {
+        let first_valid_until = first.end_height.saturating_add(first.grace_period);
+        for second in &overrides[index + 1..] {
+            let second_valid_until = second.end_height.saturating_add(second.grace_period);
+            let validity_overlaps =
+                first.start_height < second_valid_until && second.start_height < first_valid_until;
+
+            if validity_overlaps {
+                ensure_distinct_chain_hash_fragments(first.chain_hash, second.chain_hash)?;
+            }
+        }
+    }
+
+    if let Some(last) = overrides.last() {
+        let default_start_height = last.end_height;
+        for hash_override in overrides {
+            let override_valid_until = hash_override
+                .end_height
+                .saturating_add(hash_override.grace_period);
+            if override_valid_until > default_start_height {
+                ensure_distinct_chain_hash_fragments(hash_override.chain_hash, default_hash)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
-impl ChainHashOverride {
-    /// Returns true if the given height falls within this override's primary range.
-    ///
-    /// The range is `[start_height, end_height)` - start is inclusive, end is exclusive.
-    pub const fn contains(&self, height: u64) -> bool {
-        height >= self.start_height && height < self.end_height
+fn ensure_distinct_chain_hash_fragments(
+    first_hash: [u8; 32],
+    second_hash: [u8; 32],
+) -> anyhow::Result<()> {
+    let first_fragment = crate::transaction::chain_hash_fragment(&first_hash);
+    if first_hash != second_hash
+        && first_fragment == crate::transaction::chain_hash_fragment(&second_hash)
+    {
+        anyhow::bail!(
+            "Distinct chain hashes that are valid simultaneously share transaction fragment \
+             {first_fragment:#018x}. Adjust the grace period or slightly change the newer schema \
+             or chain metadata so its chain hash has a different fragment. Colliding hashes: \
+             {first_hash:02x?} and {second_hash:02x?}"
+        );
     }
 
-    /// Returns true if the given height falls within this override's grace period.
-    ///
-    /// The grace period is `[end_height, end_height + grace_period)`.
-    pub const fn in_grace_period(&self, height: u64) -> bool {
-        self.grace_period > 0
-            && height >= self.end_height
-            && height < self.end_height.saturating_add(self.grace_period)
-    }
+    Ok(())
 }
 
 /// Resolved chain hashes for a given height.
@@ -322,9 +345,9 @@ impl ResolvedChainHashes {
 
 /// Resolves all valid chain hashes for a given height by checking overrides.
 ///
-/// Overrides must be contiguous and start at zero (validated at compile time by the
-/// `config_value!` macro). If the height is beyond all overrides (including grace periods),
-/// falls back to the default hash.
+/// Overrides must be contiguous and start at zero (validated when the embedded chain config is
+/// decoded). If the height is beyond all overrides (including grace periods), falls back to the
+/// default hash.
 ///
 /// # Arguments
 /// * `height` - The block height to resolve the chain hash for
