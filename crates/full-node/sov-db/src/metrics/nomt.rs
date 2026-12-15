@@ -90,6 +90,7 @@ impl Metric for NomtDbMetric {
         Ok(())
     }
 
+    #[allow(clippy::float_arithmetic)] // Native-only metrics export, never runs in the zkVM.
     fn track_in_prometheus(&self) {
         static HASH_TABLE: LazyLock<[IntGaugeVec; 2]> = LazyLock::new(|| {
             [
