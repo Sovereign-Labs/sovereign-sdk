@@ -42,8 +42,7 @@ use sov_modules_api::prelude::axum::extract::Request;
 use sov_modules_api::prelude::axum::ServiceExt;
 use sov_modules_api::Spec;
 use sov_modules_api::{
-    ApiTxEffect, CredentialId, DispatchCall, EventModuleName, ModuleExecutionConfig,
-    RuntimeEventProcessor, TxReceiptContents,
+    ApiTxEffect, CredentialId, DispatchCall, ModuleExecutionConfig, TxReceiptContents,
 };
 use sov_modules_api::{BlobReaderTrait, FullyBakedTx};
 pub use sov_modules_rollup_blueprint::FullNodeBlueprint;
@@ -750,8 +749,10 @@ pub struct IncludedTx<R: FullNodeBlueprint<Native>> {
     pub tx_hash: TxHash,
     #[allow(missing_docs)]
     pub receipt: ApiTxEffect<TxReceiptContents<R::Spec>>,
-    /// The events emitted by the transaction, in emission order.
-    pub events: Vec<<R::Runtime as RuntimeEventProcessor>::RuntimeEvent>,
+    /// The ledger events in emission order, including each event's module identity.
+    /// Check the module name before decoding a payload into a module-specific event type;
+    /// different modules can emit identical JSON shapes.
+    pub events: Vec<types::LedgerEvent>,
 }
 
 /// Triggers the rollup's primary shutdown when the owning [`TestRollup`] is dropped.
@@ -1276,27 +1277,10 @@ where
             Err(e) => return Err(e.into()),
         };
         let receipt = serde_json::from_value(serde_json::to_value(tx.receipt)?)?;
-        let events = tx
-            .events
-            .into_iter()
-            .map(|event| {
-                let decoded: <R::Runtime as RuntimeEventProcessor>::RuntimeEvent =
-                    serde_json::from_value(serde_json::Value::Object(event.value))?;
-                // The runtime event enum is `#[serde(untagged)]`, so a payload that fits several
-                // modules' events decodes as the first one.
-                anyhow::ensure!(
-                    decoded.module_name() == event.module.name,
-                    "Event from module {} decoded as an event of module {}",
-                    event.module.name,
-                    decoded.module_name()
-                );
-                Ok(decoded)
-            })
-            .collect::<anyhow::Result<_>>()?;
         Ok(Some(IncludedTx {
             tx_hash,
             receipt,
-            events,
+            events: tx.events,
         }))
     }
 

@@ -72,19 +72,23 @@ async fn submit_and_wait_included_returns_receipt_and_events() {
         "Transfer should succeed, got {:?}",
         included.receipt
     );
+    let [event] = included.events.as_slice() else {
+        panic!("Expected one transfer event, got {:?}", included.events);
+    };
+    assert_eq!(event.module.name, "Bank");
+    let decoded: sov_bank::event::Event<S> =
+        serde_json::from_value(serde_json::Value::Object(event.value.clone())).unwrap();
     assert_eq!(
-        included.events,
-        vec![TestRuntimeEvent::Bank(
-            sov_bank::event::Event::TokenTransferred {
-                from: TokenHolder::User(user.address()),
-                to: TokenHolder::User(recipient.address()),
-                coins: Coins {
-                    amount: Amount::new(0x1234),
-                    token_id: config_gas_token_id(),
-                },
-                memo: None,
-            }
-        )]
+        decoded,
+        sov_bank::event::Event::TokenTransferred {
+            from: TokenHolder::User(user.address()),
+            to: TokenHolder::User(recipient.address()),
+            coins: Coins {
+                amount: Amount::new(0x1234),
+                token_id: config_gas_token_id(),
+            },
+            memo: None,
+        }
     );
     test_rollup.shutdown().await.unwrap();
 }
