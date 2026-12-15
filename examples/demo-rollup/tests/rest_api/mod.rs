@@ -338,7 +338,7 @@ async fn check_historical_data(client: &demo_stf_json_client::Client) -> anyhow:
         state_vec_element_response,
         "invalid rollup height",
         "error",
-        "not accessible",
+        "Rollup state not accessible. Requested rollup height 4294967295, latest rollup height ",
     );
     Ok(())
 }
