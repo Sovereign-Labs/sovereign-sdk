@@ -23,13 +23,14 @@ use crate::schema::tables::{
 use crate::schema::tables::{DiscardedBlobHahsByNumber, ProofReceiptByHash};
 use crate::schema::types::{
     split_tx_for_storage, BatchNumber, DiscardedBlobNumber, EventKeyNumber, EventNumber,
-    LatestFinalizedSlotSingleton, ProofUniqueId, StoredBatch, StoredDiscardedBlob, StoredSlot,
-    StoredTransaction, TxNumber,
+    LatestFinalizedSlotSingleton, ProofUniqueId, StfInfoUniqueId, StoredBatch,
+    StoredDiscardedBlob, StoredSlot, StoredTransaction, TxNumber,
 };
 use crate::DbOptions;
 
 /// Helper functions to query from events.
 pub mod event_helper;
+pub mod pruner;
 mod rpc;
 mod rpc_constants;
 
@@ -257,6 +258,9 @@ pub struct LedgerDb {
     db: Arc<RwLock<DeltaReader>>,
     notification_service: LedgerNotificationService,
 }
+
+// Db key for the oldest slot the ledger still holds; absent until history is first pruned.
+const LEDGER_PRUNED_UP_TO_ID: StfInfoUniqueId = StfInfoUniqueId(3);
 
 impl LedgerDb {
     const DB_PATH_SUFFIX: &'static str = "ledger";
