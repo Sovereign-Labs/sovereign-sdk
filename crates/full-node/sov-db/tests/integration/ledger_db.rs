@@ -607,6 +607,14 @@ async fn test_prune_up_to() {
     assert_eq!(stats.events, 36);
     assert_eq!(LedgerDb::pruned_up_to(&db).unwrap(), Some(cutoff));
 
+    // The floor the API reports: everything below a field was deleted, so a request for it is
+    // answered differently from one for a number that was never assigned.
+    let floor = ledger_db.pruned_floor().await.unwrap().unwrap();
+    assert_eq!(
+        (floor.slot, floor.batch, floor.tx, floor.event),
+        (3, 6, 18, 36)
+    );
+
     for slot_num in 0..3u64 {
         assert!(
             db.get::<SlotByNumber>(&SlotNumber::new(slot_num))
