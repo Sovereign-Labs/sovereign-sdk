@@ -65,6 +65,36 @@ pub trait TransactionAuthenticator<S: Spec> {
     /// The input to the authenticator
     type Input: BorshDeserialize + BorshSerialize + Clone + std::fmt::Debug + Send + Sync + 'static;
 
+    /// Batch-level data that the authenticator derives once per batch (see
+    /// [`TransactionAuthenticator::begin_batch`]) and then consults while authenticating each
+    /// transaction of that batch. For example, the set of signature claims proven by a batch-level
+    /// aggregate proof. Authenticators without batch-level data use `()`.
+    ///
+    /// Transactions authenticated outside of a DA batch (mempool admission, RPC prechecks,
+    /// sequencer soft-confirmation) always see `Default::default()`.
+    type BatchContext: Default;
+
+    /// Called once by the STF before the transactions of a batch from a registered sequencer are
+    /// authenticated, with every transaction of the batch.
+    ///
+    /// Returns the number of *leading* entries that carry batch-level data rather than
+    /// transactions (these are skipped by the STF: they get no receipt and no transaction index),
+    /// together with the context passed to [`TransactionAuthenticator::authenticate`] for every
+    /// transaction of the batch.
+    ///
+    /// Must be deterministic and must not depend on state: it runs identically on every node.
+    fn begin_batch(_txs: &[FullyBakedTx]) -> (usize, Self::BatchContext) {
+        (0, Default::default())
+    }
+
+    /// Rewrites a batch of transactions before the preferred sequencer publishes it to the DA
+    /// layer. The rewritten batch must produce exactly the same state transitions as the
+    /// original one when applied by the STF. `Ok(None)` publishes the batch unchanged.
+    #[cfg(feature = "native")]
+    fn prepare_batch_for_da(_txs: &[FullyBakedTx]) -> anyhow::Result<Option<Vec<FullyBakedTx>>> {
+        Ok(None)
+    }
+
     /// Authenticates a transaction (typically by checking the signature) and deserializes its contents
     /// into an executable message.
     /// For rollups running a preferred sequencer it is expected that implementations cache signature
@@ -77,6 +107,7 @@ pub trait TransactionAuthenticator<S: Spec> {
             + VersionReader,
     >(
         tx: &FullyBakedTx,
+        batch_ctx: &Self::BatchContext,
         state: &mut Accessor,
     ) -> Result<AuthenticationOutput<S, Self::Decodable>, AuthenticationError>;
 
@@ -189,6 +220,7 @@ where
 {
     type Decodable = Rt::Decodable;
     type Input = AuthenticatorInput;
+    type BatchContext = ();
 
     #[cfg(feature = "native")]
     fn decode_serialized_tx(tx: &FullyBakedTx) -> Result<Self::Decodable, FatalError> {
@@ -200,6 +232,7 @@ where
 
     fn authenticate<Accessor: ProvableStateReader<sov_state::User, Spec = S> + VersionReader>(
         tx: &FullyBakedTx,
+        _batch_ctx: &Self::BatchContext,
         pre_exec_ws: &mut Accessor,
     ) -> ::core::result::Result<
         capabilities::AuthenticationOutput<S, Self::Decodable>,

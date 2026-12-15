@@ -722,7 +722,7 @@ where
 
     let mut pre_exec_ws = tx_scratchpad.to_pre_exec_working_set(gas_meter);
 
-    let auth_res = match Rt::Auth::authenticate(baked_tx, &mut pre_exec_ws) {
+    let auth_res = match Rt::Auth::authenticate(baked_tx, &Default::default(), &mut pre_exec_ws) {
         Ok(ok) => ok,
         Err(err) => {
             let tx_scratchpad = pre_exec_ws.to_scratchpad_and_gas_meter().0;

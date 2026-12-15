@@ -48,6 +48,7 @@ where
 {
     type Decodable = <Rt as DispatchCall>::Decodable;
     type Input = SolanaOffchainAuthenticatorInput;
+    type BatchContext = ();
 
     #[cfg(feature = "native")]
     fn decode_serialized_tx(
@@ -72,6 +73,7 @@ where
 
     fn authenticate<Accessor: ProvableStateReader<sov_state::User, Spec = S> + VersionReader>(
         tx: &FullyBakedTx,
+        _batch_ctx: &Self::BatchContext,
         state: &mut Accessor,
     ) -> Result<
         sov_modules_api::capabilities::AuthenticationOutput<S, Self::Decodable>,

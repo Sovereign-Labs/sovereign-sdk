@@ -55,8 +55,9 @@ alloy-consensus = { workspace = true, features = [
 	"serde-bincode-compat",
 	"k256",
 ] }
-alloy-rlp = { workspace = true }
+alloy-rlp = { workspace = true, features = ["derive"] }
 
+alloy-network = { workspace = true, optional = true }
 alloy-rpc-types = { workspace = true, optional = true }
 alloy-rpc-types-trace = { workspace = true, optional = true }
 revm = { workspace = true, features = [
@@ -116,6 +117,7 @@ arbitrary = [
 	"alloy-consensus/arbitrary"
 ]
 native = [
+	"alloy-network",
 	"alloy-rpc-types",
 	"alloy-rpc-types-trace",
 	"jsonrpsee",

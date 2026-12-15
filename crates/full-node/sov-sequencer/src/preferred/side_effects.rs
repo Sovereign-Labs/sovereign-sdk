@@ -575,6 +575,10 @@ mod tests {
                 std::time::Duration::from_secs(1),
                 broadcast::channel(1).0,
                 SequencerRole::DaOnlyReplica,
+                crate::preferred::preferred_blob_sender::BatchEncoder {
+                    prepare: |_| Ok(None),
+                    max_batch_size_bytes: usize::MAX,
+                },
             )
             .await
             .unwrap();

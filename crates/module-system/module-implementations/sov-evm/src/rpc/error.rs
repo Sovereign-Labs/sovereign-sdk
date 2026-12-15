@@ -19,6 +19,7 @@ impl From<RlpConversionError> for EthApiError {
                 EthApiError::FailedToDecodeSignedTransaction
             }
             RlpConversionError::InvalidSignature => EthApiError::InvalidTransactionSignature,
+            RlpConversionError::InvalidFrameTx(_e) => EthApiError::FailedToDecodeSignedTransaction,
         }
     }
 }

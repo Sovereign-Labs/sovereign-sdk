@@ -1,12 +1,17 @@
 use alloy_consensus::transaction::Recovered;
+use alloy_network::{AnyTxEnvelope, AnyTxType, UnknownTxEnvelope, UnknownTypedTransaction};
 use alloy_primitives::BlockNumber;
 use alloy_primitives::TxKind;
 use alloy_primitives::B256;
+use alloy_primitives::{U128, U64, U8};
+use alloy_rpc_types::serde_helpers::OtherFields;
 use alloy_rpc_types::{TransactionInfo, TransactionRequest};
 use revm::context::{BlockEnv, TransactionType, TxEnv};
 use sov_rpc_eth_types::EthResult;
 
-use crate::evm::primitive_types::TransactionSigned;
+use crate::evm::frame_tx::{FrameTxBare, FRAME_TX_TYPE_ID};
+use crate::evm::primitive_types::EvmTxEnvelope;
+use crate::EvmRpcTransaction;
 
 /// Builds a [`TxEnv`] for `eth_call`, `eth_createAccessList`, and `eth_estimateGas` simulations.
 ///
@@ -105,14 +110,73 @@ fn simulation_gas_limit(block_gas_limit: u64, tx_gas_limit: Option<u64>) -> u64 
     block_gas_limit.min(tx_gas_limit.unwrap_or(block_gas_limit))
 }
 
+/// ECDSA transactions are served exactly as before (as [`AnyTxEnvelope::Ethereum`], which
+/// serializes untagged). Frame transactions are served as type `0x6` with their payload fields
+/// plus the SENDER frame's call projected onto the standard `to`/`value`/`input`/`gas` fields.
+impl From<EvmTxEnvelope> for AnyTxEnvelope {
+    fn from(tx: EvmTxEnvelope) -> Self {
+        match tx {
+            EvmTxEnvelope::Eth(tx) => AnyTxEnvelope::Ethereum(tx.into()),
+            EvmTxEnvelope::Frame(tx) => AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+                hash: *tx.hash(),
+                inner: UnknownTypedTransaction {
+                    ty: AnyTxType(FRAME_TX_TYPE_ID),
+                    fields: frame_tx_rpc_fields(&tx),
+                    memo: Default::default(),
+                },
+            }),
+        }
+    }
+}
+
+/// JSON-RPC fields of a frame transaction. Quantities are hex-encoded so alloy's
+/// `UnknownTypedTransaction` accessors (`gas`, `nonce`, `maxFeePerGas`, ...) can read them.
+fn frame_tx_rpc_fields(tx: &FrameTxBare) -> OtherFields {
+    let payload = tx.tx();
+    let frames: Vec<serde_json::Value> = payload
+        .frames
+        .iter()
+        .map(|frame| {
+            serde_json::json!({
+                "mode": U8::from(frame.mode),
+                "flags": U8::from(frame.flags),
+                "target": frame.target.to(),
+                "gasLimit": U64::from(frame.limits.exec),
+                "stateGasLimit": U64::from(frame.limits.state),
+                "value": frame.value,
+                "data": frame.data,
+            })
+        })
+        .collect();
+    let envelope = EvmTxEnvelope::Frame(tx.clone());
+    let serde_json::Value::Object(fields) = serde_json::json!({
+        "chainId": U64::from(payload.chain_id),
+        "nonce": U64::from(payload.nonce),
+        "sender": payload.sender,
+        "nonceKeys": payload.nonce_keys,
+        "frames": frames,
+        "maxFeePerGas": U128::from(payload.fees.max_fee_per_gas),
+        "maxPriorityFeePerGas": U128::from(payload.fees.max_priority_fee_per_gas),
+        "blobVersionedHashes": payload.blob_hashes,
+        // SENDER frame projections.
+        "to": envelope.to(),
+        "value": envelope.value(),
+        "input": envelope.input(),
+        "gas": U64::from(envelope.gas_limit()),
+    }) else {
+        unreachable!("a JSON object literal is always an object")
+    };
+    OtherFields::new(fields.into_iter().collect())
+}
+
 /// Builds an RPC transaction from a recovered signed transaction with block context.
 pub(crate) fn from_recovered_with_block_context(
-    tx: Recovered<TransactionSigned>,
+    tx: Recovered<EvmTxEnvelope>,
     block_hash: Option<B256>,
     block_number: BlockNumber,
     tx_index: u64,
     base_fee: Option<u64>,
-) -> alloy_rpc_types::Transaction {
+) -> EvmRpcTransaction {
     let tx_info = TransactionInfo {
         base_fee,
         block_hash,
@@ -130,6 +194,8 @@ mod tests {
     use alloy_primitives::Signature;
     use alloy_primitives::{Address, B256, U256};
     use revm::context::TransactTo;
+
+    use crate::evm::frame_tx::FrameTxBare;
 
     use super::*;
 
@@ -240,12 +306,13 @@ mod tests {
             max_priority_fee_per_gas: 2,
             ..Default::default()
         };
-        let recovered = Recovered::new_unchecked(
+        let recovered = Recovered::<EvmTxEnvelope>::new_unchecked(
             EthereumTxEnvelope::Eip1559(Signed::new_unchecked(
                 tx,
                 Signature::test_signature(),
                 Default::default(),
-            )),
+            ))
+            .into(),
             Address::ZERO,
         );
 
@@ -258,5 +325,73 @@ mod tests {
             from_recovered_with_block_context(recovered, Some(B256::ZERO), 1, 0, None);
         // Fallback behavior when base fee is unavailable.
         assert_eq!(without_base_fee.effective_gas_price, Some(100));
+    }
+
+    #[test]
+    fn ecdsa_rpc_json_is_unchanged() {
+        let tx = EthereumTxEnvelope::Eip1559(Signed::new_unchecked(
+            TxEip1559 {
+                chain_id: 0x1234,
+                nonce: 0x0102,
+                max_fee_per_gas: 0x0012_3456,
+                max_priority_fee_per_gas: 0x0102,
+                to: TxKind::Call(Address::with_last_byte(0x99)),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+            B256::with_last_byte(0x77),
+        ));
+        let signer = Address::with_last_byte(0x42);
+        let info = TransactionInfo {
+            base_fee: Some(0x0102),
+            block_hash: Some(B256::with_last_byte(0x01)),
+            block_number: Some(0x0506),
+            index: Some(3),
+            hash: None,
+        };
+        let old = alloy_rpc_types::Transaction::<alloy_consensus::TxEnvelope>::from_transaction(
+            Recovered::new_unchecked(tx.clone(), signer).convert(),
+            info,
+        );
+        let new = from_recovered_with_block_context(
+            Recovered::new_unchecked(tx.into(), signer),
+            info.block_hash,
+            0x0506,
+            3,
+            info.base_fee,
+        );
+        assert_eq!(
+            serde_json::to_value(&new).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+    }
+
+    #[test]
+    fn frame_tx_rpc_json_projects_the_sender_frame() {
+        let bare = FrameTxBare::from_tx(crate::evm::frame_tx::tests::sample_tx());
+        let sender = bare.tx().sender;
+        let rpc = from_recovered_with_block_context(
+            Recovered::new_unchecked(bare.clone().into(), sender),
+            Some(B256::ZERO),
+            1,
+            0,
+            Some(10),
+        );
+        let json = serde_json::to_value(&rpc).unwrap();
+        assert_eq!(json["type"], "0x6");
+        assert_eq!(json["hash"], serde_json::to_value(bare.hash()).unwrap());
+        assert_eq!(json["from"], serde_json::to_value(sender).unwrap());
+        assert_eq!(json["sender"], serde_json::to_value(sender).unwrap());
+        assert_eq!(
+            json["to"],
+            serde_json::to_value(Address::with_last_byte(0x99)).unwrap()
+        );
+        assert_eq!(json["value"], "0x12345678");
+        assert_eq!(json["input"], "0xdeadbeef");
+        assert_eq!(json["gas"], "0x12345");
+        assert_eq!(json["nonce"], "0x506");
+        assert_eq!(json["frames"].as_array().unwrap().len(), 2);
+        // min(max_priority_fee, max_fee - base_fee) + base_fee
+        assert_eq!(rpc.effective_gas_price, Some(0x0102 + 10));
     }
 }

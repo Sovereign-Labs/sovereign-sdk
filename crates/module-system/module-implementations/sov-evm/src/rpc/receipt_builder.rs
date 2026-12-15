@@ -1,12 +1,15 @@
-use alloy_consensus::{transaction::Recovered, Transaction as TransactionTrait, TxReceipt};
+use alloy_consensus::{transaction::Recovered, TxReceipt};
+use alloy_eips::Typed2718;
+use alloy_network::AnyReceiptEnvelope;
 use alloy_primitives::{Address, TxKind};
 use alloy_rpc_types::{Log, ReceiptEnvelope, ReceiptWithBloom, TransactionReceipt};
 use sov_modules_api::da::Time;
 use sov_modules_api::Amount;
 use sov_rpc_eth_types::LogWithExecutionTimestamp;
 
-use crate::evm::primitive_types::{Receipt, TransactionSigned, TxSignedAndRecovered};
+use crate::evm::primitive_types::{EvmTxEnvelope, Receipt, TxSignedAndRecovered};
 use crate::primitive_types::MaybeSealedBlock;
+use crate::{EvmReceiptEnvelope, EvmRpcReceipt};
 
 pub(crate) fn maybe_actual_effective_gas_price(
     gas_used: u64,
@@ -35,8 +38,8 @@ pub(crate) fn build_rpc_receipt(
     receipt: Receipt,
     time: Time,
     fee_paid: Option<Amount>,
-) -> TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>> {
-    let transaction: Recovered<TransactionSigned> = tx.into();
+) -> EvmRpcReceipt {
+    let transaction: Recovered<EvmTxEnvelope> = tx.into();
     let from = transaction.signer();
 
     let block_hash = block.hash();
@@ -98,8 +101,20 @@ pub(crate) fn build_rpc_receipt(
     // Keep compatibility for historical data where metadata may be missing.
     .unwrap_or(eip_1559_effective_gas_price);
 
+    let receipt_with_bloom = ReceiptWithBloom::new(rpc_receipt, logs_bloom);
+    let inner = match transaction.inner() {
+        // Ethereum receipts keep their historical shape (always served as EIP-1559).
+        EvmTxEnvelope::Eth(_) => {
+            EvmReceiptEnvelope::Eth(ReceiptEnvelope::Eip1559(receipt_with_bloom))
+        }
+        EvmTxEnvelope::Frame(_) => EvmReceiptEnvelope::Other(AnyReceiptEnvelope {
+            inner: receipt_with_bloom,
+            r#type: transaction.ty(),
+        }),
+    };
+
     TransactionReceipt {
-        inner: ReceiptEnvelope::Eip1559(ReceiptWithBloom::new(rpc_receipt, logs_bloom)),
+        inner,
         transaction_hash,
         transaction_index: Some(transaction_index),
         block_hash,
