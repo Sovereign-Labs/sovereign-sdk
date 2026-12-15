@@ -10,6 +10,7 @@ use sov_rollup_interface::da::BlockHeaderTrait;
 use sov_rollup_interface::storage::HierarchicalStorageManager;
 
 use super::groups::fail_next_pruning_commit_for_test;
+use super::ledger_pruning::MIN_PRUNING_LAG;
 use super::{NomtChangeSet, NomtStorageManager, StateFinishedSession};
 use crate::accessory_db::AccessoryDb;
 use crate::config::{
@@ -1042,24 +1043,85 @@ async fn test_pruner_backpressure_respawns_until_drained() {
     );
 }
 
-/// Ledger pruning must run from `finalize` and trim the tail without moving the tip. These
-/// slots carry no batches, which also covers deriving a cutoff when the first retained batch
-/// has not been written.
+/// Ledger pruning must run from `finalize` and trim the tail without ever reaching into the
+/// retention window. Reads happen off the finalize thread and the batch lands on a later
+/// finalize, so how far the floor has advanced at any moment is timing-dependent; what must
+/// always hold is that it never passes the cutoff. These slots also carry no batches, which
+/// covers deriving a cutoff when the first retained batch has not been written.
 #[test]
 fn ledger_pruning_runs_on_finalize() {
-    const SLOTS_TO_KEEP: u64 = 4;
-    const BLOCKS: u64 = 12;
+    const SLOTS_TO_KEEP: u64 = 20;
+    const BLOCKS: u64 = 60;
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let mut config = RollupDbConfig::default_in_path(temp_dir.path().to_path_buf());
     config.ledger_pruner = LedgerPrunerConfig::Periodic {
         block_interval: 1,
         slots_to_keep: NonZeroU64::new(SLOTS_TO_KEEP).unwrap(),
-        max_slots_per_pass: NonZeroU64::new(2).unwrap(),
+        max_slots_per_pass: NonZeroU64::new(4).unwrap(),
     };
-    let mut storage_manager = Sm::new(config, false).unwrap();
+    let db = run_ledger_blocks(config, BLOCKS);
 
-    for height in 1..=BLOCKS {
+    let floor = LedgerDb::pruned_up_to(&db)
+        .unwrap()
+        .expect("pruning must have happened");
+    assert!(
+        floor.get() <= BLOCKS - SLOTS_TO_KEEP,
+        "pruned up to {floor:?}, which is inside the {SLOTS_TO_KEEP}-slot retention window"
+    );
+    // Reads at height N are written at N+1, so the floor settles one block behind the cutoff;
+    // the margin here is for timing, not for falling behind.
+    assert!(
+        floor.get() >= BLOCKS - SLOTS_TO_KEEP - 5,
+        "floor {floor:?} is not keeping up with the cutoff {}",
+        BLOCKS - SLOTS_TO_KEEP
+    );
+
+    for height in 1..floor.get() {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(height))
+                .unwrap()
+                .is_none(),
+            "slot {height} below the floor must be gone"
+        );
+    }
+    for height in floor.get()..=BLOCKS {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(height))
+                .unwrap()
+                .is_some(),
+            "slot {height} at or above the floor must survive"
+        );
+    }
+}
+
+/// `slots_to_keep` below `MIN_PRUNING_LAG` must not delete right behind the tip: a reader
+/// walking towards the head has to still find what it is reaching for.
+#[test]
+fn ledger_pruning_keeps_a_minimum_lag_behind_the_tip() {
+    const BLOCKS: u64 = 60;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let mut config = RollupDbConfig::default_in_path(temp_dir.path().to_path_buf());
+    config.ledger_pruner = LedgerPrunerConfig::Periodic {
+        block_interval: 1,
+        slots_to_keep: NonZeroU64::new(1).unwrap(),
+        max_slots_per_pass: NonZeroU64::new(100).unwrap(),
+    };
+    let db = run_ledger_blocks(config, BLOCKS);
+
+    let floor = LedgerDb::pruned_up_to(&db).unwrap().unwrap();
+    assert!(
+        floor.get() <= BLOCKS - MIN_PRUNING_LAG,
+        "pruned up to {floor:?}, inside the {MIN_PRUNING_LAG}-slot minimum lag"
+    );
+}
+
+/// Commits `blocks` slots through the storage manager, finalizing each, and hands back the
+/// ledger database.
+fn run_ledger_blocks(config: RollupDbConfig, blocks: u64) -> std::sync::Arc<rockbound::DB> {
+    let mut storage_manager = Sm::new(config, false).unwrap();
+    for height in 1..=blocks {
         let header = MockBlockHeader::from_height(height);
         let slot_number = SlotNumber::new(height);
         let (storage, ledger_reader) = storage_manager.create_state_for(&header).unwrap();
@@ -1086,28 +1148,5 @@ fn ledger_pruning_runs_on_finalize() {
             .unwrap();
         storage_manager.finalize(&header).unwrap();
     }
-
-    // The floor trails the head by `slots_to_keep`; `max_slots_per_pass` only paces how fast
-    // it gets there, and with block_interval=1 it keeps up.
-    let db = storage_manager.db_group.ledger();
-    assert_eq!(
-        LedgerDb::pruned_up_to(&db).unwrap(),
-        Some(SlotNumber::new(BLOCKS - SLOTS_TO_KEEP)),
-    );
-    for height in 1..BLOCKS - SLOTS_TO_KEEP {
-        assert!(
-            db.get::<SlotByNumber>(&SlotNumber::new(height))
-                .unwrap()
-                .is_none(),
-            "slot {height} below the floor must be gone"
-        );
-    }
-    for height in BLOCKS - SLOTS_TO_KEEP..=BLOCKS {
-        assert!(
-            db.get::<SlotByNumber>(&SlotNumber::new(height))
-                .unwrap()
-                .is_some(),
-            "slot {height} at or above the floor must survive"
-        );
-    }
+    storage_manager.db_group.ledger()
 }
