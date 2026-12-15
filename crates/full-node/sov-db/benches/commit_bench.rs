@@ -333,6 +333,7 @@ fn main() {
         kernel_leaf_cache_size: None,
         kernel_page_cache_upper_levels: None,
         pruner: PrunerConfig::Off,
+        ledger_pruner: Default::default(),
     };
     let mut manager = Manager::new(config, false).unwrap();
     let mut rng = StdRng::seed_from_u64(SEED);

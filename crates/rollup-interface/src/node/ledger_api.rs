@@ -286,12 +286,32 @@ pub struct PaginatedEventResponse<E> {
     pub next: Option<String>,
 }
 
+/// The oldest slot, batch, transaction and event a pruned ledger still holds. Anything below
+/// a field existed once and has been deleted, which callers report differently from an
+/// identifier that was never assigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerFloor {
+    /// Oldest retained slot number.
+    pub slot: u64,
+    /// Oldest retained batch number.
+    pub batch: u64,
+    /// Oldest retained transaction number.
+    pub tx: u64,
+    /// Oldest retained event number.
+    pub event: u64,
+}
+
 /// A [`LedgerStateProvider`] provides a way to query the ledger for information about
 /// slots, batches, transactions, and events.
 #[async_trait]
 pub trait LedgerStateProvider {
     /// The error type for fallible methods on this trait.
     type Error: std::fmt::Display + Send + Sync + 'static;
+
+    /// The oldest history the ledger still holds, or `None` when nothing has been pruned.
+    async fn pruned_floor(&self) -> Result<Option<LedgerFloor>, Self::Error> {
+        Ok(None)
+    }
 
     /// Get the latest slot number in the ledger.
     async fn get_head_slot_number(&self) -> Result<SlotNumber, Self::Error>;

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rockbound::cache::delta_reader::DeltaReader;
 use rockbound::{SchemaBatch, DB};
 use sov_rollup_interface::common::SlotNumber;
+use sov_rollup_interface::node::ledger_api::LedgerFloor;
 use sov_rollup_interface::stf::EventKey;
 
 use crate::schema::tables::{
@@ -32,17 +33,33 @@ pub struct LedgerPruneStats {
 
 /// The number-indexed cutoffs implied by a slot cutoff: the first entry of each kind that
 /// belongs to a retained slot.
-struct Cutoffs {
-    slot: SlotNumber,
-    batch: BatchNumber,
-    tx: TxNumber,
-    event: EventNumber,
+pub(crate) struct Cutoffs {
+    pub(crate) slot: SlotNumber,
+    pub(crate) batch: BatchNumber,
+    pub(crate) tx: TxNumber,
+    pub(crate) event: EventNumber,
 }
 
 impl LedgerDb {
     /// The oldest slot still present, or `None` if nothing has been pruned.
     pub fn pruned_up_to(db: &DB) -> anyhow::Result<Option<SlotNumber>> {
         db.get::<crate::schema::tables::StfInfoMetadata>(&LEDGER_PRUNED_UP_TO_ID)
+    }
+
+    /// The oldest slot, batch, transaction and event still held, resolved from the recorded
+    /// floor. `None` until history has been pruned.
+    pub fn ledger_floor(reader: &DeltaReader) -> anyhow::Result<Option<LedgerFloor>> {
+        let Some(slot) =
+            reader.get::<crate::schema::tables::StfInfoMetadata>(&LEDGER_PRUNED_UP_TO_ID)?
+        else {
+            return Ok(None);
+        };
+        Ok(Self::resolve_cutoffs(reader, slot)?.map(|c| LedgerFloor {
+            slot: c.slot.get(),
+            batch: c.batch.0,
+            tx: c.tx.0,
+            event: c.event.0,
+        }))
     }
 
     /// Deletes slots, batches, transactions and events below `cutoff`, at most `max_slots`
@@ -144,7 +161,7 @@ impl LedgerDb {
     ///
     /// A slot need not carry batches, and the first batch of a retained slot may not have been
     /// written yet, so each level falls back to the end of the last row that does exist.
-    fn resolve_cutoffs(
+    pub(crate) fn resolve_cutoffs(
         reader: &DeltaReader,
         slot_number: SlotNumber,
     ) -> anyhow::Result<Option<Cutoffs>> {
