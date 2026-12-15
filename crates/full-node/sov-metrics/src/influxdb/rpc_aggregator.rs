@@ -184,6 +184,7 @@ impl Metric for AggregatedRpcMetrics {
 
     // The per-window latency buckets are not exported: their bounds differ from
     // `duration_buckets()`. The duration sum and call count give the mean.
+    #[allow(clippy::float_arithmetic)] // Native-only metrics export, never runs in the zkVM.
     fn track_in_prometheus(&self) {
         static COUNTERS: LazyLock<[IntCounterVec; 6]> = LazyLock::new(|| {
             [
