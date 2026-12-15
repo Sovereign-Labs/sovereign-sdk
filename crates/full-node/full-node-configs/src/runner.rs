@@ -489,6 +489,39 @@ mod tests {
         );
     }
 
+    /// Locks in the TOML representation of `LedgerPrunerConfig`, and that it is independent of
+    /// `pruner`: a config setting only one must leave the other off.
+    #[test]
+    fn ledger_pruner_config_round_trips_through_toml() {
+        use sov_db::config::{
+            default_max_slots_per_prune_pass, LedgerPrunerConfig, PrunerConfig, RollupDbConfig,
+        };
+        use std::num::NonZeroU64;
+
+        let omitted: RollupDbConfig = toml::from_str(r#"path = "/tmp""#).unwrap();
+        assert_eq!(omitted.ledger_pruner, LedgerPrunerConfig::Off);
+
+        let configured: RollupDbConfig = toml::from_str(
+            r#"
+            path = "/tmp"
+            [ledger_pruner.periodic]
+            block_interval = 10
+            slots_to_keep = 432000
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured.ledger_pruner,
+            LedgerPrunerConfig::Periodic {
+                block_interval: 10,
+                slots_to_keep: NonZeroU64::new(432_000).unwrap(),
+                max_slots_per_pass: default_max_slots_per_prune_pass(),
+            }
+        );
+        // State pruning is a separate decision and must not be switched on by this section.
+        assert_eq!(configured.pruner, PrunerConfig::Off);
+    }
+
     /// A config still carrying the deprecated flat `pruner_*` keys must fail to deserialize
     /// (`RollupDbConfig` uses `deny_unknown_fields`) rather than being silently parsed with
     /// pruning disabled.

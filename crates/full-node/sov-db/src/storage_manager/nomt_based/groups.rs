@@ -461,6 +461,10 @@ where
         update_ledger_finalized_height(self.ledger.clone())
     }
 
+    pub(crate) fn ledger(&self) -> Arc<rockbound::DB> {
+        self.ledger.clone()
+    }
+
     pub(crate) fn start_pruner(
         &self,
         versions_to_keep: usize,

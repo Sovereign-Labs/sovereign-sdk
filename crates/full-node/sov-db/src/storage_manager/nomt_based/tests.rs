@@ -12,9 +12,12 @@ use sov_rollup_interface::storage::HierarchicalStorageManager;
 use super::groups::fail_next_pruning_commit_for_test;
 use super::{NomtChangeSet, NomtStorageManager, StateFinishedSession};
 use crate::accessory_db::AccessoryDb;
-use crate::config::{default_max_pruning_batch_size, PrunerConfig, RollupDbConfig};
+use crate::config::{
+    default_max_pruning_batch_size, LedgerPrunerConfig, PrunerConfig, RollupDbConfig,
+};
 use crate::historical_state::HistoricalStateReader;
 use crate::ledger_db::LedgerDb;
+use crate::schema::tables::SlotByNumber;
 use crate::schema::types::slot_key::{SlotKey, SlotValue};
 use crate::schema::types::{BatchNumber, DiscardedBlobNumber, StoredSlot};
 use crate::storage_manager::tests::arbitrary::ForkDescription;
@@ -1037,4 +1040,74 @@ async fn test_pruner_backpressure_respawns_until_drained() {
         oldest.is_err(),
         "version 0 of the sampled key should be pruned once backpressure has drained, found {oldest:?}",
     );
+}
+
+/// Ledger pruning must run from `finalize` and trim the tail without moving the tip. These
+/// slots carry no batches, which also covers deriving a cutoff when the first retained batch
+/// has not been written.
+#[test]
+fn ledger_pruning_runs_on_finalize() {
+    const SLOTS_TO_KEEP: u64 = 4;
+    const BLOCKS: u64 = 12;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let mut config = RollupDbConfig::default_in_path(temp_dir.path().to_path_buf());
+    config.ledger_pruner = LedgerPrunerConfig::Periodic {
+        block_interval: 1,
+        slots_to_keep: NonZeroU64::new(SLOTS_TO_KEEP).unwrap(),
+        max_slots_per_pass: NonZeroU64::new(2).unwrap(),
+    };
+    let mut storage_manager = Sm::new(config, false).unwrap();
+
+    for height in 1..=BLOCKS {
+        let header = MockBlockHeader::from_height(height);
+        let slot_number = SlotNumber::new(height);
+        let (storage, ledger_reader) = storage_manager.create_state_for(&header).unwrap();
+        let (changes, state_root) =
+            storage.materialize_from_key_values(&[(vec![1, 0, 0], Some(vec![42]))], 0);
+        let ledger = LedgerDb::with_reader(ledger_reader).unwrap();
+        let mut ledger_changes = SchemaBatch::new();
+        ledger
+            .put_slot(
+                &StoredSlot {
+                    hash: header.hash().into(),
+                    state_root: state_root.to_vec().into(),
+                    extra_data: vec![].into(),
+                    batches: BatchNumber(0)..BatchNumber(0),
+                    discarded_blobs: DiscardedBlobNumber(0)..DiscardedBlobNumber(0),
+                    timestamp: header.time(),
+                },
+                &slot_number,
+                &mut ledger_changes,
+            )
+            .unwrap();
+        storage_manager
+            .save_change_set(&header, changes, ledger_changes)
+            .unwrap();
+        storage_manager.finalize(&header).unwrap();
+    }
+
+    // The floor trails the head by `slots_to_keep`; `max_slots_per_pass` only paces how fast
+    // it gets there, and with block_interval=1 it keeps up.
+    let db = storage_manager.db_group.ledger();
+    assert_eq!(
+        LedgerDb::pruned_up_to(&db).unwrap(),
+        Some(SlotNumber::new(BLOCKS - SLOTS_TO_KEEP)),
+    );
+    for height in 1..BLOCKS - SLOTS_TO_KEEP {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(height))
+                .unwrap()
+                .is_none(),
+            "slot {height} below the floor must be gone"
+        );
+    }
+    for height in BLOCKS - SLOTS_TO_KEEP..=BLOCKS {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(height))
+                .unwrap()
+                .is_some(),
+            "slot {height} at or above the floor must survive"
+        );
+    }
 }
