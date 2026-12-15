@@ -139,28 +139,47 @@ impl LedgerDb {
         )
     }
 
-    /// Walks the first retained slot down to the first event it contains. Each cutoff is
-    /// exclusive: everything strictly below it is removable.
+    /// Walks a slot down to the first batch, transaction and event that belong to it. Each
+    /// cutoff is exclusive: everything strictly below it belongs to an earlier slot.
+    ///
+    /// A slot need not carry batches, and the first batch of a retained slot may not have been
+    /// written yet, so each level falls back to the end of the last row that does exist.
     fn resolve_cutoffs(
         reader: &DeltaReader,
-        cutoff: SlotNumber,
+        slot_number: SlotNumber,
     ) -> anyhow::Result<Option<Cutoffs>> {
-        let Some(slot) = reader.get::<SlotByNumber>(&cutoff)? else {
+        let Some(slot) = reader.get::<SlotByNumber>(&slot_number)? else {
             return Ok(None);
         };
-        let batch_cutoff = slot.batches.start;
-        let Some(first_batch) = reader.get::<BatchByNumber>(&batch_cutoff)? else {
-            return Ok(None);
+        let batch = slot.batches.start;
+
+        let tx = match reader.get::<BatchByNumber>(&batch)? {
+            Some(first) => first.txs.start,
+            None => match batch.0.checked_sub(1) {
+                Some(prev) => reader
+                    .get::<BatchByNumber>(&BatchNumber(prev))?
+                    .map(|b| b.txs.end)
+                    .unwrap_or(TxNumber(0)),
+                None => TxNumber(0),
+            },
         };
-        let tx_cutoff = first_batch.txs.start;
-        let Some(first_tx) = reader.get::<TxByNumber>(&tx_cutoff)? else {
-            return Ok(None);
+
+        let event = match reader.get::<TxByNumber>(&tx)? {
+            Some(first) => first.events.start,
+            None => match tx.0.checked_sub(1) {
+                Some(prev) => reader
+                    .get::<TxByNumber>(&TxNumber(prev))?
+                    .map(|t| t.events.end)
+                    .unwrap_or(EventNumber(0)),
+                None => EventNumber(0),
+            },
         };
+
         Ok(Some(Cutoffs {
-            slot: cutoff,
-            batch: batch_cutoff,
-            tx: tx_cutoff,
-            event: first_tx.events.start,
+            slot: slot_number,
+            batch,
+            tx,
+            event,
         }))
     }
 
