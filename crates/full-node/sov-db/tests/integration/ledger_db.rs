@@ -1,5 +1,6 @@
 use futures::StreamExt;
 use rockbound::SchemaBatch;
+use sov_db::ledger_db::pruner::LedgerPruneStats;
 use sov_db::ledger_db::{LedgerDb, SlotCommit};
 use sov_db::schema::types::{EventNumber, StoredStfInfo};
 use sov_db::{
@@ -21,6 +22,7 @@ use sov_test_utils::storage::SimpleLedgerStorageManager;
 use sov_test_utils::TestTxReceiptContents;
 
 define_table_with_seek_key_codec!((EventByNumber) EventNumber => StoredEvent);
+define_table_with_seek_key_codec!((SlotByNumber) SlotNumber => sov_db::schema::types::StoredSlot);
 
 #[derive(Debug, serde::Deserialize)]
 struct TestEventKeyOnly;
@@ -579,4 +581,93 @@ fn create_slot_schema_batch(slot_num: u64, ledger_db: &LedgerDb) -> SchemaBatch 
     ledger_db
         .materialize_slot(slot_commit, b"state-root")
         .unwrap()
+}
+
+/// Pruning must delete every slot below the cutoff and nothing at or above it. Each slot here
+/// holds 2 batches x 3 transactions x 2 events, so the batch, transaction and event cutoffs
+/// are all distinct from the slot cutoff and an off-by-one in deriving any of them shows up.
+#[tokio::test]
+async fn test_prune_up_to() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    for slot_num in 0..6 {
+        let schema_batch = create_slot_schema_batch(slot_num, &ledger_db);
+        storage_manager.commit(&schema_batch);
+    }
+    assert!(LedgerDb::pruned_up_to(&db).unwrap().is_none());
+
+    // Drive it one slot at a time: each pass must bound its own work and resume from the
+    // recorded floor, so a backlog drains without ever building one huge write batch.
+    let cutoff = SlotNumber::new(3);
+    let mut stats = LedgerPruneStats::default();
+    let mut passes = 0;
+    loop {
+        let pass = LedgerDb::prune_up_to(db.clone(), cutoff, 1).unwrap();
+        passes += 1;
+        assert_eq!(pass.slots, 1, "max_slots=1 must remove exactly one slot");
+        assert_eq!(
+            LedgerDb::pruned_up_to(&db).unwrap(),
+            Some(SlotNumber::new(passes)),
+            "the floor must advance by one slot per pass"
+        );
+        stats.slots += pass.slots;
+        stats.batches += pass.batches;
+        stats.transactions += pass.transactions;
+        stats.events += pass.events;
+        if !pass.more_to_prune {
+            break;
+        }
+        assert!(passes < 10, "chunked pruning failed to terminate");
+    }
+
+    // 3 slots x 2 batches x 3 txs x 2 events, same totals a single pass would have deleted.
+    assert_eq!(passes, 3);
+    assert_eq!(stats.slots, 3);
+    assert_eq!(stats.batches, 6);
+    assert_eq!(stats.transactions, 18);
+    assert_eq!(stats.events, 36);
+    assert_eq!(LedgerDb::pruned_up_to(&db).unwrap(), Some(cutoff));
+
+    for slot_num in 0..3u64 {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(slot_num))
+                .unwrap()
+                .is_none(),
+            "slot {slot_num} below the cutoff must be gone"
+        );
+    }
+    for slot_num in 3..6u64 {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(slot_num))
+                .unwrap()
+                .is_some(),
+            "slot {slot_num} at or above the cutoff must survive"
+        );
+    }
+
+    // The head is untouched: pruning trims the tail, it does not move the tip.
+    let (head_slot_number, _) = ledger_db.get_head_slot().unwrap().unwrap();
+    assert_eq!(head_slot_number.get(), 5);
+
+    // Events below the cutoff are gone and the retained ones still resolve.
+    assert!(db.get::<EventByNumber>(&EventNumber(0)).unwrap().is_none());
+    assert!(db.get::<EventByNumber>(&EventNumber(35)).unwrap().is_none());
+    assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+
+    // Pruning below the oldest remaining slot is a no-op rather than an error.
+    let again = LedgerDb::prune_up_to(db.clone(), SlotNumber::new(1), 100).unwrap();
+    assert_eq!(again, Default::default());
+    assert_eq!(LedgerDb::pruned_up_to(&db).unwrap(), Some(cutoff));
+
+    // Compaction after a prune must leave the surviving rows readable.
+    LedgerDb::compact_pruned_cfs(&db).unwrap();
+    assert!(db
+        .get::<SlotByNumber>(&SlotNumber::new(5))
+        .unwrap()
+        .is_some());
+    assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
 }
