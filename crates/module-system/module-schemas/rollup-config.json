@@ -592,10 +592,12 @@
           "minimum": 0
         },
         "num_cache_warmup_workers": {
-          "description": "The number of workers that warm up the main executor cache.",
-          "type": "integer",
+          "description": "Deprecated and ignored: the cache warm-up workers were removed. Accepted only so that\nexisting configs keep parsing; delete it from your config.\nWill be removed in <https://github.com/Sovereign-Labs/sovereign-sdk/issues/3228>.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint",
-          "default": 3,
           "minimum": 0
         },
         "postgres_config": {
