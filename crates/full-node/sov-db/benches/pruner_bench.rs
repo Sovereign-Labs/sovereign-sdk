@@ -64,8 +64,9 @@ fn bench_pruner(c: &mut Criterion) {
             },
             |(_tempdir, rocksdb)| {
                 let pruner = Pruner::new(rocksdb.clone(), None);
-                let output = pruner
-                    .collect_pruning_batch_for_module_accessory_state(100)
+                // Versions run to 8_000 above; keep the newest 100 behind the cutoff.
+                let (output, _cursor) = pruner
+                    .collect_pruning_batch_for_module_accessory_state(SlotNumber::new(7_900), None)
                     .unwrap();
                 rocksdb.write_schemas(&output.pruning_batch).unwrap();
             },

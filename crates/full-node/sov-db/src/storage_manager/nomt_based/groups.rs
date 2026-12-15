@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Context;
 use rockbound::cache::delta_reader::DeltaReader;
 use rockbound::versioned_db::VersionedDeltaReader;
-use rockbound::SchemaBatch;
+use rockbound::{SchemaBatch, SchemaKey};
 use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::reexports::digest;
 
@@ -461,10 +461,24 @@ where
         update_ledger_finalized_height(self.ledger.clone())
     }
 
-    pub(crate) fn start_pruner(&self, versions_to_keep: usize, max_batch_size: usize) -> PrunerJob {
+    pub(crate) fn start_pruner(
+        &self,
+        versions_to_keep: usize,
+        max_batch_size: usize,
+        accessory_cursor: Option<SchemaKey>,
+    ) -> anyhow::Result<PrunerJob> {
+        // Accessory state is versioned by the same slot numbers as user state, so the cutoff
+        // rockbound derives internally for user/kernel is the right one for accessory too.
+        let accessory_cutoff = self
+            .flat_state
+            .user
+            .get_committed_version_live_db()?
+            .and_then(|committed| committed.checked_sub(versions_to_keep as u64))
+            .map(SlotNumber::new);
         tracing::info!(
             versions_to_keep,
             max_batch_size,
+            ?accessory_cutoff,
             "Starting pruner task iteration"
         );
         // User and kernel state are versioned by rockbound's `VersionedDB`, which owns
@@ -522,15 +536,30 @@ where
                 })
             });
 
-        // Spawn accessory pruner thread.
-        let accessory_state = std::thread::spawn(move || -> anyhow::Result<PrunerJobOutput> {
-            accessory_pruner.collect_pruning_batch::<ModuleAccessoryState>(versions_to_keep as u64)
-        });
+        // Spawn accessory pruner thread. It shares the user/kernel cutoff: accessory state is
+        // written per slot in the same version space, so one height means the same thing to all
+        // three.
+        let accessory_state = std::thread::spawn(
+            move || -> anyhow::Result<(PrunerJobOutput, Option<SchemaKey>)> {
+                let Some(cutoff) = accessory_cutoff else {
+                    // Nothing is old enough to prune yet; skip the scan entirely.
+                    return Ok((
+                        PrunerJobOutput {
+                            pruning_batch: SchemaBatch::new(),
+                            hit_size_limit: false,
+                        },
+                        None,
+                    ));
+                };
+                accessory_pruner
+                    .collect_pruning_batch_for_module_accessory_state(cutoff, accessory_cursor)
+            },
+        );
 
-        PrunerJob {
+        Ok(PrunerJob {
             historical_state,
             accessory_state,
-        }
+        })
     }
 }
 pub(crate) struct SnapshotGroup {
@@ -542,6 +571,8 @@ pub(crate) struct SnapshotGroup {
 pub(crate) struct PruneGroup {
     historical_state: PrunerJobOutput,
     accessory: PrunerJobOutput,
+    /// Base key the next accessory pass resumes from; `None` once the key space is swept.
+    pub(crate) accessory_next_cursor: Option<SchemaKey>,
 }
 
 impl PruneGroup {
@@ -560,7 +591,7 @@ pub(crate) struct CommitGroup {
 // Collection of 2 handles to pruner threads for each database.
 pub(crate) struct PrunerJob {
     historical_state: JoinHandle<anyhow::Result<PrunerJobOutput>>,
-    accessory_state: JoinHandle<anyhow::Result<PrunerJobOutput>>,
+    accessory_state: JoinHandle<anyhow::Result<(PrunerJobOutput, Option<SchemaKey>)>>,
 }
 
 /// The output of a pruner job
@@ -582,7 +613,7 @@ impl PrunerJob {
             .join()
             .map_err(|e| anyhow::anyhow!("Historical state pruner panicked: {:?}", e))?
             .context("historical state pruning batch collection failed")?;
-        let accessory_state = self
+        let (accessory_state, accessory_next_cursor) = self
             .accessory_state
             .join()
             .map_err(|e| anyhow::anyhow!("Accessory state pruner panicked: {:?}", e))?
@@ -591,6 +622,7 @@ impl PrunerJob {
         Ok(PruneGroup {
             historical_state,
             accessory: accessory_state,
+            accessory_next_cursor,
         })
     }
 }

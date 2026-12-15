@@ -22,8 +22,19 @@ impl Pruner {
         Self { db, max_batch_size }
     }
 
-    /// Gathers all delete operations that can prune older versions.
-    pub fn collect_pruning_batch<T>(&self, keep_versions: u64) -> anyhow::Result<PrunerJobOutput>
+    /// Gathers delete operations for every version older than each key's newest version at
+    /// or before `cutoff`, walking base keys from `resume_from` (or the end of the key space).
+    ///
+    /// Both the keys examined and the keys queued for deletion are capped by
+    /// `max_batch_size`. Capping inspection is what bounds the pass: a pass that finds
+    /// nothing to prune would otherwise walk every base key in the database, so the scan is
+    /// most expensive exactly when there is no work to do. The returned cursor is where the
+    /// next pass resumes, `None` once the whole key space has been swept.
+    pub fn collect_pruning_batch<T>(
+        &self,
+        cutoff: SlotNumber,
+        resume_from: Option<SchemaKey>,
+    ) -> anyhow::Result<(PrunerJobOutput, Option<SchemaKey>)>
     where
         T: Schema<Key = VersionedSchemaKey>,
         VersionedSchemaKey: SeekKeyEncoder<T> + KeyCodec<T>,
@@ -33,31 +44,29 @@ impl Pruner {
         let mut keys_to_prune = 0;
         let mut pruning_batch = SchemaBatch::new();
         let mut hit_size_limit = false;
-        if keep_versions == 0 {
-            return Err(anyhow::anyhow!("keep_versions must be at least 1"));
-        }
+        let mut next_cursor = None;
+        let max_batch_size = self
+            .max_batch_size
+            .unwrap_or(DEFAULT_MAX_PRUNING_BATCH_SIZE);
 
-        let unique_base_keys = UniqueBaseKeysIterator::new(&self.db)?;
+        let unique_base_keys = UniqueBaseKeysIterator::new(&self.db, resume_from)?;
 
         // For each unique base key, find versions to prune
         for base_key in unique_base_keys {
             keys_inspected += 1;
             let base_key = base_key?;
-            if let Some((oldest_version, last_prunable_version)) =
-                self.get_prunable_version_for_base_key::<T>(&base_key, keep_versions)?
+            if let Some((oldest_version, floor_version)) =
+                self.prunable_range_for_base_key::<T>(&base_key, cutoff)?
             {
                 keys_to_prune += 1;
                 pruning_batch.delete_range::<T>(
                     &(base_key.clone(), oldest_version),
-                    &(base_key, last_prunable_version),
+                    &(base_key.clone(), floor_version),
                 )?;
             }
-            if keys_to_prune
-                >= self
-                    .max_batch_size
-                    .unwrap_or(DEFAULT_MAX_PRUNING_BATCH_SIZE)
-            {
+            if keys_to_prune >= max_batch_size || keys_inspected >= max_batch_size {
                 hit_size_limit = true;
+                next_cursor = Some(base_key);
                 break;
             }
         }
@@ -73,57 +82,62 @@ impl Pruner {
             });
         });
 
-        Ok(PrunerJobOutput {
-            pruning_batch,
-            hit_size_limit,
-        })
+        Ok((
+            PrunerJobOutput {
+                pruning_batch,
+                hit_size_limit,
+            },
+            next_cursor,
+        ))
     }
 
-    /// Can be pruned up to a returned version (included).
-    /// Create an iterator for a given key between version genesis and max.
-    /// Seek to last and skip keep versions in a direction of the start.
-    /// If there's something, meaning it can be pruned.
-    fn get_prunable_version_for_base_key<T>(
+    /// The half-open range of versions of `base_key` that may be deleted: from its oldest
+    /// version up to, but excluding, its newest version at or before `cutoff`.
+    ///
+    /// Keeping that floor entry is what makes a height cutoff safe. A read at any height at
+    /// or after `cutoff` resolves to the newest version at or before it, so dropping the
+    /// floor would make the key read as absent (or resolve to a newer value) rather than
+    /// merely losing history. `None` when the key has no version at or before `cutoff`, or
+    /// nothing older than it.
+    fn prunable_range_for_base_key<T>(
         &self,
         base_key: &SchemaKey,
-        keep_versions: u64,
+        cutoff: SlotNumber,
     ) -> anyhow::Result<Option<(SlotNumber, SlotNumber)>>
     where
         T: Schema<Key = VersionedSchemaKey>,
         VersionedSchemaKey: SeekKeyEncoder<T>,
     {
         let start = (base_key.clone(), SlotNumber::GENESIS);
-        let end = (base_key.clone(), SlotNumber::MAX);
+        // `iter_range`'s upper bound is exclusive, so step past `cutoff` to include it.
+        let end = (base_key.clone(), cutoff.saturating_add(1));
+
         let mut iter = self.db.iter_range::<T>(&start, &end)?.rev();
         iter.seek_to_last();
-
-        let mut iter = iter.skip(keep_versions as usize);
-
-        // Making range inclusive
-        let last_version_to_prune = iter.next().transpose()?.map(|n| n.key.1.saturating_add(1));
-        let range = match last_version_to_prune {
-            None => None,
-            Some(end_range) => {
-                // Not ideal, as a second iterator, but more effective in non-pruning case.
-                let mut iter = self.db.iter_range::<T>(&start, &end)?.rev();
-                iter.seek_to_first();
-                let start = iter
-                    .next()
-                    .transpose()?
-                    .expect("Start range should be found with non-empty end range");
-
-                Some((start.key.1, end_range))
-            }
+        let Some(floor) = iter.next().transpose()? else {
+            return Ok(None);
         };
-        Ok(range)
+
+        let mut iter = self.db.iter_range::<T>(&start, &end)?;
+        iter.seek_to_first();
+        let oldest = iter
+            .next()
+            .transpose()?
+            .expect("a floor version implies at least one version in range");
+
+        if oldest.key.1 >= floor.key.1 {
+            return Ok(None);
+        }
+        Ok(Some((oldest.key.1, floor.key.1)))
     }
 
     /// For accessory DB
     pub fn collect_pruning_batch_for_module_accessory_state(
         &self,
-        keep_versions: u64,
-    ) -> anyhow::Result<PrunerJobOutput> {
-        self.collect_pruning_batch::<ModuleAccessoryState>(keep_versions)
+        cutoff: SlotNumber,
+        resume_from: Option<SchemaKey>,
+    ) -> anyhow::Result<(PrunerJobOutput, Option<SchemaKey>)> {
+        self.collect_pruning_batch::<ModuleAccessoryState>(cutoff, resume_from)
     }
 }
 
@@ -140,9 +154,16 @@ where
     T: Schema<Key = VersionedSchemaKey> + 'a,
     VersionedSchemaKey: SeekKeyEncoder<T>,
 {
-    fn new(db: &'a DB) -> anyhow::Result<Self> {
+    /// Walks base keys from the end of the key space downwards, or from `resume_from`
+    /// (inclusive) when a previous capped pass stopped there.
+    fn new(db: &'a DB, resume_from: Option<SchemaKey>) -> anyhow::Result<Self> {
         let mut iter = db.iter::<T>()?.rev();
-        iter.seek_to_last();
+        match resume_from {
+            // Seek to the key's highest possible version so the reverse scan yields that key
+            // first, then continues to keys below it.
+            Some(key) => iter.seek(&(key, SlotNumber::MAX))?,
+            None => iter.seek_to_last(),
+        }
         Ok(Self { iter })
     }
 }
@@ -174,6 +195,7 @@ where
 mod tests {
     use std::sync::Arc;
 
+    use rockbound::DB;
     use sov_rollup_interface::common::SlotNumber;
 
     use crate::accessory_db::AccessoryDb;
@@ -324,152 +346,114 @@ mod tests {
 
         let pruner = Pruner::new(rocksdb.clone(), None);
 
-        let keys_to_prune = pruner
-            .collect_pruning_batch::<ModuleAccessoryState>(3)
+        // Head is version 9 and we keep 3, so the cutoff is 6: every key keeps its newest
+        // version at or before 6 (its floor) plus everything after, and loses the rest.
+        let (output, next_cursor) = pruner
+            .collect_pruning_batch::<ModuleAccessoryState>(SlotNumber::new(6), None)
             .unwrap();
-        rocksdb.write_schemas(&keys_to_prune.pruning_batch).unwrap();
+        rocksdb.write_schemas(&output.pruning_batch).unwrap();
+        assert!(!output.hit_size_limit, "uncapped pass must sweep every key");
+        assert!(next_cursor.is_none(), "a complete sweep leaves no cursor");
 
-        // Assert that keys are deleted
-        // Key A: has versions [6,7,8,9] -> keep [7,8,9], prune [6]
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"A".to_vec(), SlotNumber::new(6)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"A".to_vec(), SlotNumber::new(7)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"A".to_vec(), SlotNumber::new(8)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"A".to_vec(), SlotNumber::new(9)))
-            .unwrap()
-            .is_some());
+        // B has no version at or before the cutoff, so there is no floor to keep and nothing
+        // older to drop. G's floor is its oldest version, so it is already minimal. E and F
+        // are the cold keys a per-key count would never have touched.
+        let expected: &[(&[u8], &[u64])] = &[
+            (b"A", &[6, 7, 8, 9]),
+            (b"B", &[7, 8, 9]),
+            (b"C", &[6, 7, 8, 9]),
+            (b"D", &[6, 9]),
+            (b"E", &[2]),
+            (b"F", &[3]),
+            (b"G", &[0, 7, 8, 9]),
+        ];
+        for (key, kept) in expected {
+            for version in 0..=9u64 {
+                let present = rocksdb
+                    .get::<ModuleAccessoryState>(&(key.to_vec(), SlotNumber::new(version)))
+                    .unwrap()
+                    .is_some();
+                assert_eq!(
+                    present,
+                    kept.contains(&version),
+                    "key {} version {version}: expected present={}",
+                    String::from_utf8_lossy(key),
+                    kept.contains(&version),
+                );
+            }
+        }
+    }
 
-        // Key B: has versions [7,8,9] -> keep all (only 3 versions)
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"B".to_vec(), SlotNumber::new(7)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"B".to_vec(), SlotNumber::new(8)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"B".to_vec(), SlotNumber::new(9)))
-            .unwrap()
-            .is_some());
+    /// A capped pass must resume where the last one stopped: inspecting at most
+    /// `max_batch_size` base keys per pass is only safe if the cursor eventually reaches every
+    /// key, so draining in small passes has to land on the same state as one uncapped pass.
+    #[test]
+    fn capped_passes_sweep_the_whole_key_space() {
+        fn seed(db: &DB) {
+            for version in 0..6u64 {
+                let writes = (0..20u8)
+                    .map(|k| (vec![b'k', k], Some(SlotValue::from(vec![version as u8]))))
+                    .collect::<Vec<_>>();
+                let batch =
+                    AccessoryDb::materialize_values(writes, SlotNumber::new(version)).unwrap();
+                db.write_schemas(&batch).unwrap();
+            }
+        }
+        fn surviving(db: &DB) -> Vec<(Vec<u8>, u64)> {
+            let mut out = Vec::new();
+            for k in 0..20u8 {
+                for version in 0..6u64 {
+                    let key = (vec![b'k', k], SlotNumber::new(version));
+                    if db.get::<ModuleAccessoryState>(&key).unwrap().is_some() {
+                        out.push((key.0, version));
+                    }
+                }
+            }
+            out
+        }
 
-        // Key C: has versions [0,1,2,3,4,5,6,7,8,9] -> keep [7,8,9], prune [0,1,2,3,4,5,6]
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(0)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(1)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(2)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(3)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(4)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(5)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(6)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(7)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(8)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"C".to_vec(), SlotNumber::new(9)))
-            .unwrap()
-            .is_some());
+        let cutoff = SlotNumber::new(4);
 
-        // Key D: has versions [0,3,6,9] -> keep [3,6,9], prune [0]
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"D".to_vec(), SlotNumber::new(0)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"D".to_vec(), SlotNumber::new(3)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"D".to_vec(), SlotNumber::new(6)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"D".to_vec(), SlotNumber::new(9)))
-            .unwrap()
-            .is_some());
+        let uncapped_dir = tempfile::tempdir().unwrap();
+        let uncapped = Arc::new(
+            AccessoryDb::get_rockbound_options()
+                .default_setup_db_as_subdir(uncapped_dir.path())
+                .unwrap(),
+        );
+        seed(&uncapped);
+        let (output, cursor) = Pruner::new(uncapped.clone(), None)
+            .collect_pruning_batch::<ModuleAccessoryState>(cutoff, None)
+            .unwrap();
+        uncapped.write_schemas(&output.pruning_batch).unwrap();
+        assert!(cursor.is_none());
 
-        // Key E: has versions [0,1,2] -> keep all (only 3 versions)
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"E".to_vec(), SlotNumber::new(0)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"E".to_vec(), SlotNumber::new(1)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"E".to_vec(), SlotNumber::new(2)))
-            .unwrap()
-            .is_some());
-
-        // Key F: has versions [0,1,2,3] -> keep [1,2,3], prune [0]
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"F".to_vec(), SlotNumber::new(0)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"F".to_vec(), SlotNumber::new(1)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"F".to_vec(), SlotNumber::new(2)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"F".to_vec(), SlotNumber::new(3)))
-            .unwrap()
-            .is_some());
-
-        // Key G: has versions [0,7,8,9] -> keep [7,8,9], prune [0]
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"G".to_vec(), SlotNumber::new(0)))
-            .unwrap()
-            .is_none());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"G".to_vec(), SlotNumber::new(7)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"G".to_vec(), SlotNumber::new(8)))
-            .unwrap()
-            .is_some());
-        assert!(rocksdb
-            .get::<ModuleAccessoryState>(&(b"G".to_vec(), SlotNumber::new(9)))
-            .unwrap()
-            .is_some());
+        let capped_dir = tempfile::tempdir().unwrap();
+        let capped = Arc::new(
+            AccessoryDb::get_rockbound_options()
+                .default_setup_db_as_subdir(capped_dir.path())
+                .unwrap(),
+        );
+        seed(&capped);
+        let pruner = Pruner::new(capped.clone(), Some(3));
+        let mut resume = None;
+        let mut passes = 0;
+        loop {
+            let (output, next) = pruner
+                .collect_pruning_batch::<ModuleAccessoryState>(cutoff, resume)
+                .unwrap();
+            capped.write_schemas(&output.pruning_batch).unwrap();
+            passes += 1;
+            assert!(passes < 50, "capped passes failed to terminate");
+            match next {
+                Some(_) => resume = next,
+                None => break,
+            }
+        }
+        assert!(passes > 1, "cap of 3 over 20 keys must take several passes");
+        assert_eq!(
+            surviving(&capped),
+            surviving(&uncapped),
+            "draining in capped passes must match a single uncapped pass"
+        );
     }
 }
