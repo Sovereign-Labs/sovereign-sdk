@@ -136,6 +136,7 @@ impl Metric for ZkAggregatedProofMetrics {
         )
     }
 
+    #[allow(clippy::float_arithmetic)] // Native-only metrics export, never runs in the zkVM.
     fn track_in_prometheus(&self) {
         static DURATION: LazyLock<Histogram> = LazyLock::new(|| {
             register_histogram!(
