@@ -494,7 +494,8 @@ mod tests {
     #[test]
     fn ledger_pruner_config_round_trips_through_toml() {
         use sov_db::config::{
-            default_max_slots_per_prune_pass, LedgerPrunerConfig, PrunerConfig, RollupDbConfig,
+            default_max_slots_per_prune_pass, default_retained_event_keys, LedgerPrunerConfig,
+            PrunerConfig, RollupDbConfig,
         };
         use std::num::NonZeroU64;
 
@@ -516,6 +517,7 @@ mod tests {
                 block_interval: 10,
                 slots_to_keep: NonZeroU64::new(432_000).unwrap(),
                 max_slots_per_pass: default_max_slots_per_prune_pass(),
+                retain_event_keys: default_retained_event_keys(),
             }
         );
         // State pruning is a separate decision and must not be switched on by this section.

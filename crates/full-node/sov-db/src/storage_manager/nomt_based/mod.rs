@@ -173,7 +173,8 @@ where
         witness_generation: bool,
     ) -> anyhow::Result<Self> {
         let mut pruning = PruningController::new(custom_config.config().pruner());
-        let ledger_pruning = LedgerPruningController::new(custom_config.config().ledger_pruner);
+        let ledger_pruning =
+            LedgerPruningController::new(custom_config.config().ledger_pruner.clone());
         let mut db_group = DbGroup::new(custom_config)?;
         db_group.update_ledger_finalized_height()?;
         // Run the one-time startup prune now (a no-op unless `PrunerConfig::OnceAtStartup`), before

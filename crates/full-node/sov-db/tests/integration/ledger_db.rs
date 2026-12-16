@@ -2,7 +2,7 @@ use futures::StreamExt;
 use rockbound::SchemaBatch;
 use sov_db::ledger_db::pruner::LedgerPruneStats;
 use sov_db::ledger_db::{LedgerDb, SlotCommit};
-use sov_db::schema::types::EventNumber;
+use sov_db::schema::types::{EventNumber, StoredTransaction, TxNumber};
 use sov_db::{
     define_table_with_seek_key_codec, define_table_without_codec, impl_borsh_value_codec,
 };
@@ -23,6 +23,7 @@ use sov_test_utils::TestTxReceiptContents;
 
 define_table_with_seek_key_codec!((EventByNumber) EventNumber => StoredEvent);
 define_table_with_seek_key_codec!((SlotByNumber) SlotNumber => sov_db::schema::types::StoredSlot);
+define_table_with_seek_key_codec!((TxByNumber) TxNumber => StoredTransaction);
 
 #[derive(Debug, serde::Deserialize)]
 struct TestEventKeyOnly;
@@ -32,6 +33,18 @@ impl TryFrom<(u64, &StoredEvent)> for TestEventKeyOnly {
 
     fn try_from(_: (u64, &StoredEvent)) -> Result<Self, Self::Error> {
         Ok(Self)
+    }
+}
+
+/// Keeps the event number, so a test can say which rows a by-key query returned.
+#[derive(Debug)]
+struct TestEventNumber(u64);
+
+impl TryFrom<(u64, &StoredEvent)> for TestEventNumber {
+    type Error = anyhow::Error;
+
+    fn try_from((number, _): (u64, &StoredEvent)) -> Result<Self, Self::Error> {
+        Ok(Self(number))
     }
 }
 
@@ -581,7 +594,7 @@ async fn test_prune_up_to() {
     let mut stats = LedgerPruneStats::default();
     let mut passes = 0;
     loop {
-        let pass = LedgerDb::prune_up_to(db.clone(), cutoff, 1).unwrap();
+        let pass = LedgerDb::prune_up_to(db.clone(), cutoff, 1, &[]).unwrap();
         passes += 1;
         assert_eq!(pass.slots, 1, "max_slots=1 must remove exactly one slot");
         assert_eq!(
@@ -642,7 +655,7 @@ async fn test_prune_up_to() {
     assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
 
     // Pruning below the oldest remaining slot is a no-op rather than an error.
-    let again = LedgerDb::prune_up_to(db.clone(), SlotNumber::new(1), 100).unwrap();
+    let again = LedgerDb::prune_up_to(db.clone(), SlotNumber::new(1), 100, &[]).unwrap();
     assert_eq!(again, Default::default());
     assert_eq!(LedgerDb::pruned_up_to(&db).unwrap(), Some(cutoff));
 
@@ -653,4 +666,87 @@ async fn test_prune_up_to() {
         .unwrap()
         .is_some());
     assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+}
+
+/// A retained key's events outlive the transactions that emitted them.
+///
+/// This is what lets a Hyperlane validator rebuild its merkle tree from
+/// `MerkleTreeHook/InsertedIntoTree` after the history around it is gone: `/ledger/events/
+/// by-key` reads `EventByKey` and then `EventByNumber`, and touches neither the transaction
+/// nor the slot. The fixture alternates `k1` and `k2` within every transaction, so retaining
+/// one of them leaves the pruned event numbers non-contiguous and the range delete has to be
+/// split around each survivor.
+// Multi-threaded: the by-key walk uses `block_in_place`.
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_event_keys_outlive_their_transactions() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    for slot_num in 0..6 {
+        let schema_batch = create_slot_schema_batch(slot_num, &ledger_db);
+        storage_manager.commit(&schema_batch);
+    }
+
+    let retain = [sov_rollup_interface::stf::EventKey::new(b"k1")];
+    let stats = LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &retain).unwrap();
+
+    assert_eq!(stats.slots, 3);
+    assert_eq!(stats.transactions, 18);
+    // 3 slots x 2 batches x 3 txs x 2 events, half of them under the retained key.
+    assert_eq!(
+        stats.events, 18,
+        "retained events must not be counted as deleted"
+    );
+
+    // `k1` is the first event of each transaction, so it holds the even numbers.
+    for number in 0..36u64 {
+        let row = db.get::<EventByNumber>(&EventNumber(number)).unwrap();
+        if number % 2 == 0 {
+            assert!(row.is_some(), "retained event {number} must survive");
+        } else {
+            assert!(row.is_none(), "pruned event {number} must be gone");
+        }
+    }
+
+    // Their transactions are gone all the same: retention is per event, not per transaction.
+    for tx in 0..18u64 {
+        assert!(
+            db.get::<TxByNumber>(&TxNumber(tx)).unwrap().is_none(),
+            "transaction {tx} below the cutoff must be pruned"
+        );
+    }
+
+    // The point of all of it: the by-key walk still serves the orphaned events.
+    let page = sov_db::ledger_db::event_helper::get_events_by_key_helper::<TestEventNumber>(
+        &ledger_db, "k1", None, 100, None,
+    )
+    .await
+    .unwrap();
+    let returned: Vec<u64> = page.events_response.iter().map(|e| e.0).collect();
+    assert_eq!(
+        returned,
+        (0..72u64).step_by(2).collect::<Vec<_>>(),
+        "every k1 event must still be readable, pruned slots included"
+    );
+
+    // And the pruned key is absent from the index rather than resolving to deleted rows.
+    let pruned = sov_db::ledger_db::event_helper::get_events_by_key_helper::<TestEventNumber>(
+        &ledger_db, "k2", None, 100, None,
+    )
+    .await
+    .unwrap();
+    let returned: Vec<u64> = pruned.events_response.iter().map(|e| e.0).collect();
+    assert_eq!(
+        returned,
+        (37..72u64).step_by(2).collect::<Vec<_>>(),
+        "k2 must keep only what is at or above the cutoff"
+    );
+
+    // Compaction drops the tombstones around the survivors without taking them too.
+    LedgerDb::compact_pruned_cfs(&db).unwrap();
+    assert!(db.get::<EventByNumber>(&EventNumber(0)).unwrap().is_some());
+    assert!(db.get::<EventByNumber>(&EventNumber(1)).unwrap().is_none());
 }

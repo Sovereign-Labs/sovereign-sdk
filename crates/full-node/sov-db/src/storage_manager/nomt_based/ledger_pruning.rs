@@ -4,6 +4,7 @@ use std::thread::JoinHandle;
 use anyhow::Context;
 use rockbound::{SchemaBatch, DB};
 use sov_rollup_interface::common::SlotNumber;
+use sov_rollup_interface::stf::EventKey;
 
 use super::groups::DbGroup;
 use crate::config::LedgerPrunerConfig;
@@ -25,6 +26,8 @@ type CollectJob = JoinHandle<anyhow::Result<(SchemaBatch, LedgerPruneStats)>>;
 /// is far heavier, runs on its own thread too.
 pub(crate) struct LedgerPruningController {
     config: LedgerPrunerConfig,
+    /// `retain_event_keys` in the form the pruner wants, built once rather than per pass.
+    retain: Arc<[EventKey]>,
     /// Reads in progress; its batch is written on a later finalize.
     in_flight: Option<CollectJob>,
     /// A compaction started after a catch-up, joined opportunistically for its result.
@@ -38,8 +41,18 @@ pub(crate) struct LedgerPruningController {
 
 impl LedgerPruningController {
     pub(crate) fn new(config: LedgerPrunerConfig) -> Self {
+        let retain = match &config {
+            LedgerPrunerConfig::Periodic {
+                retain_event_keys, ..
+            } => retain_event_keys
+                .iter()
+                .map(|key| EventKey::new(key.as_bytes()))
+                .collect(),
+            LedgerPrunerConfig::Off => Arc::from([]),
+        };
         Self {
             config,
+            retain,
             in_flight: None,
             compaction: None,
             last_finish_at_height: None,
@@ -60,6 +73,7 @@ impl LedgerPruningController {
             block_interval,
             slots_to_keep,
             max_slots_per_pass,
+            ..
         } = self.config
         else {
             return Ok(());
@@ -82,8 +96,9 @@ impl LedgerPruningController {
         };
 
         let max_slots = max_slots_per_pass.get();
+        let retain = self.retain.clone();
         self.in_flight = Some(std::thread::spawn(move || {
-            LedgerDb::collect_prune_batch(ledger, SlotNumber::new(cutoff), max_slots)
+            LedgerDb::collect_prune_batch(ledger, SlotNumber::new(cutoff), max_slots, &retain)
         }));
         Ok(())
     }

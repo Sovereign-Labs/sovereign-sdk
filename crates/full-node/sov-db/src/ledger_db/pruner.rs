@@ -79,8 +79,10 @@ impl LedgerDb {
         db: Arc<DB>,
         cutoff: SlotNumber,
         max_slots: u64,
+        retain_event_keys: &[EventKey],
     ) -> anyhow::Result<LedgerPruneStats> {
-        let (batch, stats) = Self::collect_prune_batch(db.clone(), cutoff, max_slots)?;
+        let (batch, stats) =
+            Self::collect_prune_batch(db.clone(), cutoff, max_slots, retain_event_keys)?;
         db.write_schemas(&batch)?;
         Ok(stats)
     }
@@ -88,10 +90,14 @@ impl LedgerDb {
     /// The read-only half of [`Self::prune_up_to`]: gathers the deletes without applying them,
     /// so a caller can do the reads away from a latency-sensitive thread and write the batch
     /// itself. An empty batch means there was nothing to prune.
+    ///
+    /// Events under a key in `retain_event_keys` are left in place, along with their
+    /// `EventByKey` index rows; everything else in range goes, their transactions included.
     pub fn collect_prune_batch(
         db: Arc<DB>,
         cutoff: SlotNumber,
         max_slots: u64,
+        retain_event_keys: &[EventKey],
     ) -> anyhow::Result<(SchemaBatch, LedgerPruneStats)> {
         anyhow::ensure!(max_slots > 0, "max_slots must be at least 1");
         let reader = DeltaReader::new(db, Vec::new());
@@ -131,12 +137,29 @@ impl LedgerDb {
         batch.delete_range::<SlotByNumber>(&from.slot, &to.slot)?;
         batch.delete_range::<BatchByNumber>(&from.batch, &to.batch)?;
         batch.delete_range::<TxByNumber>(&from.tx, &to.tx)?;
-        batch.delete_range::<EventByNumber>(&from.event, &to.event)?;
+
+        // `EventByNumber` is numbered across every key at once, so a retained key's events sit
+        // scattered through the range rather than at one end of it. Delete the gaps between
+        // them instead of the whole span.
+        let retained = Self::retained_event_numbers(&reader, retain_event_keys, &from, &to)?;
+        let mut gap_start = from.event;
+        for kept in &retained {
+            if *kept > gap_start {
+                batch.delete_range::<EventByNumber>(&gap_start, kept)?;
+            }
+            gap_start = EventNumber(kept.0.saturating_add(1));
+        }
+        if gap_start < to.event {
+            batch.delete_range::<EventByNumber>(&gap_start, &to.event)?;
+        }
 
         // `EventByKey` is `(EventKey, TxNumber, EventNumber)`, so one exact key is a
         // contiguous range. `EventCountByKey` holds the key set, which is small - a row per
         // event variant, not per event - so the whole index is cleared without a scan.
         for (event_key, _) in Self::all_event_keys(&reader)? {
+            if retain_event_keys.contains(&event_key) {
+                continue;
+            }
             batch.delete_range::<EventByKey>(
                 &(event_key.clone(), from.tx, EventNumber(0)),
                 &(event_key, to.tx, EventNumber(0)),
@@ -149,10 +172,35 @@ impl LedgerDb {
             slots: to.slot.get() - from.slot.get(),
             batches: to.batch.0 - from.batch.0,
             transactions: to.tx.0 - from.tx.0,
-            events: to.event.0 - from.event.0,
+            events: (to.event.0 - from.event.0).saturating_sub(retained.len() as u64),
             more_to_prune: to.slot < cutoff,
         };
         Ok((batch, stats))
+    }
+
+    /// Event numbers in `[from.event, to.event)` belonging to a retained key, ascending.
+    ///
+    /// Scanned through `EventByKey`, which is ordered by key first, so this costs one range
+    /// read per retained key rather than a walk of the events being pruned.
+    fn retained_event_numbers(
+        reader: &DeltaReader,
+        retain_event_keys: &[EventKey],
+        from: &Cutoffs,
+        to: &Cutoffs,
+    ) -> anyhow::Result<Vec<EventNumber>> {
+        let mut numbers = Vec::new();
+        for key in retain_event_keys {
+            let rows = reader.collect_in_range::<EventByKey, (EventKey, TxNumber, EventNumber)>(
+                (key.clone(), from.tx, EventNumber(0))..(key.clone(), to.tx, EventNumber(0)),
+            )?;
+            numbers.extend(
+                rows.into_iter()
+                    .map(|((_, _, event), ())| event)
+                    .filter(|event| *event >= from.event && *event < to.event),
+            );
+        }
+        numbers.sort_unstable();
+        Ok(numbers)
     }
 
     /// Every event key the ledger has ever seen. `EventCountByKey` holds one row per event

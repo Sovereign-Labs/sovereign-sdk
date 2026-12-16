@@ -1059,6 +1059,7 @@ fn ledger_pruning_runs_on_finalize() {
         block_interval: 1,
         slots_to_keep: NonZeroU64::new(SLOTS_TO_KEEP).unwrap(),
         max_slots_per_pass: NonZeroU64::new(4).unwrap(),
+        retain_event_keys: Vec::new(),
     };
     let db = run_ledger_blocks(config, BLOCKS);
 
@@ -1107,6 +1108,7 @@ fn ledger_pruning_keeps_a_minimum_lag_behind_the_tip() {
         block_interval: 1,
         slots_to_keep: NonZeroU64::new(1).unwrap(),
         max_slots_per_pass: NonZeroU64::new(100).unwrap(),
+        retain_event_keys: Vec::new(),
     };
     let db = run_ledger_blocks(config, BLOCKS);
 

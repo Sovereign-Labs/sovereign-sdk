@@ -146,7 +146,7 @@ pub enum PrunerConfig {
 /// the `ledger_pruner` section disables pruning; otherwise select a variant, e.g.
 /// `[storage.ledger_pruner.periodic]`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, JsonSchema,
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LedgerPrunerConfig {
@@ -165,7 +165,32 @@ pub enum LedgerPrunerConfig {
         /// rows are one delete each.
         #[serde(default = "default_max_slots_per_prune_pass")]
         max_slots_per_pass: NonZeroU64,
+        /// Event keys whose events are kept for the life of the chain, however old.
+        ///
+        /// An event is readable through `/ledger/events/by-key` with its transaction, batch
+        /// and slot all pruned away - the lookup goes `EventByKey` then `EventByNumber` and
+        /// touches nothing else - so retaining a key costs only its own rows.
+        ///
+        /// Set it empty to retain nothing. See [`default_retained_event_keys`] for why the
+        /// default is not empty.
+        #[serde(default = "default_retained_event_keys")]
+        retain_event_keys: Vec<String>,
     },
+}
+
+/// Event keys retained for the life of the chain when `retain_event_keys` is omitted.
+///
+/// A Hyperlane validator rebuilds its incremental merkle tree by replaying
+/// `MerkleTreeHook/InsertedIntoTree` from index 0, and audits the result against the chain's
+/// own root: a short log reads as a chain rollback and it stops signing. The insertion log is
+/// one row per bridge message - thousands over a chain's life, not millions - so keeping it is
+/// cheap next to the bridge halting the first time a validator restarts after a prune.
+///
+/// Defaulting to retention rather than to an empty list is deliberate. Forgetting the key
+/// breaks a bridge silently and only on the next validator restart; forgetting to clear it
+/// wastes a few megabytes.
+pub fn default_retained_event_keys() -> Vec<String> {
+    vec!["MerkleTreeHook/InsertedIntoTree".to_string()]
 }
 
 /// Default slots removed per ledger prune pass when `max_slots_per_pass` is omitted.
