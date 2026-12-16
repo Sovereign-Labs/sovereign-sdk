@@ -14,6 +14,9 @@ pub(crate) struct ClusterUpdateMetric {
     /// Number of followers whose readiness probe failed entirely (unreachable,
     /// panicked, or cancelled). Disjoint from `not_ready_followers_count`.
     pub errored_followers_count: usize,
+    /// `true` if the database names a leader that is withheld from the
+    /// advertised cluster because it could not be reached.
+    pub leader_unreachable: bool,
 }
 
 impl sov_metrics::Metric for ClusterUpdateMetric {
@@ -61,7 +64,8 @@ impl sov_metrics::Metric for ClusterUpdateMetric {
             buffer,
             ",errored_followers_count={}",
             self.errored_followers_count
-        )
+        )?;
+        write!(buffer, ",leader_unreachable={}", self.leader_unreachable)
     }
 }
 
