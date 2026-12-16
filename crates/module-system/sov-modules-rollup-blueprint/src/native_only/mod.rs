@@ -26,7 +26,7 @@ use sov_rollup_full_node_interface::StateChannel;
 use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_rollup_full_node_interface::StateUpdateReceiver;
 use sov_rollup_interface::common::SlotNumber;
-use sov_rollup_interface::node::da::{DaService, SlotData};
+use sov_rollup_interface::node::da::{BlobSelection, DaService, SlotData};
 use sov_rollup_interface::node::SyncStatus;
 use sov_rollup_interface::storage::HierarchicalStorageManager;
 use sov_rollup_interface::ProvableHeightTracker;
@@ -397,14 +397,13 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
             tracing::warn!("Metrics have been initialized outside of the rollup blueprint, some measurements can be lost on shutdown");
         };
 
-        let da_service = self
+        let mut da_service = self
             .create_da_service(&rollup_config, &secondary_shutdown_controller)
             .await;
         let da_service_handle = da_service.take_background_join_handle().await;
         if let Some(handle) = da_service_handle {
             background_handles.push(handle);
         }
-        let da_service = Arc::new(da_service);
 
         macro_rules! startup_step {
             ($expr:expr) => {
@@ -423,16 +422,6 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
             };
         }
 
-        let da_polling_interval =
-            std::time::Duration::from_millis(rollup_config.runner.da_polling_interval_ms);
-        let da_service_with_cache = startup_step!(
-            DaServiceWithCachedFinalizedHeaders::new(
-                da_service.clone(),
-                &secondary_shutdown_controller,
-                da_polling_interval,
-            )
-            .await
-        );
         let current_finalized_header =
             startup_step!(da_service.get_last_finalized_block_header().await);
 
@@ -493,6 +482,7 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
                     prover_config,
                     rollup_config.proof_manager.is_some(),
                 ));
+                da_service.set_blob_selection(blob_selection(operating_mode));
                 let genesis_da_height = genesis_params.genesis_slot_number();
                 info!(
                     rollup_genesis_height = genesis_da_height,
@@ -555,6 +545,7 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
                     prover_config,
                     rollup_config.proof_manager.is_some(),
                 ));
+                da_service.set_blob_selection(blob_selection(operating_mode));
                 (
                     prover_storage,
                     prev_state_root,
@@ -567,6 +558,17 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
 
         info!(?operating_mode, "Instantiating a new rollup");
 
+        let da_service = Arc::new(da_service);
+        let da_polling_interval =
+            std::time::Duration::from_millis(rollup_config.runner.da_polling_interval_ms);
+        let da_service_with_cache = startup_step!(
+            DaServiceWithCachedFinalizedHeaders::new(
+                da_service.clone(),
+                &secondary_shutdown_controller,
+                da_polling_interval,
+            )
+            .await
+        );
         let da_sync_state = startup_step!(
             make_da_sync_state(
                 genesis_da_height,
@@ -821,6 +823,13 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
             genesis_slot_number: genesis_da_height,
             rpc_aggregation_config: monitoring_config.rpc_aggregation.clone(),
         })
+    }
+}
+
+fn blob_selection(operating_mode: OperatingMode) -> BlobSelection {
+    match operating_mode {
+        OperatingMode::Operator => BlobSelection::BatchesOnly,
+        OperatingMode::Zk | OperatingMode::Optimistic => BlobSelection::BatchesAndProofs,
     }
 }
 

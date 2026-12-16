@@ -85,20 +85,11 @@ impl da::DaVerifier for CelestiaVerifier {
             <Self::Spec as DaSpec>::CompletenessProof,
         >,
     ) -> Result<(), Self::Error> {
-        block_header.validate_dah()?;
-
-        // Batch blobs
-        Self::verify_blobs(
+        self.verify_header_and_batches(
             block_header,
             &relevant_blobs.batch_blobs,
-            self.rollup_batch_namespace,
-            relevant_proofs.batch.inclusion_proof.clone(),
-            relevant_proofs.batch.completeness_proof.clone(),
-        )
-        .map_err(|error| ValidationError::NamespaceValidationError {
-            namespace: NamespaceType::Batch,
-            error,
-        })?;
+            relevant_proofs.batch,
+        )?;
 
         // Proof blobs
         Self::verify_blobs(
@@ -118,6 +109,26 @@ impl da::DaVerifier for CelestiaVerifier {
 }
 
 impl CelestiaVerifier {
+    pub(crate) fn verify_header_and_batches(
+        &self,
+        block_header: &CelestiaHeader,
+        batches: &[BlobWithSender],
+        proof: da::DaProof<Vec<BlobProof>, Option<NamespaceBoundaryProof>>,
+    ) -> Result<(), ValidationError> {
+        block_header.validate_dah()?;
+        Self::verify_blobs(
+            block_header,
+            batches,
+            self.rollup_batch_namespace,
+            proof.inclusion_proof,
+            proof.completeness_proof,
+        )
+        .map_err(|error| ValidationError::NamespaceValidationError {
+            namespace: NamespaceType::Batch,
+            error,
+        })
+    }
+
     /// Input:
     /// * reference [`CelestiaHeader`] to verify against. This data is trusted by this point.
     /// * the slice of [`BlobWithSender`] that has been extracted. Not trusted.
