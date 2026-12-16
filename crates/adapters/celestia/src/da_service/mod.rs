@@ -33,7 +33,8 @@ use sov_rollup_interface::da::{
     BlobReaderTrait, DaProof, DaSpec, DaVerifier, RelevantBlobs, RelevantProofs,
 };
 use sov_rollup_interface::node::da::{
-    run_maybe_retryable_async_fn_with_retries, DaService, MaybeRetryable, SubmitBlobReceipt,
+    run_maybe_retryable_async_fn_with_retries, BlobSelection, DaService, MaybeRetryable,
+    SubmitBlobReceipt,
 };
 use sov_shutdown::SecondaryShutdownController;
 use std::path::Path;
@@ -50,6 +51,7 @@ pub struct CelestiaService {
     client: Arc<celestia_client::Client>,
     rollup_batch_namespace: Namespace,
     rollup_proof_namespace: Namespace,
+    blob_selection: BlobSelection,
     verify_on_fetch_mode: VerifyOnFetchMode,
     signer_address: Option<CelestiaAddress>,
     safe_lead_time: Duration,
@@ -82,6 +84,7 @@ impl CelestiaService {
             client: Arc::new(client),
             rollup_batch_namespace,
             rollup_proof_namespace,
+            blob_selection: BlobSelection::BatchesAndProofs,
             verify_on_fetch_mode,
             signer_address,
             safe_lead_time,
@@ -355,11 +358,17 @@ impl CelestiaService {
             || self.get_namespace_data_at_inner(height, self.rollup_batch_namespace),
             "get_rollup_batch_namespace",
         );
-        let rollup_proof_rows_future = run_maybe_retryable_async_fn_with_retries(
-            self.backoff_policy,
-            || self.get_namespace_data_at_inner(height, self.rollup_proof_namespace),
-            "get_rollup_proof_namespace",
-        );
+        let rollup_proof_rows_future = async {
+            if self.blob_selection == BlobSelection::BatchesOnly {
+                return Ok(NamespaceData::new(Vec::new()));
+            }
+            run_maybe_retryable_async_fn_with_retries(
+                self.backoff_policy,
+                || self.get_namespace_data_at_inner(height, self.rollup_proof_namespace),
+                "get_rollup_proof_namespace",
+            )
+            .await
+        };
 
         let (header, batch_rows, proof_rows) = tokio::try_join!(
             header_future,
@@ -498,6 +507,7 @@ impl CelestiaService {
                 rollup_batch_namespace: self.rollup_batch_namespace,
                 rollup_proof_namespace: self.rollup_proof_namespace,
             },
+            self.blob_selection,
         )
     }
 }
@@ -505,9 +515,10 @@ impl CelestiaService {
 fn verify_block_integrity_for_params(
     block: &FilteredCelestiaBlock,
     rollup_params: RollupParams,
+    blob_selection: BlobSelection,
 ) -> anyhow::Result<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        verify_block_integrity_inner(block, rollup_params)
+        verify_block_integrity_inner(block, rollup_params, blob_selection)
     }))
     .map_err(|panic| {
         anyhow::anyhow!(
@@ -520,6 +531,7 @@ fn verify_block_integrity_for_params(
 fn verify_block_integrity_inner(
     block: &FilteredCelestiaBlock,
     rollup_params: RollupParams,
+    blob_selection: BlobSelection,
 ) -> anyhow::Result<()> {
     let verifier = CelestiaVerifier::new(rollup_params);
 
@@ -534,7 +546,16 @@ fn verify_block_integrity_inner(
     }
     let relevant_proofs = get_extraction_proof(block, &relevant_blobs);
 
-    verifier.verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)?;
+    match blob_selection {
+        BlobSelection::BatchesOnly => verifier.verify_header_and_batches(
+            &block.header,
+            &relevant_blobs.batch_blobs,
+            relevant_proofs.batch,
+        )?,
+        BlobSelection::BatchesAndProofs => {
+            verifier.verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)?;
+        }
+    }
 
     Ok(())
 }
@@ -556,6 +577,10 @@ impl DaService for CelestiaService {
     type Verifier = CelestiaVerifier;
     type FilteredBlock = FilteredCelestiaBlock;
     type Error = BoxError;
+
+    fn set_blob_selection(&mut self, selection: BlobSelection) {
+        self.blob_selection = selection;
+    }
 
     #[instrument(skip(self))]
     async fn get_block_at(&self, height: u64) -> Result<Self::FilteredBlock, Self::Error> {

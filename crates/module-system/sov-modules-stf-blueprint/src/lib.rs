@@ -33,7 +33,7 @@ use sov_modules_api::hooks::BlockHooks;
 use sov_modules_api::transaction::TransactionConsumption;
 pub use sov_modules_api::{BatchWithId, BlobData, Runtime};
 use sov_modules_api::{
-    BlobDataWithId, DaSpec, ExecutionContext, Gas, Genesis, Spec, StateCheckpoint,
+    BlobDataWithId, DaSpec, ExecutionContext, Gas, Genesis, OperatingMode, Spec, StateCheckpoint,
 };
 #[cfg(feature = "native")]
 use sov_rollup_interface::da::BlockHeaderTrait;
@@ -396,13 +396,18 @@ where
     fn select_and_validate_blobs<CF: InjectedControlFlow<S> + Clone>(
         &self,
         runtime: &mut RT,
-        relevant_blobs: RelevantBlobIters<&mut [<S::Da as DaSpec>::BlobTransaction]>,
+        mut relevant_blobs: RelevantBlobIters<&mut [<S::Da as DaSpec>::BlobTransaction]>,
         kernel: &mut KernelStateAccessor<S>,
         cf: CF,
     ) -> (
         BlobSelectorOutput<SelectedBlob<S, IterableBatchWithId<S, CF>>>,
         Vec<DiscardedBlob>,
     ) {
+        if !relevant_blobs.proof_blobs.is_empty()
+            && runtime.chain_state().operating_mode(kernel) == OperatingMode::Operator
+        {
+            relevant_blobs.proof_blobs = &mut [];
+        }
         runtime
             .blob_selector()
             .get_blobs_for_this_slot(relevant_blobs, kernel, cf)

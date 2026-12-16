@@ -20,7 +20,7 @@ use rand::{RngCore, SeedableRng};
 use sov_metrics::MonitoringConfig;
 use sov_rollup_interface::common::HexHash;
 use sov_rollup_interface::da::{BlobReaderTrait, BlockHeaderTrait, DaVerifier, RelevantBlobs};
-use sov_rollup_interface::node::da::DaService;
+use sov_rollup_interface::node::da::{BlobSelection, DaService};
 use sov_shutdown::SecondaryShutdownController;
 use sov_test_utils::sov_toxi_proxi_image::CelestiaRpcProxyFleet;
 use tokio::task::JoinSet;
@@ -409,7 +409,7 @@ async fn test_submit_proof_correct() -> anyhow::Result<()> {
     let dev_node = crate::test_helper::docker::CelestiaDevNode::start().await?;
     let config = dev_node.get_config().await?;
     let secondary_shutdown_controller = SecondaryShutdownController::new();
-    let da_service =
+    let mut da_service =
         CelestiaService::new(config, ROLLUP_PARAMS_DEV, &secondary_shutdown_controller).await;
 
     let zk_proof: Vec<u8> = vec![1, 2, 3, 4, 5, 11, 12, 13, 14, 15];
@@ -429,6 +429,10 @@ async fn test_submit_proof_correct() -> anyhow::Result<()> {
         "Batch blobs should not be sent when submitting proofs"
     );
     assert_single_blob(collected_proof_blobs, signer, response.blob_hash, &zk_proof);
+
+    da_service.set_blob_selection(BlobSelection::BatchesOnly);
+    let (_, proof_blobs) = collect_all_blobs_between(&da_service, height_before).await?;
+    assert!(proof_blobs.is_empty());
 
     Ok(())
 }
@@ -1481,14 +1485,37 @@ async fn verification_fails_if_sender_changed() {
         .unwrap();
 }
 
+#[test]
+fn batches_only_verifies_batches_without_requiring_proof_rows() {
+    let mut block = with_batch_and_proof_same_block::filtered_block();
+    let params = with_batch_and_proof_same_block::ROLLUP_PARAMS;
+    block.rollup_proof_data.data = NamespaceData::new(Vec::new());
+    super::verify_block_integrity_for_params(&block, params, BlobSelection::BatchesOnly).unwrap();
+    assert!(super::verify_block_integrity_for_params(
+        &block,
+        params,
+        BlobSelection::BatchesAndProofs,
+    )
+    .is_err());
+
+    block.rollup_batch_data.data = NamespaceData::new(Vec::new());
+    assert!(
+        super::verify_block_integrity_for_params(&block, params, BlobSelection::BatchesOnly)
+            .is_err()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fetch_integrity_verification_catches_proof_generation_panic() {
     let block = block_with_changed_sender();
 
-    let error =
-        super::verify_block_integrity_for_params(&block, with_rollup_batch_data::ROLLUP_PARAMS)
-            .unwrap_err()
-            .to_string();
+    let error = super::verify_block_integrity_for_params(
+        &block,
+        with_rollup_batch_data::ROLLUP_PARAMS,
+        BlobSelection::BatchesAndProofs,
+    )
+    .unwrap_err()
+    .to_string();
 
     assert!(
         error.contains("Celestia block integrity verification panicked"),

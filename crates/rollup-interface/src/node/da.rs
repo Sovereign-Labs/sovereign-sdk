@@ -116,6 +116,15 @@ pub enum DaWriteRole {
     ReadOnly,
 }
 
+/// Which blobs the rollup needs when fetching DA blocks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlobSelection {
+    /// Only batch blobs are relevant.
+    BatchesOnly,
+    /// Both batch and proof blobs are relevant.
+    BatchesAndProofs,
+}
+
 /// A DaService is the local side of an RPC connection talking to a node of the DA layer
 /// It is *not* part of the logic that is zk-proven.
 ///
@@ -138,6 +147,10 @@ pub trait DaService: Clone + Send + Sync + 'static {
 
     /// The error type for fallible methods.
     type Error: Debug + Send + Sync + Display;
+
+    /// Configures which blobs to fetch before the rollup starts processing blocks.
+    /// Services that always fetch both kinds of blobs can ignore this hint.
+    fn set_blob_selection(&mut self, _selection: BlobSelection) {}
 
     /// Fetch the block at the given height, **waiting for one to be mined** if necessary.
     ///
