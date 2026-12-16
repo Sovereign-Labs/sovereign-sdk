@@ -9,7 +9,7 @@ use sov_rollup_interface::node::da::DaService;
 
 use crate::sequencer::{SeqConfigExtension, SequencerConfig, SequencerKindConfig};
 
-pub const DEFAULT_CONCURRENT_SYNC_TASKS: u8 = 5;
+pub const DEFAULT_CONCURRENT_SYNC_TASKS: u8 = 6;
 
 /// Configuration for StateTransitionRunner.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -19,12 +19,11 @@ pub struct RunnerConfig {
     pub da_polling_interval_ms: u64,
     /// HTTP Server configuration: On this socket REST API and RPC endpoints are going to listen.
     pub http_config: HttpServerConfig,
-    /// How many concurrent tasks to prefetch DA block during sync.
+    /// Maximum concurrent finalized DA block fetches during sync. Zero disables prefetching.
     #[serde(default = "default_concurrent_sync_tasks")]
     pub concurrent_sync_tasks: u8,
-    /// How many blocks maximum will be stored in memory.
-    /// It affects total concurrent requests done do DA service.
-    /// It should be larger than `concurrent_sync_tasks`.
+    /// Maximum number of blocks in flight, waiting for earlier heights, or queued for the runner.
+    /// Must be at least `concurrent_sync_tasks`.
     #[serde(default = "default_prefetch_blocks_capacity")]
     pub pre_fetched_blocks_capacity: NonZero<usize>,
     /// Whether to save transaction bodies to the database.
@@ -33,7 +32,7 @@ pub struct RunnerConfig {
 }
 
 fn default_concurrent_sync_tasks() -> u8 {
-    5
+    DEFAULT_CONCURRENT_SYNC_TASKS
 }
 
 fn default_prefetch_blocks_capacity() -> NonZero<usize> {
@@ -224,6 +223,22 @@ mod tests {
     use sov_metrics::MonitoringConfig;
     use sov_mock_da::MockDaService;
     use sov_modules_api::Address;
+
+    #[test]
+    fn default_prefetch_limits() {
+        let config: super::RunnerConfig = toml::from_str(
+            r#"
+            da_polling_interval_ms = 10000
+            [http_config]
+            bind_host = "127.0.0.1"
+            bind_port = 12346
+            public_address = "https://rollup.sovereign.xyz"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.concurrent_sync_tasks, 6);
+        assert_eq!(config.pre_fetched_blocks_capacity.get(), 20);
+    }
 
     #[test]
     fn test_correct_config() {

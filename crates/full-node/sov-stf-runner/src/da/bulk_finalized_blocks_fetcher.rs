@@ -1,86 +1,20 @@
-//! Parallel bulk fetcher for finalized DA blocks to optimize sync performance.
-//!
-//! This module provides [`FinalizedBlocksBulkFetcher`], which pre-fetches finalized blocks
-//! in parallel during node synchronization, significantly improving sync speed.
-//!
-//! # Architecture
-//!
-//! The fetcher consists of two main components:
-//!
-//! 1. **FinalizedBlocksBulkFetcher**: The public interface that serves blocks from a channel.
-//!    It returns pre-fetched blocks for heights in the range `[start_height, last_finalized_height)`,
-//!    and falls back to direct DA service calls for blocks outside this range.
-//!
-//! 2. **BlockFetcher**: A background task that fetches blocks in parallel batches and pushes
-//!    them into a channel for consumption by the main sync loop.
-//!
-//! # Performance Benefits
-//!
-//! - **Parallel Fetching**: Fetches multiple blocks concurrently (configurable via `bulk_size`)
-//! - **Pipelined Processing**: Node can process blocks while the next batch is being fetched
-//! - **Backpressure Handling**: Uses channel reservation to prevent overwhelming the consumer
-//! - **Ordered Delivery**: Maintains block ordering despite parallel fetching via `FuturesOrdered`
-//!
-//! # Usage
-//!
-//! ```ignore
-//! let (mut fetcher, handle) = FinalizedBlocksBulkFetcher::new(
-//!     da_service,
-//!     start_height,      // First height to fetch
-//!     bulk_size,         // Number of concurrent requests
-//!     channel_capacity,  // Size of the pre-fetch buffer
-//!     shutdown,          // RunnerShutdownController
-//! ).await?;
-//!
-//! // Get blocks - returns pre-fetched blocks for the configured range
-//! while height < last_finalized_height {
-//!     let block = fetcher.get_block_at(height).await?;
-//!     process_block(block);
-//!     height += 1;
-//! }
-//!
-//! // Clean up background task
-//! handle.await??;
-//! ```
-//!
-//! # Shutdown Behavior
-//!
-//! The background fetcher task respects shutdown signals and will cleanly terminate
-//! when the `shutdown` controller is triggered, ensuring no orphaned tasks remain.
-use futures::Stream;
-use futures_util::stream::FuturesOrdered;
-use futures_util::StreamExt;
+//! Continuously prefetch finalized DA blocks and deliver them in height order.
+
+use futures_util::stream::FuturesUnordered;
+use futures_util::{StreamExt, TryFutureExt};
 use sov_rollup_interface::da::BlockHeaderTrait;
 use sov_rollup_interface::node::da::{DaService, SlotData};
-use sov_shutdown::{BackgroundHandle, FutureOrShutdownOutput, RunnerShutdownController};
-use std::pin::Pin;
+use sov_shutdown::{BackgroundHandle, RunnerShutdownController};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::ops::Range;
 use std::sync::Arc;
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{self, Receiver};
 use tracing::{info_span, Instrument as _};
 
-/// Pre-fetches finalized blocks in parallel to accelerate node synchronization.
-///
-/// This service fetches blocks in the range `[start_height, last_finalized_height)` in parallel
-/// batches and buffers them in a channel. Requests within this range are served from the buffer,
-/// while requests outside the range fall back to the underlying [`DaService`].
-///
-/// The cache is going to be effectively invalidated, if blocks aren't called in order.
-/// This might happen in rare edge-case of requesting a DA block from RPC node
-/// that is lagging behind finalized height that we previously received
-///
-/// # Lifecycle
-///
-/// 1. **Initialization**: Determines the range of blocks to pre-fetch based on `start_height`
-///    and the current last finalized height.
-/// 2. **Background Fetching**: A background task fetches blocks in parallel batches.
-/// 3. **Serving Blocks**: The `get_block_at` method serves pre-fetched blocks from the channel
-///    or falls back to direct DA calls.
-/// 4. **Completion**: Once all blocks in the range are fetched, the background task terminates.
-///
-/// # Thread Safety
-///
-/// This struct is not `Clone` or `Sync` because it owns the receiving end of the channel.
-/// Only one consumer should exist per fetcher instance.
+/// Prefetches finalized blocks in `[start_height, last_finalized_height)`.
+/// The runner consumes them in order and falls back to direct DA calls outside
+/// that range or if the producer exits early.
 pub struct FinalizedBlocksBulkFetcher<Da: DaService> {
     da_service: Arc<Da>,
     blocks: Receiver<Da::FilteredBlock>,
@@ -95,15 +29,15 @@ where
     pub async fn new(
         da_service: Arc<Da>,
         start_height: u64,
-        bulk_size: u8,
+        concurrency: u8,
         channel_capacity: usize,
         shutdown: RunnerShutdownController,
     ) -> anyhow::Result<(Self, BackgroundHandle<anyhow::Result<()>>)> {
-        if bulk_size as usize > channel_capacity {
-            anyhow::bail!("pre_fetched_blocks_capacity={channel_capacity} should be larger than concurrent_sync_tasks={bulk_size}");
+        if concurrency as usize > channel_capacity {
+            anyhow::bail!("pre_fetched_blocks_capacity={channel_capacity} must be at least concurrent_sync_tasks={concurrency}");
         }
-        tracing::info!(%start_height, %bulk_size, ?channel_capacity, "Initializing FinalizedBlocksBulkFetcher");
-        let (blocks_sender, blocks_receiver) = tokio::sync::mpsc::channel(channel_capacity);
+        tracing::info!(%start_height, %concurrency, ?channel_capacity, "Initializing FinalizedBlocksBulkFetcher");
+        let (blocks_sender, blocks_receiver) = mpsc::channel(channel_capacity);
 
         let last_finalized_height = da_service
             .get_last_finalized_block_header()
@@ -111,24 +45,27 @@ where
             .map_err(|e| anyhow::anyhow!(e))?
             .height();
 
-        let block_fetcher = BlockFetcher::new(
-            da_service.clone(),
-            blocks_sender,
-            start_height,
-            last_finalized_height,
-            bulk_size,
-        );
-
-        let background_handle = BackgroundHandle::spawn("finalized-blocks-fetcher", async {
-            // Intentionally swallow error to not produce panic on shutdown.
-            match block_fetcher.run(shutdown).await {
-                Ok(()) => {
-                    tracing::debug!("BlockFetcher task has completed");
-                }
-                Err(e) => {
-                    tracing::error!(error = ?e, "BlockFetcher task has failed");
-                }
-            };
+        let start_height = if concurrency == 0 {
+            last_finalized_height
+        } else {
+            start_height
+        };
+        let da = da_service.clone();
+        let background_handle = BackgroundHandle::spawn("finalized-blocks-fetcher", async move {
+            let result = prefetch_blocks(
+                start_height..last_finalized_height,
+                usize::from(concurrency),
+                blocks_sender,
+                shutdown,
+                |height| da.get_block_at(height).map_err(|e| anyhow::anyhow!(e)),
+            )
+            .await;
+            if let Err(error) = result {
+                tracing::error!(
+                    ?error,
+                    "Finalized block prefetch failed, falling back to direct reads"
+                );
+            }
             Ok(())
         });
 
@@ -193,196 +130,180 @@ where
     }
 }
 
-pub(crate) struct BlockFetcher<Da: DaService> {
-    da_service: Arc<Da>,
-    blocks: tokio::sync::mpsc::Sender<Da::FilteredBlock>,
-    start_height: u64,
-    last_finalized_height: u64,
-    // Defines how many requests can be made concurrently to a target DaService
-    bulk_size: u8,
-}
+async fn prefetch_blocks<B, F: Future<Output = anyhow::Result<B>>>(
+    heights: Range<u64>,
+    concurrency: usize,
+    blocks: mpsc::Sender<B>,
+    shutdown: RunnerShutdownController,
+    fetch: impl Fn(u64) -> F,
+) -> anyhow::Result<()> {
+    let mut next_to_fetch = heights.start;
+    let mut next_to_send = heights.start;
+    let mut in_flight = FuturesUnordered::new();
+    let mut ready = BTreeMap::new();
 
-impl<Da> BlockFetcher<Da>
-where
-    Da: DaService,
-{
-    pub(crate) fn new(
-        da_service: Arc<Da>,
-        blocks: tokio::sync::mpsc::Sender<Da::FilteredBlock>,
-        start_height: u64,
-        last_finalized_height: u64,
-        bulk_size: u8,
-    ) -> Self {
-        tracing::info!(start_height, last_height = %last_finalized_height, bulk_size, "Initializing BlockFetcher");
-        BlockFetcher {
-            da_service,
-            blocks,
-            start_height,
-            last_finalized_height,
-            bulk_size,
-        }
-    }
-
-    #[tracing::instrument(skip_all, fields(block_count = end - start))]
-    async fn fetch_blocks_in_range(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> Pin<Box<dyn Stream<Item = anyhow::Result<Da::FilteredBlock>> + Send>> {
-        let futures: FuturesOrdered<_> = (start..=end)
-            .map(|height| {
-                let da_service = Arc::clone(&self.da_service);
-                async move {
-                    da_service
-                        .get_block_at(height)
-                        .await
-                        .map_err(|e| anyhow::anyhow!(e))
+    while next_to_send < heights.end {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for_shutdown() => return Ok(()),
+            _ = blocks.closed() => return Ok(()),
+            // Hold one slot through both the fetch and any wait for earlier heights.
+            permit = blocks.reserve(), if next_to_fetch < heights.end && in_flight.len() < concurrency => {
+                let permit = permit?;
+                let height = next_to_fetch;
+                next_to_fetch += 1;
+                let request = fetch(height);
+                in_flight.push(async move { (height, permit, request.await) });
+            }
+            Some((height, permit, result)) = in_flight.next(), if !in_flight.is_empty() => {
+                if result.is_err() {
+                    // Stop issuing requests, but deliver the successful prefix before falling back.
+                    next_to_fetch = heights.end;
                 }
-            })
-            .collect();
-
-        Box::pin(futures)
-    }
-
-    pub(crate) async fn run(mut self, shutdown: RunnerShutdownController) -> anyhow::Result<()> {
-        tracing::trace!(
-            start = self.start_height,
-            last_finalized_height = self.last_finalized_height,
-            bulk_size = self.bulk_size,
-            "Running bulk block fetcher"
-        );
-        let mut first_fetched_height: Option<u64> = None;
-        let mut last_fetched_height: Option<u64> = None;
-        let start_time = std::time::Instant::now();
-        // Puts blocks in range [start_height, last_finalized_height).
-        // (exclusive of last_finalized_height)
-        while self.start_height < self.last_finalized_height {
-            let start_height = self.start_height;
-            let end_height = std::cmp::min(
-                start_height + self.bulk_size as u64,
-                self.last_finalized_height,
-            );
-            tracing::trace!(
-                start_height,
-                end_height,
-                "loop iteration, going to reserve permit"
-            );
-
-            // Before doing a bunch of concurrent calls to DaService,
-            // we want to make sure that results are going to fit into the channel,
-            // so we don't have a bunch of in-flight futures being stuck
-            let mut permit = match select_with_shutdown(
-                // The range is inclusive.
-                self.blocks.reserve_many(self.bulk_size as usize + 1),
-                &shutdown,
-                "reserve space in channel",
-            )
-            .await
-            {
-                Some(p) => p?,
-                None => {
-                    tracing::trace!("Stopping because couldn't reserve more permits");
-                    break;
-                }
-            };
-
-            let start = std::time::Instant::now();
-
-            let block_stream = match select_with_shutdown(
-                self.fetch_blocks_in_range(start_height, end_height),
-                &shutdown,
-                "self.fetch_blocks_in_range()",
-            )
-            .await
-            {
-                Some(b) => b,
-                None => break,
-            };
-            let block_stream = block_stream.fuse();
-            futures::pin_mut!(block_stream);
-
-            let mut blocks_fetched = 0;
-
-            loop {
-                let next_block =
-                    select_with_shutdown(block_stream.next(), &shutdown, "block_stream.next()")
-                        .await;
-
-                match next_block {
-                    Some(Some(block_result)) => {
-                        let block = block_result?;
-                        blocks_fetched += 1;
-                        let this_height = block.header().height();
-                        permit
-                            .next()
-                            .expect("reserved less permits that bulk_size. Bug")
-                            .send(block);
-                        if first_fetched_height.is_none() {
-                            first_fetched_height = Some(this_height);
-                        }
-                        last_fetched_height = Some(this_height);
-                    }
-                    Some(None) => {
-                        tracing::trace!("Stopping because stream ended");
-                        break;
-                    }
-                    None => {
-                        return Ok(());
-                    }
+                ready.insert(height, (permit, result));
+                while let Some((permit, result)) = ready.remove(&next_to_send) {
+                    permit.send(result?);
+                    next_to_send += 1;
                 }
             }
-
-            if blocks_fetched == 0 {
-                tracing::trace!("Fetched zero blocks, breaking");
-                break;
-            }
-
-            tracing::trace!(
-                start_height,
-                end_height,
-                time = ?start.elapsed(),
-                blocks = blocks_fetched,
-                "Fetched blocks"
-            );
-
-            self.start_height = end_height + 1;
-        }
-
-        tracing::info!(
-            start = self.start_height,
-            last_finalized_at_start = self.last_finalized_height,
-            ?first_fetched_height,
-            ?last_fetched_height,
-            completion_time = ?start_time.elapsed(),
-            "BlockFetcher synced all finalized headers"
-        );
-
-        Ok(())
-    }
-}
-
-async fn select_with_shutdown<F, T>(
-    fut: F,
-    shutdown: &RunnerShutdownController,
-    label: &'static str,
-) -> Option<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    match shutdown.future_or_shutdown(fut).await {
-        FutureOrShutdownOutput::Output(res) => Some(res),
-        FutureOrShutdownOutput::Shutdown => {
-            tracing::debug!(%label, "Shutting down block fetcher");
-            None
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::poll;
     use sov_mock_da::storable::StorableMockDaService;
+    use std::cell::RefCell;
+    use tokio::sync::Notify;
 
     use super::*;
+
+    #[tokio::test]
+    async fn refills_behind_a_slow_height_and_respects_capacity() -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let started = &RefCell::new(Vec::new());
+        let first = &Notify::new();
+        let second = &Notify::new();
+        let producer = prefetch_blocks(
+            100..105,
+            2,
+            tx,
+            RunnerShutdownController::new(),
+            |height| async move {
+                started.borrow_mut().push(height);
+                match height {
+                    100 => first.notified().await,
+                    101 => second.notified().await,
+                    _ => {}
+                }
+                Ok(height)
+            },
+        );
+        tokio::pin!(producer);
+
+        assert!(poll!(&mut producer).is_pending());
+        assert_eq!(*started.borrow(), [100, 101]);
+        second.notify_one();
+        assert!(poll!(&mut producer).is_pending());
+        assert_eq!(*started.borrow(), [100, 101, 102, 103]);
+        assert!(rx.is_empty());
+
+        first.notify_one();
+        assert!(poll!(&mut producer).is_pending());
+        assert_eq!(rx.len(), 4);
+        assert_eq!(started.borrow().len(), 4);
+        assert_eq!(rx.try_recv()?, 100);
+        producer.await?;
+        assert_eq!(*started.borrow(), [100, 101, 102, 103, 104]);
+        for height in 101..105 {
+            assert_eq!(rx.try_recv()?, height);
+        }
+        assert_eq!(rx.recv().await, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delivers_only_the_successful_prefix_on_failure() {
+        let (tx, mut rx) = mpsc::channel(5);
+        let first = &Notify::new();
+        let producer = prefetch_blocks(
+            1..6,
+            3,
+            tx,
+            RunnerShutdownController::new(),
+            |height| async move {
+                match height {
+                    1 => first.notified().await,
+                    2 => anyhow::bail!("fetch failed"),
+                    3 => {}
+                    _ => panic!("started another fetch after failure"),
+                }
+                Ok(height)
+            },
+        );
+        tokio::pin!(producer);
+        assert!(poll!(&mut producer).is_pending());
+        assert!(rx.is_empty());
+        first.notify_one();
+        assert_eq!(producer.await.unwrap_err().to_string(), "fetch failed");
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_permits_while_fetching() -> anyhow::Result<()> {
+        let (tx, rx) = mpsc::channel::<u64>(2);
+        let shutdown = RunnerShutdownController::new();
+        let producer = prefetch_blocks(0..3, 2, tx, shutdown.clone(), |_| std::future::pending());
+        tokio::pin!(producer);
+        assert!(poll!(&mut producer).is_pending());
+        assert_eq!(rx.capacity(), 0);
+        shutdown.shutdown();
+        producer.await?;
+        assert_eq!(rx.capacity(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_receiver_stops_a_stalled_fetch() -> anyhow::Result<()> {
+        let (tx, rx) = mpsc::channel::<u64>(1);
+        let producer = prefetch_blocks(0..1, 1, tx, RunnerShutdownController::new(), |_| {
+            std::future::pending()
+        });
+        tokio::pin!(producer);
+        assert!(poll!(&mut producer).is_pending());
+        drop(rx);
+        producer.await
+    }
+
+    #[tokio::test]
+    async fn prefetch_range_and_disabled_prefetch() -> anyhow::Result<()> {
+        let da = Arc::new(StorableMockDaService::new_in_memory(Default::default(), 0).await);
+        for i in 1..=3 {
+            da.send_transaction(&[i; 32]).await.await??;
+        }
+        for (start, concurrency, expected) in [(1, 2, 2), (3, 2, 0), (1, 0, 0)] {
+            let (mut fetcher, handle) = FinalizedBlocksBulkFetcher::new(
+                da.clone(),
+                start,
+                concurrency,
+                2,
+                RunnerShutdownController::new(),
+            )
+            .await?;
+            handle.await??;
+            assert_eq!(fetcher.blocks.len(), expected);
+            for height in start..=3 {
+                assert_eq!(
+                    fetcher.get_block_at(height).await?.header().height(),
+                    height
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn check_that_all_blocks_are_collected_instant_finality() -> anyhow::Result<()> {
