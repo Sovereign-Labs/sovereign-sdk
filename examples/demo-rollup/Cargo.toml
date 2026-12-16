@@ -218,3 +218,8 @@ path = "src/hive/genesis_adapter.rs"
 name = "all_tests"
 path = "tests/all_tests.rs"
 required-features = ["mock_da"]
+
+[[bench]]
+name = "empty_slot_storage"
+harness = false
+required-features = ["mock_da"]
