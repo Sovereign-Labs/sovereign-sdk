@@ -83,7 +83,11 @@ impl PostgresBackend {
 
         let pool = run_with_retries!(
             &backoff_policy,
-            PgPoolOptions::default().connect(connection_string),
+            // The default liveness ping is a full round trip before every query, on the path
+            // that acknowledges a transaction. A dead connection fails its query and is retried.
+            PgPoolOptions::default()
+                .test_before_acquire(false)
+                .connect(connection_string),
             "postgres_db_backend_connect"
         )?;
 
