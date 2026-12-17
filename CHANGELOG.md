@@ -1,6 +1,5 @@
 # 2026-11-26
-- #3197 DB: Added `storage.nomt_metrics_enabled` (default `true`) to turn off NOMT page-cache and fetch-time metrics for user and kernel state. Hashtable occupancy is still reported when it is off. **Breaking Change** `RollupDbConfig` has a new public field, so code that builds it as a struct literal must set `nomt_metrics_enabled`.
-- #3197 DB: Fixed storage config docs. `user_page_cache_size`, `user_leaf_cache_size`, `kernel_page_cache_size` and `kernel_leaf_cache_size` are in MiB; the example configs gave byte counts. Raising `*_hashtable_buckets` on an existing database grows the hashtable at startup (lowering it is rejected), not "cannot be changed after creation".
+- #3197 **Breaking Change** Added `storage.nomt_metrics_enabled` (default `true`) to control NOMT page-cache and fetch-time metrics. Add `nomt_metrics_enabled: true` to `RollupDbConfig` literals.
 
 # 2026-11-17
 - #3148 **Breaking Change** Preferred sequencer: removed the cache warm-up workers and the `sequencer.preferred.num_cache_warmup_workers` config value. The workers re-executed every transaction but delivered results to the main executor in time for ~0.04% of transactions; ingest throughput rises ~4% without them. `num_cache_warmup_workers` is still accepted but ignored (an info message is logged at startup when it is set); delete it from your rollup config, as it will stop being accepted in a future release (#3228). The `sov_sequencer_cache_warmup_metrics` metric is gone. Not state- or chain-hash-breaking.
