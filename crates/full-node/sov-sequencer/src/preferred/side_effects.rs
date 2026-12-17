@@ -189,10 +189,6 @@ where
                         )
                     })
                     .collect();
-                self.db
-                    .bulk_insert_txs(txs, sequence_number, tx_idx_within_batch)
-                    .await?;
-
                 let checkpoint_ref = self.checkpoint_sender.borrow().clone();
                 // `insert` labels events with the cache's epoch too, but the submitter's response
                 // below is sent before that, so it needs the label up front. Only this task
@@ -220,12 +216,18 @@ where
                 // Send a notification that the checkpoint has been updated. The inner value is already concurrency safe, this just ensures that anyone
                 // relying on change notifications get one. Note, however, that change notifications are not in sync with the actual changes.
                 self.checkpoint_sender.send_modify(|_| {});
-                // Send tx confirmations after API state is updated, then broadcast to WebSocket.
-                // HTTP callers receive their response before WebSocket subscribers are notified.
-                // We yield after sending to the oneshot to give the HTTP handler a chance to
-                // process the response before we broadcast to WebSocket subscribers.
+                // EXPERIMENT: the submitter is confirmed before the insert, so a crash, a failed
+                // write or a lost leadership in between leaves a confirmed transaction that was
+                // never stored. WebSocket subscribers still only see stored transactions.
+                let mut accepted_txs = Vec::with_capacity(oneshot_and_txs.len());
                 for (oneshot, tx) in oneshot_and_txs {
                     let _ = oneshot.send(tx.clone());
+                    accepted_txs.push(tx);
+                }
+                self.db
+                    .bulk_insert_txs(txs, sequence_number, tx_idx_within_batch)
+                    .await?;
+                for tx in accepted_txs {
                     self.transaction_cache.insert(tx).await;
                 }
             }
