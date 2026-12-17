@@ -8,6 +8,8 @@ mod influx_db_nonnative;
 #[cfg(feature = "native")]
 mod influxdb;
 mod maybe_timer;
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 pub use influx_db_nonnative::{
     AuthAndProcessMetrics, AuthAndProcessTimings, StateAccessMetric, StateMetrics,
 };

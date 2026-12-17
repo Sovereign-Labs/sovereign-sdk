@@ -112,6 +112,7 @@ sov-hyperlane-integration = { workspace = true, features = ["evm"] }
 sov-chain-config-patcher = { path = "../../crates/utils/sov-chain-config-patcher" }
 sov-modules-macros = { workspace = true }
 sov-test-utils = { workspace = true }
+sov-metrics = { workspace = true, features = ["test-utils"] }
 sov-evm-test-utils = { workspace = true }
 sov-chain-state = { workspace = true }
 sov-blob-storage = { workspace = true }
