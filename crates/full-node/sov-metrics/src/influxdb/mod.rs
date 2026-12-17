@@ -108,6 +108,12 @@ pub trait Metric: Send + Sync + std::fmt::Debug {
     /// Write InfluxDb [`line protocol`](https://docs.influxdata.com/influxdb/cloud/reference/syntax/line-protocol/) format.
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()>;
 
+    /// Records the measurement in Prometheus collectors. Does nothing by default.
+    ///
+    /// Called on the submitting thread on every submit, in addition to the telegraf pipeline,
+    /// so implementations should keep their collectors in statics.
+    fn track_in_prometheus(&self) {}
+
     /// Optionally writes metrics to a CSV file.  
     /// By default, this implementation does not write to the file.
     #[cfg(feature = "gas-constant-estimation")]
@@ -130,10 +136,19 @@ impl Metric for Box<dyn Metric> {
         self.as_ref().serialize_for_telegraf(buffer)
     }
 
+    fn track_in_prometheus(&self) {
+        self.as_ref().track_in_prometheus();
+    }
+
     #[cfg(feature = "gas-constant-estimation")]
     fn write_to_csv(&self, writers: &mut csv_helper::CsvWriters) -> std::io::Result<()> {
         self.as_ref().write_to_csv(writers)
     }
+}
+
+/// Bucket bounds in seconds shared by all duration histograms: 10 µs, doubling up to 42 s.
+pub fn duration_buckets() -> Vec<f64> {
+    prometheus::exponential_buckets(0.00001, 2.0, 23).unwrap()
 }
 
 /// Applies a function to the global [`MetricsTracker`] instance.
@@ -201,6 +216,213 @@ pub(crate) fn write_metadata_fields_for_telegraf(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    static BYTES_PROCESSED: std::sync::LazyLock<prometheus::IntCounter> =
+        std::sync::LazyLock::new(|| {
+            prometheus::register_int_counter!("sov_test_bytes_processed_total", "Test counter")
+                .unwrap()
+        });
+
+    #[derive(Debug)]
+    struct BytesProcessed(u64);
+
+    impl super::Metric for BytesProcessed {
+        fn measurement_name(&self) -> &'static str {
+            "sov_test_bytes_processed"
+        }
+
+        fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+            use std::io::Write;
+            write!(buffer, "{} bytes={}i", self.measurement_name(), self.0)
+        }
+
+        fn track_in_prometheus(&self) {
+            BYTES_PROCESSED.inc_by(self.0);
+        }
+    }
+
+    #[test]
+    fn submit_tracks_metric_in_prometheus() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+
+        super::MetricsTracker { sender }.submit(BytesProcessed(0x1234));
+
+        assert_eq!(
+            BYTES_PROCESSED.get(),
+            0x1234,
+            "submit must record the metric in Prometheus besides queueing it for telegraf"
+        );
+    }
+
+    #[test]
+    fn accepted_ws_submission_updates_last_accepted_tx_timestamp() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let before = super::timestamp() / 1_000_000_000;
+
+        super::MetricsTracker { sender }.submit_known_metric(super::HttpMetrics {
+            request_method: http::Method::GET,
+            request_path: "/sequencer/txs/submit/ws".to_owned(),
+            response_status: http::StatusCode::OK,
+            response_body_size: 0,
+            handler_processing_time: std::time::Duration::from_micros(1),
+            is_ws: true,
+        });
+
+        assert!(
+            last_accepted_tx_timestamp() >= before,
+            "an accepted WS submission must move the last accepted tx timestamp"
+        );
+    }
+
+    #[test]
+    fn accepted_rest_submission_updates_last_accepted_tx_timestamp() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let before = super::timestamp() / 1_000_000_000;
+
+        super::MetricsTracker { sender }.submit_known_metric(super::HttpMetrics {
+            request_method: http::Method::POST,
+            request_path: "/sequencer/txs".to_owned(),
+            response_status: http::StatusCode::OK,
+            response_body_size: 0,
+            handler_processing_time: std::time::Duration::from_micros(1),
+            is_ws: false,
+        });
+
+        assert!(
+            last_accepted_tx_timestamp() >= before,
+            "an accepted REST submission must move the last accepted tx timestamp"
+        );
+    }
+
+    #[test]
+    fn accepted_eth_rpc_submission_updates_last_accepted_tx_timestamp() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let before = super::timestamp() / 1_000_000_000;
+
+        super::MetricsTracker { sender }.submit_known_metric(super::RpcMetrics {
+            request_name: "eth_sendRawTransaction",
+            handler_processing_time: std::time::Duration::from_micros(1),
+            status: 0,
+        });
+
+        assert!(
+            last_accepted_tx_timestamp() >= before,
+            "an accepted Ethereum RPC submission must move the last accepted tx timestamp"
+        );
+    }
+
+    fn last_accepted_tx_timestamp() -> u128 {
+        prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("sov_rollup_last_accepted_tx_timestamp_seconds "))
+            .expect("the gauge must be exported once a submission is accepted")
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn auth_and_process_stages_that_never_ran_are_not_observed() {
+        let mut timings = crate::AuthAndProcessTimings::new_with_defaults("Node");
+        timings.total_timer =
+            crate::MaybeTimer::Completed(std::time::Duration::from_micros(0x1234));
+
+        super::Metric::track_in_prometheus(&crate::AuthAndProcessMetrics::new([0; 32], timings));
+
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        let observed: Vec<_> = exposition
+            .lines()
+            .filter(|l| {
+                l.starts_with(r#"sov_rollup_auth_and_process_seconds_count{context="Node""#)
+                    && !l.ends_with(" 0")
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [r#"sov_rollup_auth_and_process_seconds_count{context="Node",stage="total"} 1"#]
+        );
+    }
+
+    #[test]
+    fn submitted_transaction_is_recorded_under_its_labels() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+
+        super::MetricsTracker { sender }.submit_known_metric(super::TransactionProcessingMetrics {
+            execution_time: std::time::Duration::from_micros(0x1234),
+            tx_effect: super::TransactionEffect::Reverted,
+            execution_context: "Node",
+            visible_slot_number: 0x5678,
+            sequencer_address: "sov1sequencer".to_string(),
+            call_message: "Bank_Transfer".to_string(),
+            gas_used: vec![0x1234, 0x5678],
+        });
+
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        let counts: Vec<_> = exposition
+            .lines()
+            .filter(|l| l.starts_with("sov_rollup_transaction_execution_seconds_count"))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                r#"sov_rollup_transaction_execution_seconds_count{call_message="Bank_Transfer",context="Node",status="Reverted"} 1"#
+            ]
+        );
+    }
+
+    #[test]
+    fn http_metrics_bound_methods_and_preserve_route_and_status_labels() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let tracker = super::MetricsTracker { sender };
+        let submit = |method: &str, path: &str, status: u16| {
+            tracker.submit_known_metric(super::HttpMetrics {
+                request_method: method.parse().unwrap(),
+                request_path: path.to_owned(),
+                response_status: status.try_into().unwrap(),
+                response_body_size: 0,
+                handler_processing_time: std::time::Duration::from_micros(1),
+                is_ws: false,
+            });
+        };
+
+        // Paths no other test of this binary records: they all share the default registry.
+        for i in 0..1_000 {
+            submit(&format!("CUSTOM{i}"), "/ledger/slots", 405);
+        }
+        submit("POST", "/ledger/slots", 200);
+        submit("POST", "/ledger/slots", 400);
+        submit("GET", "/ledger/slots/{slot_id}", 200);
+
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        let mut counts: Vec<_> = exposition
+            .lines()
+            .filter(|line| {
+                line.starts_with(
+                    r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots"#,
+                )
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(
+            counts,
+            [
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="OTHER",resp_status="405"} 1000"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="POST",resp_status="200"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="POST",resp_status="400"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots/{slot_id}",req_method="GET",resp_status="200"} 1"#,
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
