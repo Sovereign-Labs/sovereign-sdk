@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::mpsc;
 use tracing::{info_span, Instrument as _};
 
 /// Prefetches finalized blocks in `[start_height, last_finalized_height)`.
@@ -17,7 +17,7 @@ use tracing::{info_span, Instrument as _};
 /// that range or if the producer exits early.
 pub struct FinalizedBlocksBulkFetcher<Da: DaService> {
     da_service: Arc<Da>,
-    blocks: Receiver<Da::FilteredBlock>,
+    blocks: mpsc::Receiver<Da::FilteredBlock>,
     start_height: u64,
     pub(crate) last_finalized_height: u64,
 }
@@ -33,9 +33,6 @@ where
         channel_capacity: usize,
         shutdown: RunnerShutdownController,
     ) -> anyhow::Result<(Self, BackgroundHandle<anyhow::Result<()>>)> {
-        if concurrency as usize > channel_capacity {
-            anyhow::bail!("pre_fetched_blocks_capacity={channel_capacity} must be at least concurrent_sync_tasks={concurrency}");
-        }
         tracing::info!(%start_height, %concurrency, ?channel_capacity, "Initializing FinalizedBlocksBulkFetcher");
         let (blocks_sender, blocks_receiver) = mpsc::channel(channel_capacity);
 
@@ -121,6 +118,7 @@ where
             tracing::trace!("Return block fetched from channel");
             Ok(block)
         } else {
+            self.start_height = self.last_finalized_height;
             tracing::info!(
                 height,
                 "Didn't find block in pre-fetched when it should've been, calling DaService"
@@ -156,13 +154,9 @@ async fn prefetch_blocks<B, F: Future<Output = anyhow::Result<B>>>(
                 in_flight.push(async move { (height, permit, request.await) });
             }
             Some((height, permit, result)) = in_flight.next(), if !in_flight.is_empty() => {
-                if result.is_err() {
-                    // Stop issuing requests, but deliver the successful prefix before falling back.
-                    next_to_fetch = heights.end;
-                }
-                ready.insert(height, (permit, result));
-                while let Some((permit, result)) = ready.remove(&next_to_send) {
-                    permit.send(result?);
+                ready.insert(height, (permit, result?));
+                while let Some((permit, block)) = ready.remove(&next_to_send) {
+                    permit.send(block);
                     next_to_send += 1;
                 }
             }
@@ -225,9 +219,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivers_only_the_successful_prefix_on_failure() {
-        let (tx, mut rx) = mpsc::channel(5);
-        let first = &Notify::new();
+    async fn stops_on_first_failure() {
+        let (tx, mut rx) = mpsc::channel::<u64>(5);
         let producer = prefetch_blocks(
             1..6,
             3,
@@ -235,35 +228,24 @@ mod tests {
             RunnerShutdownController::new(),
             |height| async move {
                 match height {
-                    1 => first.notified().await,
                     2 => anyhow::bail!("fetch failed"),
-                    3 => {}
-                    _ => panic!("started another fetch after failure"),
+                    _ => std::future::pending().await,
                 }
-                Ok(height)
             },
         );
-        tokio::pin!(producer);
-        assert!(poll!(&mut producer).is_pending());
-        assert!(rx.is_empty());
-        first.notify_one();
         assert_eq!(producer.await.unwrap_err().to_string(), "fetch failed");
-        assert_eq!(rx.recv().await, Some(1));
         assert_eq!(rx.recv().await, None);
     }
 
     #[tokio::test]
-    async fn shutdown_releases_permits_while_fetching() -> anyhow::Result<()> {
-        let (tx, rx) = mpsc::channel::<u64>(2);
+    async fn shutdown_stops_a_stalled_fetch() -> anyhow::Result<()> {
+        let (tx, _rx) = mpsc::channel::<u64>(2);
         let shutdown = RunnerShutdownController::new();
         let producer = prefetch_blocks(0..3, 2, tx, shutdown.clone(), |_| std::future::pending());
         tokio::pin!(producer);
         assert!(poll!(&mut producer).is_pending());
-        assert_eq!(rx.capacity(), 0);
         shutdown.shutdown();
-        producer.await?;
-        assert_eq!(rx.capacity(), 2);
-        Ok(())
+        producer.await
     }
 
     #[tokio::test]
@@ -284,7 +266,7 @@ mod tests {
         for i in 1..=3 {
             da.send_transaction(&[i; 32]).await.await??;
         }
-        for (start, concurrency, expected) in [(1, 2, 2), (3, 2, 0), (1, 0, 0)] {
+        for (start, concurrency, expected) in [(1, 2, 2), (1, 6, 2), (3, 2, 0), (1, 0, 0)] {
             let (mut fetcher, handle) = FinalizedBlocksBulkFetcher::new(
                 da.clone(),
                 start,

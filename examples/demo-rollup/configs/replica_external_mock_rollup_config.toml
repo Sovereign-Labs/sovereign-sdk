@@ -28,7 +28,7 @@ state_cache_size = 4294967296 # 4 GiB. Default is 1 GiB.
 [runner]
 # da.block_time is 1s, so status updater will try to poll it 20 times during it.
 da_polling_interval_ms = 50
-# concurrent_sync_tasks = 5 # Number of concurrent tasks to get blocks from DA service
+# concurrent_sync_tasks = 6 # Maximum concurrent finalized DA block fetches during sync. Zero disables prefetching
 # save_tx_bodies = false # Whether to save transaction bodies to the database
 
 [runner.http_config]

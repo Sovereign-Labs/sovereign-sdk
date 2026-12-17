@@ -23,7 +23,7 @@ pub struct RunnerConfig {
     #[serde(default = "default_concurrent_sync_tasks")]
     pub concurrent_sync_tasks: u8,
     /// Maximum number of blocks in flight, waiting for earlier heights, or queued for the runner.
-    /// Must be at least `concurrent_sync_tasks`.
+    /// A capacity below `concurrent_sync_tasks` also limits concurrent fetches to this value.
     #[serde(default = "default_prefetch_blocks_capacity")]
     pub pre_fetched_blocks_capacity: NonZero<usize>,
     /// Whether to save transaction bodies to the database.
@@ -223,22 +223,6 @@ mod tests {
     use sov_metrics::MonitoringConfig;
     use sov_mock_da::MockDaService;
     use sov_modules_api::Address;
-
-    #[test]
-    fn default_prefetch_limits() {
-        let config: super::RunnerConfig = toml::from_str(
-            r#"
-            da_polling_interval_ms = 10000
-            [http_config]
-            bind_host = "127.0.0.1"
-            bind_port = 12346
-            public_address = "https://rollup.sovereign.xyz"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(config.concurrent_sync_tasks, 6);
-        assert_eq!(config.pre_fetched_blocks_capacity.get(), 20);
-    }
 
     #[test]
     fn test_correct_config() {

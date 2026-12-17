@@ -1153,7 +1153,7 @@
           "$ref": "#/$defs/HttpServerConfig"
         },
         "pre_fetched_blocks_capacity": {
-          "description": "Maximum number of blocks in flight, waiting for earlier heights, or queued for the runner.\nMust be at least `concurrent_sync_tasks`.",
+          "description": "Maximum number of blocks in flight, waiting for earlier heights, or queued for the runner.\nA capacity below `concurrent_sync_tasks` also limits concurrent fetches to this value.",
           "type": "integer",
           "format": "uint",
           "default": 20,
