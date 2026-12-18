@@ -994,6 +994,64 @@ impl sov_metrics::Metric for NomtProverComputeStateResult {
         let with_witness = self.with_witness as u8;
         write!(buffer, "{name},with_witness={with_witness} user_reads={user_reads},user_writes={user_writes},kernel_reads={kernel_reads},kernel_writes={kernel_writes}")
     }
+
+    fn track_in_prometheus(&self) {
+        static ACCESSES: std::sync::LazyLock<sov_metrics::prometheus::IntCounterVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_int_counter_vec!(
+                    "sov_nomt_prover_compute_state_accesses_total",
+                    "State reads and writes passed to compute_state_update",
+                    &["namespace", "access", "with_witness"]
+                )
+                .unwrap()
+            });
+        let with_witness = if self.with_witness { "true" } else { "false" };
+        for (namespace, access, count) in [
+            ("user", "read", self.user_reads),
+            ("user", "write", self.user_writes),
+            ("kernel", "read", self.kernel_reads),
+            ("kernel", "write", self.kernel_writes),
+        ] {
+            ACCESSES
+                .with_label_values(&[namespace, access, with_witness])
+                .inc_by(count as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use sov_metrics::Metric;
+
+    #[test]
+    fn state_accesses_are_tracked_by_namespace_and_kind() {
+        super::NomtProverComputeStateResult {
+            user_reads: 0x1001,
+            user_writes: 0x1002,
+            kernel_reads: 0x1003,
+            kernel_writes: 0x1004,
+            with_witness: true,
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let mut samples: Vec<_> = exposition
+            .lines()
+            .filter(|line| line.starts_with("sov_nomt_prover_compute_state_accesses_total{"))
+            .collect();
+        samples.sort_unstable();
+        assert_eq!(
+            samples,
+            [
+                r#"sov_nomt_prover_compute_state_accesses_total{access="read",namespace="kernel",with_witness="true"} 4099"#,
+                r#"sov_nomt_prover_compute_state_accesses_total{access="read",namespace="user",with_witness="true"} 4097"#,
+                r#"sov_nomt_prover_compute_state_accesses_total{access="write",namespace="kernel",with_witness="true"} 4100"#,
+                r#"sov_nomt_prover_compute_state_accesses_total{access="write",namespace="user",with_witness="true"} 4098"#,
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

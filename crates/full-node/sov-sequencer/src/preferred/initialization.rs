@@ -79,6 +79,14 @@ where
         let config = self.config;
         let preferred_config = &config.sequencer_kind_config;
 
+        // TODO(#3228): remove together with the deprecated config field.
+        if let Some(num_workers) = preferred_config.num_cache_warmup_workers {
+            tracing::info!(
+                num_workers,
+                "Config value `sequencer.preferred.num_cache_warmup_workers` is deprecated and ignored: the cache warm-up workers were removed. Delete it from your rollup config; it will stop being accepted in a future release, see https://github.com/Sovereign-Labs/sovereign-sdk/issues/3228"
+            );
+        }
+
         let tx_status_manager = TxStatusManager::default();
 
         let cached_txs = TransactionCache::new(
@@ -167,16 +175,6 @@ where
             forced_tx_batch_notifier: forced_tx_batch_notifier.clone(),
         };
 
-        let (cache_warm_up_executor, workers) = CacheWarmUpExecutor::spawn_execution_task::<Rt>(
-            latest_state_update.clone(),
-            rollup_exec_config.clone(),
-            config.clone(),
-            seq_role,
-        )
-        .await;
-
-        handles.extend(workers);
-
         let (mut replica_task, start_replica_task_notifier) =
             ReplicaSyncTask::new(primary_shutdown.clone(), seq_role).await?;
 
@@ -198,7 +196,6 @@ where
             stop_at_rollup_height,
             rollup_exec_config.clone(),
             cached_txs.write_handle(),
-            cache_warm_up_executor,
             start_replica_task_notifier,
             approximate_block_time,
         );

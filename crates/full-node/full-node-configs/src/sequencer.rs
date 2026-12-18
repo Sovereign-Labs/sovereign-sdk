@@ -251,9 +251,6 @@ pub struct PreferredSequencerConfig<Address: Copy> {
     pub recovery_strategy: RecoveryStrategy,
     /// Target time in milliseconds to spend executing all the txs in a single batch. Batches will be closed when they exceed this value.
     pub batch_execution_time_limit_millis: u64,
-    #[serde(default = "default_num_cache_warmup_workers")]
-    /// The number of workers that warm up the main executor cache.
-    pub num_cache_warmup_workers: usize,
     /// Configuration for rate-limiting the sequencer.
     #[serde(default = "default_rate_limiter::<Address>")]
     pub rate_limiter: Option<SovRateLimiterConfig<Address>>,
@@ -274,6 +271,12 @@ pub struct PreferredSequencerConfig<Address: Copy> {
     /// This smooths out the tx acceptance rate over time, rather than suddenly rejecting all txs when the batch is full.
     #[serde(default)]
     pub use_pi_rate_limiter: bool,
+
+    /// Deprecated and ignored: the cache warm-up workers were removed. Accepted only so that
+    /// existing configs keep parsing; delete it from your config.
+    /// Will be removed in <https://github.com/Sovereign-Labs/sovereign-sdk/issues/3228>.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_cache_warmup_workers: Option<usize>,
 }
 
 impl<Address: Copy> Default for PreferredSequencerConfig<Address> {
@@ -287,12 +290,12 @@ impl<Address: Copy> Default for PreferredSequencerConfig<Address> {
             recovery_strategy: RecoveryStrategy::None,
             db_event_channel_size: default_db_event_channel_size(),
             batch_execution_time_limit_millis: 6_000, // 6 seconds
-            num_cache_warmup_workers: default_num_cache_warmup_workers(),
             maximum_future_nonce_delta: default_maximum_future_nonce_delta(),
             future_nonce_transaction_timeout_millis:
                 default_future_nonce_transaction_timeout_millis(),
             rate_limiter: None,
             use_pi_rate_limiter: false,
+            num_cache_warmup_workers: None,
         }
     }
 }
@@ -307,10 +310,6 @@ pub const fn default_maximum_future_nonce_delta() -> u64 {
 
 pub const fn default_future_nonce_transaction_timeout_millis() -> u64 {
     2000
-}
-
-pub const fn default_num_cache_warmup_workers() -> usize {
-    3
 }
 
 /// The ideal buffer of finalized slots that the sequencer should maintain. The larger this number,
@@ -434,5 +433,31 @@ mod tests {
             parse_ip_net_or_host("10.0.0.5").unwrap(),
             "10.0.0.5/32".parse::<ipnet::IpNet>().unwrap()
         );
+    }
+
+    // TODO(#3228): delete together with `num_cache_warmup_workers`.
+    #[test]
+    fn preferred_config_accepts_deprecated_num_cache_warmup_workers() {
+        let config: PreferredSequencerConfig<u64> = toml::from_str(
+            r#"
+            recovery_strategy = "None"
+            batch_execution_time_limit_millis = 2000
+            num_cache_warmup_workers = 3
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.num_cache_warmup_workers, Some(3));
+    }
+
+    #[test]
+    fn preferred_config_rejects_other_unknown_fields() {
+        let result = toml::from_str::<PreferredSequencerConfig<u64>>(
+            r#"
+            recovery_strategy = "None"
+            batch_execution_time_limit_millis = 2000
+            num_cache_warmup_worker = 3
+            "#,
+        );
+        assert!(result.is_err(), "Unknown fields must still be rejected");
     }
 }
