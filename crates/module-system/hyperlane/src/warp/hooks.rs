@@ -30,45 +30,20 @@ impl<S: Spec> Warp<S> {
                 continue;
             };
 
-            let route_id = monitored_route.id;
-            let route_name = &monitored_route.name;
-            let decimals = route.token_source.local_decimals();
-
-            for &remote_domain in &route.enrolled_destinations {
-                let inbound_metrics = RateLimiterCapacityMetrics {
-                    max_capacity: route.inbound_rate_limiter.max_limit(),
-                    current_capacity: route
-                        .inbound_rate_limiter
-                        .current_limit_with_replenishment(visible_slot),
-                    replenishment_per_slot: route
-                        .inbound_rate_limiter
-                        .limit_replenishment_per_slot(),
-                    direction: RateLimiterDirection::Inbound,
-                    route_id,
-                    remote_domain,
-                    route_name: route_name.clone(),
-                    decimals,
-                };
-
-                let outbound_metrics = RateLimiterCapacityMetrics {
-                    max_capacity: route.outbound_rate_limiter.max_limit(),
-                    current_capacity: route
-                        .outbound_rate_limiter
-                        .current_limit_with_replenishment(visible_slot),
-                    replenishment_per_slot: route
-                        .outbound_rate_limiter
-                        .limit_replenishment_per_slot(),
-                    direction: RateLimiterDirection::Outbound,
-                    route_id,
-                    remote_domain,
-                    route_name: route_name.clone(),
-                    decimals,
-                };
-
-                sov_metrics::track_metrics(|tracker| {
-                    tracker.submit(inbound_metrics);
-                    tracker.submit(outbound_metrics);
-                });
+            for (direction, limiter) in [
+                (RateLimiterDirection::Inbound, &route.inbound_rate_limiter),
+                (RateLimiterDirection::Outbound, &route.outbound_rate_limiter),
+            ] {
+                RateLimiterCapacityMetrics {
+                    max_capacity: limiter.max_limit(),
+                    current_capacity: limiter.current_limit_with_replenishment(visible_slot),
+                    replenishment_per_slot: limiter.limit_replenishment_per_slot(),
+                    direction,
+                    route_id: monitored_route.id,
+                    route_name: monitored_route.name.clone(),
+                    decimals: route.token_source.local_decimals(),
+                }
+                .submit(&route.enrolled_destinations);
             }
         }
     }

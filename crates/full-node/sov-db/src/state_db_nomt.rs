@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn db_metric_reports_occupancy_without_page_stats_when_nomt_metrics_disabled() {
-        use sov_metrics::Metric;
+        use sov_metrics::{prometheus, Metric};
 
         let temp_dir = tempfile::tempdir().unwrap();
         let mut config = config_with_buckets(temp_dir.path().to_path_buf(), 4096);
@@ -559,6 +559,14 @@ mod tests {
             "sov_nomt_db_stats,db=user_state ht_capacity=4096,ht_occupied=0",
             "Hashtable occupancy must still be reported when NOMT metrics are disabled"
         );
+
+        metric.track_in_prometheus();
+        let output = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        assert!(output.contains(r#"sov_nomt_db_stats_ht_occupied{db="user_state"} 0"#));
+        assert!(!output.contains(r#"sov_nomt_db_stats_page_requests_total{db="user_state"}"#));
+        assert!(!output.contains(r#"sov_nomt_db_stats_page_cache_misses_total{db="user_state"}"#));
     }
 
     #[test]

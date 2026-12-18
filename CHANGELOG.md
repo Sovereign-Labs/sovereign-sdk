@@ -3,6 +3,10 @@
     - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
     - Each zkVM guest crate (rollup-starter: all four under `crates/provers/`, including the mock guests): `cargo update --manifest-path <guest>/Cargo.toml -p nmt-rs -p jsonrpsee -p jsonrpsee-types`
     - `cargo update` rejects a `-p` package that isn't in that lockfile; drop it from the list.
+
+# 2026-12-11
+- #3223 Metrics: `Metric` gains `track_in_prometheus`, which does nothing by default and is called on every submit in addition to the Telegraf pipeline, so both backends can run side by side. `sov-metrics` re-exports the `prometheus` crate for implementations. Hyperlane reports rate limiter capacity per route and direction in Prometheus and per destination in Telegraf. The snapshot markers of `sov-blob-sender` only delimit snapshots in InfluxDB. Labels carry bounded values only: addresses, blob and node ids, hashes and call metadata stay in InfluxDB. The SDK itself does not serve the Prometheus registry. demo-rollup: the new optional `--prometheus-exporter-bind <ADDR>` argument serves the registry at `http://<ADDR>/metrics`.
+
 # 2026-11-26
 - #3197 **Breaking Change** Added `storage.nomt_metrics_enabled` (default `true`) to control NOMT page-cache and fetch-time metrics. Add `nomt_metrics_enabled: true` to `RollupDbConfig` literals.
 
