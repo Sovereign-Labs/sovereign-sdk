@@ -141,8 +141,10 @@ impl Metric for NomtDbMetric {
             .iter()
             .zip([self.page_requests, self.page_cache_misses])
         {
-            let counter = counter.with_label_values(&db);
-            counter.inc_by(total.saturating_sub(counter.get()));
+            if let Some(total) = total {
+                let counter = counter.with_label_values(&db);
+                counter.inc_by(total.saturating_sub(counter.get()));
+            }
         }
         for (kind, mean_ns) in [
             ("page", self.avg_page_fetch_time_ns),
