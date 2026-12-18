@@ -31,6 +31,8 @@ Update call sites from `Rt::CHAIN_HASH` to `Rt::chain_hash()`. Remove any `__gen
   * **Breaking Change** `CHAIN_HASH_OVERRIDES` entries in `constants.toml` reject unknown fields and reversed ranges (`start_height > end_height`).
   * Optional patching flow on Linux: the `sov-chain-config-patcher` library copies the binaries, rewrites the embedded record from a `constants.toml` (only `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` are read), optionally patches and recommits SP1 guest ELFs (risc0 is currently not supported), and writes a bundle plus manifest. Add a bin target to your rollup by copying `examples/demo-rollup/sov-chain-config-patcher-cli`, or drive the library directly. Currently supports Linux ELF patching only.
 
+# 2026-11-13
+- #3134 Tests: Bound subscription stream reads in demo-rollup tests with `next_within` and a shared 30s `NOTIFICATION_TIMEOUT`; remove the redundant `TestRollup::{pause,resume}_preferred_batches_for_node` helpers.
 # 2026-11-09
 - #3130 API: Archival state REST reads (`?rollup_height=`/`?slot_number=`) that race with the pruner now return 404 "invalid rollup height" instead of `{"value": null}`. Tests: CI uploads a nextest JUnit report and lists tests that passed only after a retry; `flaky_` tests require a linked issue; new `NEXTEST_PROFILE=no-docker` reports postgres-backed tests as skipped; sleeps used as synchronization replaced with bounded waits; previously ignored or `flaky_` tests that now pass reliably are re-enabled and renamed.
 # 2026-11-08
