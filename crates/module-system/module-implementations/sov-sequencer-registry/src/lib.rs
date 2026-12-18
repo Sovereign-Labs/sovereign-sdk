@@ -4,10 +4,13 @@
 //! during the rollup deployment.
 //!
 #![deny(missing_docs)]
+#[cfg(test)]
+mod activation_tests;
 mod call;
 mod capabilities;
 mod event;
 mod genesis;
+mod hooks;
 mod registration;
 
 use std::convert::Infallible;
@@ -23,14 +26,15 @@ use serde::{Deserialize, Serialize};
 use sov_bank::derived_holder::DerivedHolder;
 use sov_bank::{Amount, IntoPayable};
 use sov_modules_api::capabilities::AllowedSequencer;
+use sov_modules_api::macros::config_value;
 use sov_modules_api::prelude::UnwrapInfallible;
 use sov_modules_api::registration_lib::RegistrationError;
 #[cfg(feature = "native")]
 use sov_modules_api::ApiStateAccessor;
 use sov_modules_api::{
-    BasicAddress, Context, DaSpec, GenesisState, KernelStateAccessor, KernelStateMap, Module,
-    ModuleId, ModuleInfo, ModuleRestApi, Spec, StateAccessor, StateReader, StateValue, StateWriter,
-    TxState, VisibleSlotNumber,
+    BasicAddress, Context, DaSpec, GenesisState, KernelStateAccessor, KernelStateMap,
+    KernelStateValue, Module, ModuleId, ModuleInfo, ModuleRestApi, Spec, StateAccessor,
+    StateReader, StateValue, StateWriter, TxState, VersionReader, VisibleSlotNumber,
 };
 use sov_state::{Kernel, User};
 use thiserror::Error;
@@ -74,6 +78,28 @@ impl<S: Spec> TryFrom<KnownSequencer<S>> for AllowedSequencer<S> {
             Err(anyhow::anyhow!("Sequencer is not active"))
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize, Eq, PartialEq)]
+#[serde(
+    bound = "S::Address: serde::Serialize + serde::de::DeserializeOwned, <S::Da as DaSpec>::Address: serde::Serialize + serde::de::DeserializeOwned"
+)]
+struct PendingDaAddressUpdate<S: Spec> {
+    sequencer: S::Address,
+    old_da_address: <S::Da as DaSpec>::Address,
+    new_da_address: <S::Da as DaSpec>::Address,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize, Eq, PartialEq)]
+#[serde(
+    bound = "S::Address: serde::Serialize + serde::de::DeserializeOwned, <S::Da as DaSpec>::Address: serde::Serialize + serde::de::DeserializeOwned"
+)]
+struct RetiredDaAddress<S: Spec> {
+    sequencer: S::Address,
+    registration_id: u64,
+    /// Blobs posted from this address before it was retired are settled by then, so its
+    /// refunds can no longer reach a new owner.
+    reusable_at: VisibleSlotNumber,
 }
 
 /// The status of the sequencer's balance.
@@ -142,11 +168,45 @@ pub struct SequencerRegistry<S: Spec> {
     /// Escrowed balances for deferred blobs
     #[state]
     pub(crate) escrow: KernelStateMap<DerivedHolder, Amount>,
+
+    /// DA address rotations that sequencers scheduled during their own batches. They are applied
+    /// at the end of the current rollup block. At most one per old DA address.
+    #[state]
+    pending_da_address_updates: StateValue<Vec<PendingDaAddressUpdate<S>>>,
+
+    /// DA addresses retired by rotation. Active retired addresses cannot sequence or be reused, but
+    /// escrow refunds already addressed to them are redirected to the sequencer's current DA.
+    /// Entries are intentionally not pruned when their registration ends: a stale entry redirects
+    /// nothing and is deleted when the address is registered again.
+    #[state]
+    retired_da_addresses: KernelStateMap<<S::Da as DaSpec>::Address, RetiredDaAddress<S>>,
+
+    /// Registration ID of each registered DA address. Absent for registrations that predate
+    /// activation until their first rotation.
+    #[state]
+    registration_id_by_da_address: KernelStateMap<<S::Da as DaSpec>::Address, u64>,
+
+    /// Current DA address of each active registration.
+    #[state]
+    current_da_address_by_registration: KernelStateMap<u64, <S::Da as DaSpec>::Address>,
+
+    /// Last allocated registration ID; absent until the first registration or rotation after activation.
+    #[state]
+    registration_id_counter: KernelStateValue<u64>,
+
+    /// Set when a rotation moves the preferred sequencer to a new DA address, and cleared by
+    /// [`SequencerRegistry::take_preferred_da_address_rotated`].
+    #[state]
+    preferred_da_address_rotated: KernelStateValue<bool>,
 }
 
 /// A special error type that can be raised when calling a method from the sequencer registry
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CustomError<RollupAddress: BasicAddress, DaAddress: BasicAddress> {
+    /// DA rotation is not enabled at the current execution height.
+    #[error("Sequencer DA rotation has not been activated")]
+    DaRotationNotActivated,
+
     /// The sequencer tried to unregister itself during the execution of its own batch.
     #[error("Sequencers may not unregister during execution of their own batch")]
     CannotUnregisterDuringOwnBatch(DaAddress),
@@ -173,6 +233,30 @@ pub enum CustomError<RollupAddress: BasicAddress, DaAddress: BasicAddress> {
         parameter: RollupAddress,
         /// The address of the transaction sender.
         sender: RollupAddress,
+    },
+
+    /// The sequencer attempted to update its DA address to the same value.
+    #[error("Cannot update DA address to the same value: {0}")]
+    NewDaAddressSameAsOld(DaAddress),
+
+    /// A DA address update is already scheduled for the end of the current rollup block.
+    #[error("Sequencer {sequencer} has a DA address update to {new_da_address} pending until the end of the rollup block")]
+    PendingDaAddressUpdate {
+        /// The rollup address of the sequencer whose update is pending.
+        sequencer: RollupAddress,
+        /// The DA address the pending update rotates to.
+        new_da_address: DaAddress,
+    },
+
+    /// The DA address was retired by a rotation too recently to be registered again.
+    #[error(
+        "Retired DA address {da_address} cannot be registered before visible slot {reusable_at}"
+    )]
+    RetiredDaAddressNotReusableYet {
+        /// The retired DA address.
+        da_address: DaAddress,
+        /// The first visible slot at which it can be registered.
+        reusable_at: VisibleSlotNumber,
     },
 }
 
@@ -227,11 +311,21 @@ impl<S: Spec> Module for SequencerRegistry<S> {
             CallMessage::Withdraw { da_address } => {
                 Ok(self.withdraw(&da_address, context, state)?)
             }
+
+            CallMessage::UpdateDaAddress {
+                old_da_address,
+                new_da_address,
+            } => Ok(self.update_da_address(&old_da_address, &new_da_address, context, state)?),
         }
     }
 }
 
 impl<S: Spec> SequencerRegistry<S> {
+    fn rotation_enabled(state: &impl VersionReader) -> bool {
+        state.rollup_height_to_access().get()
+            >= config_value!("SEQUENCER_DA_ROTATION_ACTIVATION_HEIGHT")
+    }
+
     /// Returns the preferred sequencer, or [`None`] it wasn't set.
     ///
     /// Read about [`SequencerConfig::is_preferred_sequencer`] to learn about
@@ -410,7 +504,8 @@ impl<S: Spec> SequencerRegistry<S> {
 
     /// Slash the sequencer with the given address.
     pub fn slash_sequencer<
-        Accessor: StateWriter<Kernel, Error = Infallible>
+        Accessor: StateReader<Kernel, Error = Infallible>
+            + StateWriter<Kernel, Error = Infallible>
             + StateReader<User, Error = Infallible>
             + StateWriter<User, Error = Infallible>,
     >(
@@ -420,6 +515,8 @@ impl<S: Spec> SequencerRegistry<S> {
     ) {
         self.known_sequencers
             .delete(da_address, state)
+            .unwrap_infallible();
+        self.untrack_registration(da_address, state)
             .unwrap_infallible();
 
         if let Some(preferred_sequencer) = self.preferred_sequencer.get(state).unwrap_infallible() {

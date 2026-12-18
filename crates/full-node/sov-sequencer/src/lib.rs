@@ -74,6 +74,9 @@ pub enum SequencerNotReadyDetails {
 
     /// The replica is waiting for the first batch from master.
     ReplicaNotReady,
+    /// The preferred sequencer's DA address was rotated away from this node's DA signing key.
+    /// The node accepts no transactions until it is restarted with the new key.
+    PreferredSequencerDaAddressRotated,
 }
 
 /// A serialized SerializeProofWithDetails<S>. We convert to bytes to avoid passing a Spec generic
