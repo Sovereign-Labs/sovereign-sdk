@@ -37,7 +37,7 @@ use sov_modules_api::{FullyBakedTx, HexString, Runtime, Spec, StateCheckpoint, V
 use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_state::{NativeStorage, ProvableNamespace, StateRoot, Storage};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,7 +79,6 @@ where
     Rt: Runtime<S>,
 {
     pub(super) inner: Inner<S, Rt>,
-    pub(super) channel_size: Arc<AtomicU32>,
     pub(super) message_receiver: mpsc::Receiver<Message<S, Rt>>,
     // A heap of message, ordered from low to high priority.
     pub(super) heap: BTreeMap<Priority, Message<S, Rt>>,
@@ -420,7 +419,11 @@ where
 
     #[tracing::instrument(skip_all, level = "debug")]
     async fn get_inner_with_timing(&mut self, reason: &'static str) -> InnerGuard<'_, S, Rt> {
-        let channel_size = self.channel_size.fetch_sub(1, Ordering::Relaxed);
+        // Messages still waiting to be handled: those buffered in the priority heap plus those
+        // not yet drained from the channel. The message being handled is not counted.
+        // Both are bounded (`MAX_HEAP_SIZE` and the channel capacity), so the clamp never triggers.
+        let channel_size =
+            u32::try_from(self.heap.len() + self.message_receiver.len()).unwrap_or(u32::MAX);
         InnerGuard::new(&mut self.inner, reason, channel_size)
     }
 
