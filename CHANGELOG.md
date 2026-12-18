@@ -1,3 +1,5 @@
+# 2026-12-14
+- #3224 Standard sequencer: the admin check for sequencer-unsafe modules (for example paymaster registration) now uses the address the transaction executes as, honouring `address_override`, instead of the signer's default address. Previously a credential authorized to act for an admin address was rejected, and an admin credential overriding to a non-admin address was accepted. Not state- or chain-hash-breaking: only the sequencer's batch-building path changes.
 # 2026-12-16
 - #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
     - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
