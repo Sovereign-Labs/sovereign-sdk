@@ -371,7 +371,7 @@ impl Metric for AuthAndProcessMetrics {
             "reward_prover",
         ];
         // The `ExecutionContext` names, which sov-metrics cannot import.
-        const CONTEXTS: [&str; 3] = ["SequencerWarmUp", "Sequencer", "Node"];
+        const CONTEXTS: [&str; 3] = ["Sequencer", "Node"];
         fn resolve(context: &str) -> Children {
             Children {
                 stages: STAGE_NAMES.map(|stage| STAGES.with_label_values(&[context, stage])),
