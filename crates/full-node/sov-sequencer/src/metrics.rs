@@ -328,31 +328,6 @@ impl Metric for NonceBufferMainQueueDepthMetric {
     }
 }
 
-/// Combined metric for timeout queue, meant to be used batched.
-#[derive(Debug)]
-pub struct NonceBufferTimeoutQueueMetric {
-    /// How long the send was blocked waiting for capacity (microseconds).
-    pub blocked_for_us: u64,
-    /// Current depth of the queue after sending.
-    pub queue_depth: usize,
-}
-
-impl Metric for NonceBufferTimeoutQueueMetric {
-    fn measurement_name(&self) -> &'static str {
-        "sov_rollup_nonce_buffer_timeout_queue"
-    }
-
-    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        write!(
-            buffer,
-            "{} blocked_for_us={},queue_depth={}",
-            self.measurement_name(),
-            self.blocked_for_us,
-            self.queue_depth,
-        )
-    }
-}
-
 /// Generic batch wrapper for any metric type.
 /// Serializes multiple metrics separated by newlines.
 #[derive(Debug)]
