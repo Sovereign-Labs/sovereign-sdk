@@ -721,9 +721,30 @@ impl<S: Spec> ApiStateAccessor<S> {
 /// An error that can occur when creating an [`ApiStateAccessor`].
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum ApiStateAccessorError {
-    /// The requested height is not accessible.
-    #[error("Impossible to get the rollup state at the specified height. The requested height may have been pruned, or it may be in the future. Please ensure you have queried the correct height.")]
-    HeightNotAccessible,
+    /// The requested rollup height is not accessible (future, not found, or not yet committed).
+    #[error("Rollup state not accessible. Requested rollup height {requested}, latest rollup height {latest}")]
+    HeightNotAccessible {
+        /// The rollup height that was requested.
+        requested: RollupHeight,
+        /// The latest available rollup height.
+        latest: RollupHeight,
+    },
+    /// The requested slot number is not accessible (future, not found, or not yet committed).
+    #[error("Rollup state not accessible. Requested slot number {requested}, latest slot number {latest}")]
+    SlotNotAccessible {
+        /// The slot number that was requested.
+        requested: SlotNumber,
+        /// The latest available slot number.
+        latest: SlotNumber,
+    },
+    /// The state at the requested slot number has been pruned from storage.
+    #[error("Rollup state has been pruned. Requested slot number {requested}, latest slot number {latest}")]
+    SlotPruned {
+        /// The slot number that was requested, or the slot number of the requested rollup height.
+        requested: SlotNumber,
+        /// The latest available slot number.
+        latest: SlotNumber,
+    },
 }
 
 impl<S: Spec + 'static> ApiStateAccessor<S> {
@@ -910,13 +931,34 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
             let Some(rollup_height) =
                 kernel.true_slot_number_to_rollup_height(slot_number, &mut out)
             else {
-                return Err(ApiStateAccessorError::HeightNotAccessible);
+                return Err(ApiStateAccessorError::SlotNotAccessible {
+                    requested: slot_number,
+                    latest: out
+                        .checkpoint_and_read_txn
+                        .state_checkpoint
+                        .storage()
+                        .latest_version(),
+                });
             };
             out.state_to_access = StateToAccess::TrueSlotNumber(slot_number, Some(rollup_height));
         }
 
         let Some(visible_slot_number) = out.lookup_visible_slot_number() else {
-            return Err(ApiStateAccessorError::HeightNotAccessible);
+            let state_checkpoint = &out.checkpoint_and_read_txn.state_checkpoint;
+            return Err(match state_to_access {
+                StateToAccess::RollupHeight(requested) => {
+                    ApiStateAccessorError::HeightNotAccessible {
+                        requested,
+                        latest: state_checkpoint.rollup_height_to_access(),
+                    }
+                }
+                StateToAccess::TrueSlotNumber(requested, _) => {
+                    ApiStateAccessorError::SlotNotAccessible {
+                        requested,
+                        latest: state_checkpoint.storage().latest_version(),
+                    }
+                }
+            });
         };
 
         out.visible_slot_number = Some(visible_slot_number);
@@ -1010,7 +1052,10 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
                 {
                     // If the requested height is greater than our uncommitted changes, we can't access it.
                     if max_height < height {
-                        return Err(ApiStateAccessorError::HeightNotAccessible);
+                        return Err(ApiStateAccessorError::HeightNotAccessible {
+                            requested: height,
+                            latest: max_height,
+                        });
                     }
                     // Use our latest slot number from storage as a safe commit.
                     // (Anything not already in storage by that point will be in the uncommitted changes,
@@ -1025,12 +1070,18 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
                     // as reported by the kernel. (Recall that, since the caches are empty, the "current_rollup_height" value reported by the kernel is the value stored at S::Storage::latest_version.)
                     latest_true_slot_number
                 } else {
-                    return Err(ApiStateAccessorError::HeightNotAccessible);
+                    return Err(ApiStateAccessorError::HeightNotAccessible {
+                        requested: height,
+                        latest: kernel.current_rollup_height(&mut state),
+                    });
                 }
             }
             StateToAccess::TrueSlotNumber(slot_number, _) => {
                 if slot_number > latest_true_slot_number {
-                    return Err(ApiStateAccessorError::HeightNotAccessible);
+                    return Err(ApiStateAccessorError::SlotNotAccessible {
+                        requested: slot_number,
+                        latest: latest_true_slot_number,
+                    });
                 }
                 slot_number
             }
@@ -1043,7 +1094,10 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
             StateToAccess::TrueSlotNumber(slot_number, None) => {
                 let result = kernel.true_slot_number_to_rollup_height(slot_number, &mut state);
                 if state.encountered_pruning_error.is_some() {
-                    return Err(ApiStateAccessorError::HeightNotAccessible);
+                    return Err(ApiStateAccessorError::SlotPruned {
+                        requested: slot_number,
+                        latest: latest_true_slot_number,
+                    });
                 }
                 result.unwrap_or_else(|| panic!("Visible slot number not available for slot_number {slot_number}, but that slot exists in storage. This is a bug. Please report it."))
             }
@@ -1075,7 +1129,10 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
             &mut StateAccessMetric::new_read(), // We throw away the metric from this test query because it should almost always be cached and wasn't requested by the user
         );
         if state.encountered_pruning_error.is_some() {
-            return Err(ApiStateAccessorError::HeightNotAccessible);
+            return Err(ApiStateAccessorError::SlotPruned {
+                requested: true_slot_number,
+                latest: latest_true_slot_number,
+            });
         }
 
         // Clear out any new values that were put in cache during initialization. Otherwise, we'd incorrectly estimate gas costs for
