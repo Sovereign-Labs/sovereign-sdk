@@ -1,7 +1,19 @@
 # 2026-11-16
 - #3144 Metrics: Fixed metrics being lost when sent to Telegraf over TCP (`telegraf_address = "tcp://..."`). Each batch ended without a newline, so the last metric of one batch was joined to the first metric of the next, and Telegraf rejected both with a parse error. Every metric line is now newline-terminated. UDP was not affected.
+# 2026-12-16
+- #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
+    - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
+    - Each zkVM guest crate (rollup-starter: all four under `crates/provers/`, including the mock guests): `cargo update --manifest-path <guest>/Cargo.toml -p nmt-rs -p jsonrpsee -p jsonrpsee-types`
+    - `cargo update` rejects a `-p` package that isn't in that lockfile; drop it from the list.
+
+# 2026-12-11
+- #3223 Metrics: `Metric` gains `track_in_prometheus`, which does nothing by default and is called on every submit in addition to the Telegraf pipeline, so both backends can run side by side. `sov-metrics` re-exports the `prometheus` crate for implementations. Hyperlane reports rate limiter capacity per route and direction in Prometheus and per destination in Telegraf. The snapshot markers of `sov-blob-sender` only delimit snapshots in InfluxDB. Labels carry bounded values only: addresses, blob and node ids, hashes and call metadata stay in InfluxDB. The SDK itself does not serve the Prometheus registry. demo-rollup: the new optional `--prometheus-exporter-bind <ADDR>` argument serves the registry at `http://<ADDR>/metrics`.
+
+# 2026-11-26
+- #3197 **Breaking Change** Added `storage.nomt_metrics_enabled` (default `true`) to control NOMT page-cache and fetch-time metrics. Add `nomt_metrics_enabled: true` to `RollupDbConfig` literals.
 
 # 2026-11-17
+- #3149 Metrics: `sov_rollup_transaction_execution_us` no longer carries the `sequencer` tag (the DA address of the batch's sequencer). Formatting it cost an address encoding and allocation per tx, and no dashboard used it. **Breaking**: the `sequencer_address` field of `sov_metrics::TransactionProcessingMetrics` is removed.
 - #3148 **Breaking Change** Preferred sequencer: removed the cache warm-up workers and the `sequencer.preferred.num_cache_warmup_workers` config value. The workers re-executed every transaction but delivered results to the main executor in time for ~0.04% of transactions; ingest throughput rises ~4% without them. `num_cache_warmup_workers` is still accepted but ignored (an info message is logged at startup when it is set); delete it from your rollup config, as it will stop being accepted in a future release (#3228). The `sov_sequencer_cache_warmup_metrics` metric is gone. Not state- or chain-hash-breaking.
     - **Breaking Change** API: removed `ExecutionContext::SequencerWarmUp` (and `ExecutionContext::SEQUENCER_WARM_UP`), `InjectedControlFlow::try_warm_up_cache`, `TxChangeSet::reads`, `TxScratchpad::apply_change_set`, `StateCheckpoint::{first_reads, add_read_if_not_present}`, `ProvableStorageCache::add_read_if_not_present_in_cache` (`sov-state`), `sov_full_node_configs::default_num_cache_warmup_workers`, and `sov_test_utils::TEST_NUM_CACHE_WARMUP_WORKERS`. `TxScratchpad::tx_changes` no longer takes an `ExecutionContext`. Custom `InjectedControlFlow` impls must delete their `try_warm_up_cache` method.
 # 2026-11-12

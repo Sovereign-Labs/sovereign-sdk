@@ -127,6 +127,7 @@ pub(crate) async fn metrics_publisher_task(
             _ = dropped_metrics_check_interval.tick() => {
                 let dropped_count = crate::influxdb::DROPPED_METRICS_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
                     let metric = DroppedMetrics { dropped_metrics: dropped_count };
+                    metric.track_in_prometheus();
                     // We don't technically need to allocate here, but it's easier than fixing `process_measurement` to work with both `dyn` and generics
                     process_measurement(&mut buffer, metric, &mut publisher, max_buffer_size)
                                 .await;
