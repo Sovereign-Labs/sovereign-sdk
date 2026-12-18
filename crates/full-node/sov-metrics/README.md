@@ -35,6 +35,8 @@ To define a custom metric, follow these steps:
    > explicitly record the metric's timestamp—this is handled by the `sov_metrics` crate.
 3. Optionally implement `track_in_prometheus` to also record the metric in Prometheus. It is called on every submit, in addition to the Telegraf pipeline, and does nothing by default. The `prometheus` crate is re-exported as `sov_metrics::prometheus`, so that all implementations share one default registry. Collectors registered in `prometheus::default_registry()` are not served by the SDK; exposing them (e.g. on a `/metrics` endpoint) is up to the node.
 
+Use a prefix other than `sov_` for custom collectors. A name collision can panic the node when an SDK collector first registers.
+
 ### Example
 
 Below is an example of defining a custom metric:

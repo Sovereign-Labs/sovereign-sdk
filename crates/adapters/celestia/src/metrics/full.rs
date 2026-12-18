@@ -168,7 +168,7 @@ impl Metric for BlobSubmitMeasurement {
                 "sov_celestia_adapter_submit_blob_seconds",
                 "Time spent in each stage of submitting a blob to Celestia",
                 &["namespace", "stage"],
-                sov_metrics::duration_buckets()
+                sov_metrics::duration_buckets_long()
             )
             .unwrap()
         });

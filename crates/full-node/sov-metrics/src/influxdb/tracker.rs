@@ -369,6 +369,16 @@ impl Metric for RunnerDaMetrics {
     }
 
     fn track_in_prometheus(&self) {
+        static DA_HEIGHT: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!("sov_rollup_runner_da_height", "Last processed DA height").unwrap()
+        });
+        static ROLLUP_HEIGHT: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_runner_rollup_height",
+                "Last processed rollup height"
+            )
+            .unwrap()
+        });
         static SYNC_DISTANCE: LazyLock<IntGauge> = LazyLock::new(|| {
             register_int_gauge!(
                 "sov_rollup_runner_da_sync_distance",
@@ -384,6 +394,8 @@ impl Metric for RunnerDaMetrics {
             )
             .unwrap()
         });
+        DA_HEIGHT.set(self.da_height as i64);
+        ROLLUP_HEIGHT.set(self.rollup_height as i64);
         SYNC_DISTANCE.set(self.sync_distance);
         GET_BLOCK_TIME.observe(self.get_block_time.as_secs_f64());
     }
@@ -756,15 +768,32 @@ impl Metric for BatchMetrics {
     }
 
     fn track_in_prometheus(&self) {
-        static TRANSACTIONS: LazyLock<Histogram> = LazyLock::new(|| {
+        static PROCESSING_TIME: LazyLock<Histogram> = LazyLock::new(|| {
             register_histogram!(
-                "sov_rollup_batch_processing_transactions",
-                "Transactions processed per batch",
-                prometheus::exponential_buckets(1.0, 2.0, 17).unwrap()
+                "sov_rollup_batch_processing_seconds",
+                "Time to process a batch",
+                super::duration_buckets()
             )
             .unwrap()
         });
-        TRANSACTIONS.observe(self.transactions_count as f64);
+        static TRANSACTIONS: LazyLock<[Histogram; 2]> = LazyLock::new(|| {
+            [
+                ("transactions", "Transactions processed per batch"),
+                ("ignored_transactions", "Transactions ignored per batch"),
+            ]
+            .map(|(field, help)| {
+                register_histogram!(
+                    format!("sov_rollup_batch_processing_{field}"),
+                    help,
+                    prometheus::exponential_buckets(1.0, 2.0, 17).unwrap()
+                )
+                .unwrap()
+            })
+        });
+        let [processed, ignored] = &*TRANSACTIONS;
+        PROCESSING_TIME.observe(self.processing_time.as_secs_f64());
+        processed.observe(self.transactions_count as f64);
+        ignored.observe(self.ignored_transactions_count as f64);
     }
 }
 
@@ -895,7 +924,7 @@ impl Metric for HttpMetrics {
             register_histogram_vec!(
                 "sov_rollup_http_handlers_processing_time_seconds",
                 "Time the HTTP handler took to process a request",
-                &["req_method", "resp_status", "path"],
+                &["req_method", "resp_status", "path", "is_ws"],
                 super::duration_buckets()
             )
             .unwrap()
@@ -906,7 +935,12 @@ impl Metric for HttpMetrics {
             _ => "OTHER",
         };
         PROCESSING_TIME
-            .with_label_values(&[method, self.response_status.as_str(), &self.request_path])
+            .with_label_values(&[
+                method,
+                self.response_status.as_str(),
+                &self.request_path,
+                if self.is_ws { "true" } else { "false" },
+            ])
             .observe(self.handler_processing_time.as_secs_f64());
         if self.response_status == http::StatusCode::OK
             && (self.request_path == "/sequencer/txs/submit/ws"
@@ -1069,8 +1103,7 @@ impl Metric for ZkProvingTime {
                 "sov_rollup_zkvm_proving_time_seconds",
                 "Wall-clock time to run the prover",
                 &["is_success", "circuit"],
-                // Proofs take minutes, past the 42 s of `duration_buckets()`: 1 s to 4.5 h.
-                prometheus::exponential_buckets(1.0, 2.0, 15).unwrap()
+                crate::duration_buckets_long()
             )
             .unwrap()
         });

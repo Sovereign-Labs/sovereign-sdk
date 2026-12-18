@@ -142,8 +142,7 @@ impl Metric for ZkAggregatedProofMetrics {
             register_histogram!(
                 "sov_rollup_zk_aggregated_proof_aggregation_duration_seconds",
                 "Wall-clock time of a full aggregated proof cycle",
-                // Proofs take minutes, past the 42 s of `duration_buckets()`: 1 s to 4.5 h.
-                sov_metrics::prometheus::exponential_buckets(1.0, 2.0, 15).unwrap()
+                sov_metrics::duration_buckets_long()
             )
             .unwrap()
         });

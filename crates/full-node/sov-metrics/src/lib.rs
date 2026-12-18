@@ -30,3 +30,9 @@ pub use maybe_timer::MaybeTimer;
 /// `prometheus` version, and with it the same default registry.
 #[cfg(feature = "native")]
 pub use prometheus;
+
+/// Histogram bounds in seconds for blob submission and proving, doubling from 10 ms to 5.8 hours.
+#[cfg(feature = "native")]
+pub fn duration_buckets_long() -> Vec<f64> {
+    prometheus::exponential_buckets(0.01, 2.0, 22).unwrap()
+}

@@ -371,7 +371,7 @@ impl Metric for AuthAndProcessMetrics {
             "reward_prover",
         ];
         // The `ExecutionContext` names, which sov-metrics cannot import.
-        const CONTEXTS: [&str; 3] = ["Sequencer", "Node"];
+        const CONTEXTS: [&str; 2] = ["Sequencer", "Node"];
         fn resolve(context: &str) -> Children {
             Children {
                 stages: STAGE_NAMES.map(|stage| STAGES.with_label_values(&[context, stage])),
@@ -383,7 +383,7 @@ impl Metric for AuthAndProcessMetrics {
                     .map(|counter| counter.with_label_values(&[context])),
             }
         }
-        static KNOWN: std::sync::LazyLock<[Children; 3]> =
+        static KNOWN: std::sync::LazyLock<[Children; CONTEXTS.len()]> =
             std::sync::LazyLock::new(|| CONTEXTS.map(resolve));
 
         let t = &self.timings;

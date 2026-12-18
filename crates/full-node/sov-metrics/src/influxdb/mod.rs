@@ -146,7 +146,7 @@ impl Metric for Box<dyn Metric> {
     }
 }
 
-/// Bucket bounds in seconds shared by all duration histograms: 10 µs, doubling up to 42 s.
+/// Histogram bounds in seconds for short operations, doubling from 10 µs to 42 s.
 pub fn duration_buckets() -> Vec<f64> {
     prometheus::exponential_buckets(0.00001, 2.0, 23).unwrap()
 }
@@ -379,27 +379,52 @@ mod prometheus_tests {
     }
 
     #[test]
+    fn batch_metrics_are_exported() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        super::MetricsTracker { sender }.submit(super::BatchMetrics {
+            processing_time: std::time::Duration::from_millis(250),
+            transactions_count: 7,
+            ignored_transactions_count: 2,
+        });
+
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        for expected in [
+            "sov_rollup_batch_processing_seconds_sum 0.25",
+            "sov_rollup_batch_processing_transactions_sum 7",
+            "sov_rollup_batch_processing_ignored_transactions_sum 2",
+        ] {
+            assert!(
+                exposition.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn http_metrics_bound_methods_and_preserve_route_and_status_labels() {
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         let tracker = super::MetricsTracker { sender };
-        let submit = |method: &str, path: &str, status: u16| {
+        let submit = |method: &str, path: &str, status: u16, is_ws: bool| {
             tracker.submit_known_metric(super::HttpMetrics {
                 request_method: method.parse().unwrap(),
                 request_path: path.to_owned(),
                 response_status: status.try_into().unwrap(),
                 response_body_size: 0,
                 handler_processing_time: std::time::Duration::from_micros(1),
-                is_ws: false,
+                is_ws,
             });
         };
 
         // Paths no other test of this binary records: they all share the default registry.
         for i in 0..1_000 {
-            submit(&format!("CUSTOM{i}"), "/ledger/slots", 405);
+            submit(&format!("CUSTOM{i}"), "/ledger/slots", 405, false);
         }
-        submit("POST", "/ledger/slots", 200);
-        submit("POST", "/ledger/slots", 400);
-        submit("GET", "/ledger/slots/{slot_id}", 200);
+        submit("POST", "/ledger/slots", 200, false);
+        submit("POST", "/ledger/slots", 400, false);
+        submit("GET", "/ledger/slots/{slot_id}", 200, false);
+        submit("GET", "/ledger/slots/{slot_id}", 200, true);
 
         let exposition = prometheus::TextEncoder::new()
             .encode_to_string(&prometheus::gather())
@@ -407,19 +432,19 @@ mod prometheus_tests {
         let mut counts: Vec<_> = exposition
             .lines()
             .filter(|line| {
-                line.starts_with(
-                    r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots"#,
-                )
+                line.starts_with("sov_rollup_http_handlers_processing_time_seconds_count{")
+                    && line.contains(r#"path="/ledger/slots"#)
             })
             .collect();
         counts.sort_unstable();
         assert_eq!(
             counts,
             [
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="OTHER",resp_status="405"} 1000"#,
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="POST",resp_status="200"} 1"#,
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots",req_method="POST",resp_status="400"} 1"#,
-                r#"sov_rollup_http_handlers_processing_time_seconds_count{path="/ledger/slots/{slot_id}",req_method="GET",resp_status="200"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{is_ws="false",path="/ledger/slots",req_method="OTHER",resp_status="405"} 1000"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{is_ws="false",path="/ledger/slots",req_method="POST",resp_status="200"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{is_ws="false",path="/ledger/slots",req_method="POST",resp_status="400"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{is_ws="false",path="/ledger/slots/{slot_id}",req_method="GET",resp_status="200"} 1"#,
+                r#"sov_rollup_http_handlers_processing_time_seconds_count{is_ws="true",path="/ledger/slots/{slot_id}",req_method="GET",resp_status="200"} 1"#,
             ]
         );
     }
@@ -516,6 +541,14 @@ mod tests {
             processing_changes_time: std::time::Duration::from_millis(1006),
         });
         let finish = timestamp();
+
+        let exposition = prometheus::TextEncoder::new().encode_to_string(&prometheus::gather())?;
+        assert!(exposition
+            .lines()
+            .any(|line| line == "sov_rollup_runner_da_height 12333"));
+        assert!(exposition
+            .lines()
+            .any(|line| line == "sov_rollup_runner_rollup_height 8421"));
 
         // TODO: Verify exact metrics values;
         let total_expected_number_of_metrics = 14;

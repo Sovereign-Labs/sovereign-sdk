@@ -37,7 +37,7 @@ impl<Da: DaSpec> Metric for InFlightBlobInfo<Da> {
                 "sov_rollup_in_flight_blobs_snapshot_age_seconds",
                 "Age of each in-flight blob, sampled at every snapshot",
                 &["kind", "was_resurrected"],
-                sov_metrics::duration_buckets()
+                sov_metrics::duration_buckets_long()
             )
             .unwrap()
         });
