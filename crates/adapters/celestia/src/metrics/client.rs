@@ -113,6 +113,15 @@ impl<T: ApiCall> Metric for MeasuredApiCall<T> {
             "{name},is_success={is_success} response_time_us={response_time_us}"
         )
     }
+
+    fn track_in_prometheus(&self) {
+        super::track_api_call(
+            T::measurement_name(),
+            "",
+            self.is_success,
+            self.response_time,
+        );
+    }
 }
 
 /// Generic measurement for API calls that include a namespace parameter
@@ -153,6 +162,15 @@ impl<T: ApiCall> Metric for MeasuredApiCallWithNamespace<T> {
             buffer,
             "{name},is_success={is_success},namespace={namespace} response_time_us={response_time_us}"
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        super::track_api_call(
+            T::measurement_name(),
+            self.namespace.as_str(),
+            self.is_success,
+            self.response_time,
+        );
     }
 }
 

@@ -1108,9 +1108,9 @@ version = "0.3.0"
 
 [[package]]
 name = "nmt-rs"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d9149cb486570ac43944740ac8ea83d309d44d6a2cd2cd856606f43e40c6429"
+checksum = "cfe424ea741567896c4d195572ba8550f4ab9e82785690279f2ca1e58835ba42"
 dependencies = [
  "borsh",
  "bytes",
@@ -1868,6 +1868,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
+name = "sov-chain-config"
+version = "0.3.0"
+dependencies = [
+ "borsh",
+ "hex",
+ "serde",
+ "sha2",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "sov-db-types"
 version = "0.3.0"
 dependencies = [
@@ -1954,6 +1966,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sov-chain-config",
  "sov-metrics",
  "sov-modules-macros",
  "sov-rollup-interface",
@@ -1973,6 +1986,7 @@ dependencies = [
  "anyhow",
  "bech32",
  "blake2",
+ "borsh",
  "convert_case 0.6.0",
  "darling 0.21.3",
  "derive_more",
@@ -1981,6 +1995,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
+ "sov-chain-config",
  "sov-universal-wallet-macro-helpers",
  "syn 2.0.117",
  "toml",

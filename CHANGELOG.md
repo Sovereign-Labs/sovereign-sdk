@@ -1,5 +1,43 @@
 # 2026-11-13
 - #3135 Upgrades SP1 crates (`sp1-*`, `slop-algebra`) and the SP1 toolchain from 6.2.2 to 6.10.0. Rollups with SP1 guests should bump `sp1-zkvm` to 6.10.0 in each guest `Cargo.toml`, run `cargo update -p sp1-zkvm --manifest-path <guest>/Cargo.toml`, and install the matching toolchain with `sp1up --version 6.10.0`.
+# 2026-12-16
+- #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
+    - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
+    - Each zkVM guest crate (rollup-starter: all four under `crates/provers/`, including the mock guests): `cargo update --manifest-path <guest>/Cargo.toml -p nmt-rs -p jsonrpsee -p jsonrpsee-types`
+    - `cargo update` rejects a `-p` package that isn't in that lockfile; drop it from the list.
+
+# 2026-12-11
+- #3223 Metrics: `Metric` gains `track_in_prometheus`, which does nothing by default and is called on every submit in addition to the Telegraf pipeline, so both backends can run side by side. `sov-metrics` re-exports the `prometheus` crate for implementations. Hyperlane reports rate limiter capacity per route and direction in Prometheus and per destination in Telegraf. The snapshot markers of `sov-blob-sender` only delimit snapshots in InfluxDB. Labels carry bounded values only: addresses, blob and node ids, hashes and call metadata stay in InfluxDB. The SDK itself does not serve the Prometheus registry. demo-rollup: the new optional `--prometheus-exporter-bind <ADDR>` argument serves the registry at `http://<ADDR>/metrics`.
+
+# 2026-11-26
+- #3197 **Breaking Change** Added `storage.nomt_metrics_enabled` (default `true`) to control NOMT page-cache and fetch-time metrics. Add `nomt_metrics_enabled: true` to `RollupDbConfig` literals.
+
+# 2026-11-17
+- #3149 Metrics: `sov_rollup_transaction_execution_us` no longer carries the `sequencer` tag (the DA address of the batch's sequencer). Formatting it cost an address encoding and allocation per tx, and no dashboard used it. **Breaking**: the `sequencer_address` field of `sov_metrics::TransactionProcessingMetrics` is removed.
+- #3148 **Breaking Change** Preferred sequencer: removed the cache warm-up workers and the `sequencer.preferred.num_cache_warmup_workers` config value. The workers re-executed every transaction but delivered results to the main executor in time for ~0.04% of transactions; ingest throughput rises ~4% without them. `num_cache_warmup_workers` is still accepted but ignored (an info message is logged at startup when it is set); delete it from your rollup config, as it will stop being accepted in a future release (#3228). The `sov_sequencer_cache_warmup_metrics` metric is gone. Not state- or chain-hash-breaking.
+    - **Breaking Change** API: removed `ExecutionContext::SequencerWarmUp` (and `ExecutionContext::SEQUENCER_WARM_UP`), `InjectedControlFlow::try_warm_up_cache`, `TxChangeSet::reads`, `TxScratchpad::apply_change_set`, `StateCheckpoint::{first_reads, add_read_if_not_present}`, `ProvableStorageCache::add_read_if_not_present_in_cache` (`sov-state`), `sov_full_node_configs::default_num_cache_warmup_workers`, and `sov_test_utils::TEST_NUM_CACHE_WARMUP_WORKERS`. `TxScratchpad::tx_changes` no longer takes an `ExecutionContext`. Custom `InjectedControlFlow` impls must delete their `try_warm_up_cache` method.
+# 2026-11-12
+- #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
+- #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 
+  * **Breaking Change** `Runtime::CHAIN_HASH: [u8; 32]` is replaced by `fn chain_hash() -> [u8; 32]`. Implement it with the memoizing SDK helper and the generated template:
+```rust
+static RUNTIME_CHAIN_HASH: LazyChainHash = LazyChainHash::new(&__generated::CHAIN_HASH_TEMPLATE_BORSH);
+
+impl<S> sov_modules_stf_blueprint::Runtime<S> for YourRuntime<S> {
+    /* ... */
+    fn chain_hash() -> [u8; 32] {
+        RUNTIME_CHAIN_HASH.get()
+    }
+}
+
+```
+Update call sites from `Rt::CHAIN_HASH` to `Rt::chain_hash()`. Remove any `__generated::CHAIN_HASH` re-exports and use `Runtime::chain_hash()`.
+  * `/rollup/schema`: `StandardSchemaEndpoint::new` now always serves the binary's embedded chain data, so a runtime that passes it the build-time `__generated::SCHEMA_JSON` schema needs no further change. Custom `SchemaEndpoint` implementations, and any other code handing a build-time schema to wallets, must rebind it with `schema.with_chain_data(sov_modules_api::chain_data())` so the schema matches the patched chain hash.
+  * `config_value!("CHAIN_ID")` / `config_value!("CHAIN_NAME")` reads still compile but return the build-time values; migrate them to the new `sov_modules_api::CHAIN_ID` / `CHAIN_NAME` accessors (`*CHAIN_ID`, `CHAIN_NAME.as_str()`) so patched values are observed.
+  * **Breaking Change** `config_value!("CHAIN_HASH_OVERRIDES")` is now a compile error; use `sov_modules_api::chain_hash_overrides()`, which returns the embedded (patchable) schedule.
+  * **Breaking Change** `CHAIN_HASH_OVERRIDES` entries in `constants.toml` reject unknown fields and reversed ranges (`start_height > end_height`).
+  * Optional patching flow on Linux: the `sov-chain-config-patcher` library copies the binaries, rewrites the embedded record from a `constants.toml` (only `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` are read), optionally patches and recommits SP1 guest ELFs (risc0 is currently not supported), and writes a bundle plus manifest. Add a bin target to your rollup by copying `examples/demo-rollup/sov-chain-config-patcher-cli`, or drive the library directly. Currently supports Linux ELF patching only.
+
 # 2026-11-02
 - #3106 Dependencies: Updated `quinn-proto` to 0.11.15 (GHSA-4w2j-m93h-cj5j), `rustls` to 0.23.45 (GHSA-2mjx-qc3c-rqvc), `serde_with` to 3.21.0 (GHSA-7gcf-g7xr-8hxj; the workspace now requires `serde_with = "3.21"`) and `pyo3` to 0.29 (`py_sovereign_web3` only). To apply the same updates to a rollup (e.g. rollup-starter), run these commands in the workspace root and again in each zkVM guest crate with `--manifest-path <guest>/Cargo.toml`, skipping any package that isn't in that lockfile:
     - `cargo update -p quinn-proto --precise 0.11.15`
