@@ -13,11 +13,12 @@ use sov_chain_config_patcher::{build_bundle, PatchOptions};
 /// Patch a rollup's chain identity and optionally refresh its SP1 commitments.
 ///
 /// Produces a new bundle; source artifacts are never modified. Risc0 guest patching is not
-/// supported. Only CHAIN_ID, CHAIN_NAME, and CHAIN_HASH_OVERRIDES are read from the constants
-/// file; every other value is ignored.
+/// supported. Only CHAIN_ID, CHAIN_NAME, CHAIN_HASH_OVERRIDES, HYPERLANE_BRIDGE_DOMAIN, and
+/// ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT are read from the constants file; every other value is
+/// ignored.
 #[derive(Debug, Parser)]
 struct Cli {
-    /// constants.toml supplying CHAIN_ID, CHAIN_NAME, and CHAIN_HASH_OVERRIDES only.
+    /// constants.toml supplying patchable chain config values only.
     /// All other values in the file are ignored and are not patched.
     #[arg(long)]
     constants: PathBuf,

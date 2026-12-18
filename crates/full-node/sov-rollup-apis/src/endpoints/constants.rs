@@ -2,7 +2,7 @@ use axum::routing::get;
 use axum::Router;
 use serde::Serialize;
 use sov_modules_api::macros::config_value;
-use sov_modules_api::{CHAIN_ID, CHAIN_NAME};
+use sov_modules_api::{CHAIN_ID, CHAIN_NAME, HYPERLANE_BRIDGE_DOMAIN};
 use sov_rest_utils::preconfigured_router_layers;
 
 /// The response returned by the `/rollup/constants` endpoint.
@@ -22,7 +22,7 @@ impl Default for ConstantsResponse {
         Self {
             chain_id: *CHAIN_ID,
             chain_name: CHAIN_NAME.clone(),
-            hyperlane_domain: config_value!("HYPERLANE_BRIDGE_DOMAIN"),
+            hyperlane_domain: *HYPERLANE_BRIDGE_DOMAIN,
             address_prefix: config_value!("ADDRESS_PREFIX"),
         }
     }
