@@ -1,5 +1,7 @@
 use std::io::Write;
+use std::sync::LazyLock;
 
+use sov_metrics::prometheus::{register_int_counter, register_int_gauge, IntCounter, IntGauge};
 use sov_metrics::Metric;
 
 use crate::schema::types::slot_key::{SlotKey, SlotValue};
@@ -85,5 +87,45 @@ impl Metric for StateMaterializationMetrics {
             self.max_key_size,
             self.max_value_size,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static COUNTS: LazyLock<[IntCounter; 4]> = LazyLock::new(|| {
+            [
+                ("user_items", "Key-value items materialized in user space"),
+                (
+                    "kernel_items",
+                    "Key-value items materialized in kernel space",
+                ),
+                ("key_bytes", "Bytes of materialized keys"),
+                ("value_bytes", "Bytes of materialized values"),
+            ]
+            .map(|(field, help)| {
+                register_int_counter!(format!("sov_state_db_materialization_{field}_total"), help)
+                    .unwrap()
+            })
+        });
+        static MAX_SIZES: LazyLock<[IntGauge; 2]> = LazyLock::new(|| {
+            [
+                ("max_key_bytes", "Largest key materialized in the last slot"),
+                (
+                    "max_value_bytes",
+                    "Largest value materialized in the last slot",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge!(format!("sov_state_db_materialization_{field}"), help).unwrap()
+            })
+        });
+        for (counter, value) in COUNTS.iter().zip([
+            self.user_items,
+            self.kernel_items,
+            self.cumulative_keys_size,
+            self.cumulative_values_size,
+        ]) {
+            counter.inc_by(value as u64);
+        }
+        MAX_SIZES[0].set(self.max_key_size as i64);
+        MAX_SIZES[1].set(self.max_value_size as i64);
     }
 }
