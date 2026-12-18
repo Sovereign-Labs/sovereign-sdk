@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::node::ledger_api::{
     AggregatedProofResponse, BatchIdAndOffset, BatchIdentifier, BatchResponse, EventIdentifier,
-    FinalityStatus, ItemOrHash, LedgerStateProvider, QueryMode, SlotIdAndOffset, SlotIdentifier,
-    SlotResponse, TxIdAndOffset, TxIdentifier, TxResponse,
+    FinalityStatus, ItemOrHash, LedgerFloor, LedgerStateProvider, QueryMode, SlotIdAndOffset,
+    SlotIdentifier, SlotResponse, TxIdAndOffset, TxIdentifier, TxResponse,
 };
 use sov_rollup_interface::stf::{StoredEvent, TxReceiptContents};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
@@ -692,6 +692,10 @@ impl LedgerRpcReader {
 #[async_trait]
 impl LedgerStateProvider for LedgerDb {
     type Error = anyhow::Error;
+
+    async fn pruned_floor(&self) -> Result<Option<LedgerFloor>, Self::Error> {
+        LedgerDb::ledger_floor(&self.clone_reader())
+    }
 
     async fn get_head_slot_number(&self) -> Result<SlotNumber, Self::Error> {
         let rpc_reader = self.get_rpc_reader().await?;

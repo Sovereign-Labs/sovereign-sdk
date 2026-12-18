@@ -30,6 +30,7 @@ use crate::DbOptions;
 
 /// Helper functions to query from events.
 pub mod event_helper;
+pub mod pruner;
 mod rpc;
 mod rpc_constants;
 
@@ -262,6 +263,8 @@ pub struct LedgerDb {
 const WRITE_ROLLUP_HEIGHT_ID: StfInfoUniqueId = StfInfoUniqueId(0);
 // Db key for the oldest saved STF info.
 const LAST_SLOT_NUMBER_ID: StfInfoUniqueId = StfInfoUniqueId(2);
+// Db key for the oldest slot the ledger still holds; absent until history is first pruned.
+const LEDGER_PRUNED_UP_TO_ID: StfInfoUniqueId = StfInfoUniqueId(3);
 
 impl LedgerDb {
     const DB_PATH_SUFFIX: &'static str = "ledger";

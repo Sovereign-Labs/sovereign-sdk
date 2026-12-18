@@ -140,6 +140,42 @@ pub enum PrunerConfig {
     },
 }
 
+/// Ledger-history retention policy.
+///
+/// Defaults to [`LedgerPrunerConfig::Off`] (full history retained). In config files, omitting
+/// the `ledger_pruner` section disables pruning; otherwise select a variant, e.g.
+/// `[storage.ledger_pruner.periodic]`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LedgerPrunerConfig {
+    /// Never prune; the node retains the full ledger.
+    #[default]
+    Off,
+    /// Prune in the background during finalization, roughly every `block_interval` finalized
+    /// DA blocks.
+    Periodic {
+        /// Run the pruner roughly every `block_interval` finalized DA blocks.
+        block_interval: u64,
+        /// Slots of ledger history to retain behind the head.
+        slots_to_keep: NonZeroU64,
+        /// Slots removed per pass. This bounds the write batch: the number-indexed tables go
+        /// in a few range deletes however wide the range, but the hash-indexed slot and batch
+        /// rows are one delete each.
+        #[serde(default = "default_max_slots_per_prune_pass")]
+        max_slots_per_pass: NonZeroU64,
+    },
+}
+
+/// Default slots removed per ledger prune pass when `max_slots_per_pass` is omitted.
+///
+/// A pass runs inline on finalize, so it is sized to stay short: one slot row and roughly one
+/// batch row are read per slot removed.
+pub fn default_max_slots_per_prune_pass() -> NonZeroU64 {
+    NonZeroU64::new(1_000).expect("1_000 is non-zero")
+}
+
 /// Default per-batch key cap used when `max_batch_size` is omitted from config.
 ///
 /// Serde calls this to fill in the `max_batch_size` field of [`PrunerConfig::Periodic`] /
@@ -225,6 +261,12 @@ pub struct RollupDbConfig {
     /// other unknown key) are rejected at parse time rather than silently ignored.
     #[serde(default)]
     pub pruner: PrunerConfig,
+
+    /// Ledger-history retention. Separate from `pruner`, which governs state: state retention
+    /// is sized by the fork window, ledger retention by how far back anything may need to
+    /// re-read history, and the two differ by orders of magnitude.
+    #[serde(default)]
+    pub ledger_pruner: LedgerPrunerConfig,
 }
 
 impl RollupDbConfig {
@@ -255,6 +297,7 @@ impl RollupDbConfig {
             kernel_page_cache_upper_levels: None,
             nomt_metrics_enabled: true,
             pruner: PrunerConfig::Off,
+            ledger_pruner: LedgerPrunerConfig::Off,
         }
     }
 

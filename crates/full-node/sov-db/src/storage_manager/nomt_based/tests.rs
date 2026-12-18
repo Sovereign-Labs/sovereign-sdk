@@ -10,11 +10,15 @@ use sov_rollup_interface::da::BlockHeaderTrait;
 use sov_rollup_interface::storage::HierarchicalStorageManager;
 
 use super::groups::fail_next_pruning_commit_for_test;
+use super::ledger_pruning::MIN_PRUNING_LAG;
 use super::{NomtChangeSet, NomtStorageManager, StateFinishedSession};
 use crate::accessory_db::AccessoryDb;
-use crate::config::{default_max_pruning_batch_size, PrunerConfig, RollupDbConfig};
+use crate::config::{
+    default_max_pruning_batch_size, LedgerPrunerConfig, PrunerConfig, RollupDbConfig,
+};
 use crate::historical_state::HistoricalStateReader;
 use crate::ledger_db::LedgerDb;
+use crate::schema::tables::SlotByNumber;
 use crate::schema::types::slot_key::{SlotKey, SlotValue};
 use crate::schema::types::{BatchNumber, DiscardedBlobNumber, StoredSlot};
 use crate::storage_manager::tests::arbitrary::ForkDescription;
@@ -1037,4 +1041,112 @@ async fn test_pruner_backpressure_respawns_until_drained() {
         oldest.is_err(),
         "version 0 of the sampled key should be pruned once backpressure has drained, found {oldest:?}",
     );
+}
+
+/// Ledger pruning must run from `finalize` and trim the tail without ever reaching into the
+/// retention window. Reads happen off the finalize thread and the batch lands on a later
+/// finalize, so how far the floor has advanced at any moment is timing-dependent; what must
+/// always hold is that it never passes the cutoff. These slots also carry no batches, which
+/// covers deriving a cutoff when the first retained batch has not been written.
+#[test]
+fn ledger_pruning_runs_on_finalize() {
+    const SLOTS_TO_KEEP: u64 = 20;
+    const BLOCKS: u64 = 60;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let mut config = RollupDbConfig::default_in_path(temp_dir.path().to_path_buf());
+    config.ledger_pruner = LedgerPrunerConfig::Periodic {
+        block_interval: 1,
+        slots_to_keep: NonZeroU64::new(SLOTS_TO_KEEP).unwrap(),
+        max_slots_per_pass: NonZeroU64::new(4).unwrap(),
+    };
+    let db = run_ledger_blocks(config, BLOCKS);
+
+    let floor = LedgerDb::pruned_up_to(&db)
+        .unwrap()
+        .expect("pruning must have happened");
+    assert!(
+        floor.get() <= BLOCKS - SLOTS_TO_KEEP,
+        "pruned up to {floor:?}, which is inside the {SLOTS_TO_KEEP}-slot retention window"
+    );
+    // Reads at height N are written at N+1, so the floor settles one block behind the cutoff;
+    // the margin here is for timing, not for falling behind.
+    assert!(
+        floor.get() >= BLOCKS - SLOTS_TO_KEEP - 5,
+        "floor {floor:?} is not keeping up with the cutoff {}",
+        BLOCKS - SLOTS_TO_KEEP
+    );
+
+    for height in 1..floor.get() {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(height))
+                .unwrap()
+                .is_none(),
+            "slot {height} below the floor must be gone"
+        );
+    }
+    for height in floor.get()..=BLOCKS {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(height))
+                .unwrap()
+                .is_some(),
+            "slot {height} at or above the floor must survive"
+        );
+    }
+}
+
+/// `slots_to_keep` below `MIN_PRUNING_LAG` must not delete right behind the tip: a reader
+/// walking towards the head has to still find what it is reaching for.
+#[test]
+fn ledger_pruning_keeps_a_minimum_lag_behind_the_tip() {
+    const BLOCKS: u64 = 60;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let mut config = RollupDbConfig::default_in_path(temp_dir.path().to_path_buf());
+    config.ledger_pruner = LedgerPrunerConfig::Periodic {
+        block_interval: 1,
+        slots_to_keep: NonZeroU64::new(1).unwrap(),
+        max_slots_per_pass: NonZeroU64::new(100).unwrap(),
+    };
+    let db = run_ledger_blocks(config, BLOCKS);
+
+    let floor = LedgerDb::pruned_up_to(&db).unwrap().unwrap();
+    assert!(
+        floor.get() <= BLOCKS - MIN_PRUNING_LAG,
+        "pruned up to {floor:?}, inside the {MIN_PRUNING_LAG}-slot minimum lag"
+    );
+}
+
+/// Commits `blocks` slots through the storage manager, finalizing each, and hands back the
+/// ledger database.
+fn run_ledger_blocks(config: RollupDbConfig, blocks: u64) -> std::sync::Arc<rockbound::DB> {
+    let mut storage_manager = Sm::new(config, false).unwrap();
+    for height in 1..=blocks {
+        let header = MockBlockHeader::from_height(height);
+        let slot_number = SlotNumber::new(height);
+        let (storage, ledger_reader) = storage_manager.create_state_for(&header).unwrap();
+        let (changes, state_root) =
+            storage.materialize_from_key_values(&[(vec![1, 0, 0], Some(vec![42]))], 0);
+        let ledger = LedgerDb::with_reader(ledger_reader).unwrap();
+        let mut ledger_changes = SchemaBatch::new();
+        ledger
+            .put_slot(
+                &StoredSlot {
+                    hash: header.hash().into(),
+                    state_root: state_root.to_vec().into(),
+                    extra_data: vec![].into(),
+                    batches: BatchNumber(0)..BatchNumber(0),
+                    discarded_blobs: DiscardedBlobNumber(0)..DiscardedBlobNumber(0),
+                    timestamp: header.time(),
+                },
+                &slot_number,
+                &mut ledger_changes,
+            )
+            .unwrap();
+        storage_manager
+            .save_change_set(&header, changes, ledger_changes)
+            .unwrap();
+        storage_manager.finalize(&header).unwrap();
+    }
+    storage_manager.db_group.ledger()
 }
