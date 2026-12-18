@@ -78,7 +78,7 @@ fn tx_set_value_for_check(
         &key,
         &msg,
         generation,
-        &<DemoRuntime<DemoRollupSpec> as Runtime<DemoRollupSpec>>::CHAIN_HASH,
+        &<DemoRuntime<DemoRollupSpec> as Runtime<DemoRollupSpec>>::chain_hash(),
     );
     RawTx::new(borsh::to_vec(&tx).unwrap())
 }
@@ -113,7 +113,6 @@ async fn start_rollup(
                 seq_config.batch_execution_time_limit_millis =
                     TEST_DEFAULT_MOCK_DA_BLOCK_TIME_MS * 3;
                 seq_config.ideal_lag_behind_finalized_slot = 3;
-                seq_config.num_cache_warmup_workers = 0;
             }
         })
         .start(),

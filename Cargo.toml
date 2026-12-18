@@ -30,6 +30,8 @@ members = [
     "crates/utils/sov-gas-tools",
     "crates/utils/sov-zkvm-utils",
     "crates/utils/sov-build",
+    "crates/utils/sov-chain-config",
+    "crates/utils/sov-chain-config-patcher",
     "crates/utils/sov-rpc-eth-types",
     "crates/utils/sov-evm-soak-testing",
     "crates/utils/sov-test-utils",
@@ -94,6 +96,7 @@ members = [
     "examples/demo-rollup/rest-api-load-testing",
     "examples/demo-rollup/stf/demo-stf-json-client",
     "examples/demo-rollup/sov-soak-testing",
+    "examples/demo-rollup/sov-chain-config-patcher-cli",
     "examples/demo-rollup/tests/prover/sov-aggregated-proof",
     # Bench
     "crates/bench/sp1-microbenches",
@@ -140,6 +143,7 @@ float_arithmetic = "deny"              # Can cause subtle bugs due to different 
 
 [workspace.dependencies]
 sov-gas-tools = { path = "crates/utils/sov-gas-tools", default-features = false, version = "0.3" }
+sov-chain-config = { path = "crates/utils/sov-chain-config", default-features = false, version = "0.3" }
 demo-stf = { path = "examples/demo-rollup/stf", default-features = false, version = "0.3" }
 demo-stf-declaration = { path = "examples/demo-rollup/stf/stf-declaration", default-features = false, version = "0.3" }
 sov-soak-testing-lib = { path = "crates/utils/sov-soak-testing-lib", default-features = false }
@@ -214,7 +218,7 @@ sov-shutdown = { path = "crates/utils/sov-shutdown", version = "0.3" }
 # Dependencies maintained by Sovereign
 reltester = { git = "https://github.com/sovereign-labs/reltester.git", rev = "d6209abff72929f5ba41614f5cea3e4a748428c3" }
 rockbound = { git = "https://github.com/sovereign-labs/rockbound", rev = "0aa43d4e581e047ba8d8e7a662ec6ade32b2cae3" }
-nmt-rs = { version = "0.2.5", features = ["serde", "borsh"] }
+nmt-rs = { version = "0.2.7", features = ["serde", "borsh"] }
 # External dependencies
 nomt-core = { version = "1.0.5", default-features = false, features = ["borsh", "serde"] }
 nomt = { version = "1.0.5", default-features = false, features = ["borsh", "serde"] }
@@ -259,6 +263,7 @@ jsonschema = "0.46.4"
 once_cell = "1.19"
 openapiv3 = "2.0.0"
 proc-macro2 = { version = "1.0" }
+prometheus = { version = "0.14", default-features = false }
 proptest = { version = "1.5", default-features = false, features = ["std", "alloc"] }
 proptest-derive = "0.5.0"
 quote = "1.0"
@@ -274,7 +279,7 @@ serde = { version = "1.0.208", default-features = false, features = [
 serde_arrays = "0.1"
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 serde_yaml = { version = "0.9", default-features = false }
-serde_with = { version = "3.19", features = ["schemars_1", "base64"] }
+serde_with = { version = "3.21", features = ["schemars_1", "base64"] }
 # Pinned version because zkvm-guests rely on patches. Upgrade `examples/demo-rollup/provers/* to use same patch as this one.
 sha2 = { version = "=0.10.9", default-features = false }
 sha3 = { version = "0.10.8", default-features = false }

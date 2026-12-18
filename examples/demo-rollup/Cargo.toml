@@ -22,6 +22,7 @@ sov-rollup-interface = { workspace = true, features = ["native"] }
 sov-shutdown = { workspace = true }
 sov-rollup-full-node-interface = { workspace = true }
 sov-stf-runner = { workspace = true }
+sov-metrics = { workspace = true, features = ["native"] }
 
 # Sovereign crates
 sov-accounts = { workspace = true, features = ["native"] }
@@ -63,7 +64,7 @@ sov-celestia-fibre-adapter = { path = "../../crates/adapters/celestia-fibre", fe
 borsh = { workspace = true, features = ["bytes", "derive"] }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["http1", "tokio"] }
 serde = { workspace = true, default-features = false, features = [
     "alloc",
     "derive",
@@ -78,6 +79,7 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
     "macros",
+    "net",
     "tracing",
 ] }
 tracing = { workspace = true }
@@ -108,6 +110,7 @@ sov-accounts = { workspace = true, features = ["native"] }
 sov-api-spec = { workspace = true }
 sov-evm = { workspace = true, features = ["native"] }
 sov-hyperlane-integration = { workspace = true, features = ["evm"] }
+sov-chain-config-patcher = { path = "../../crates/utils/sov-chain-config-patcher" }
 sov-modules-macros = { workspace = true }
 sov-test-utils = { workspace = true }
 sov-evm-test-utils = { workspace = true }

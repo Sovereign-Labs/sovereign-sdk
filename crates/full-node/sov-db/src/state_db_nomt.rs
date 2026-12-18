@@ -18,6 +18,8 @@ const BOTH: &str = "user_and_kernel_state";
 pub struct NomtStateDb<H> {
     pub(crate) user: Nomt<BinaryHasher<H>>,
     pub(crate) kernel: Nomt<BinaryHasher<H>>,
+    /// Mirrors [`RollupDbConfig::nomt_metrics_enabled`], which NOMT does not expose.
+    metrics_enabled: bool,
 }
 
 impl<H: digest::Digest<OutputSize = digest::typenum::U32> + Send + Sync> NomtStateDb<H> {
@@ -25,15 +27,26 @@ impl<H: digest::Digest<OutputSize = digest::typenum::U32> + Send + Sync> NomtSta
     pub fn new(config: RollupDbConfig) -> anyhow::Result<Self> {
         tracing::debug!(options = ?config, "Opening NOMT");
 
-        let kernel = Nomt::<BinaryHasher<H>>::open(config.get_kernel_options())?;
-        let user = Nomt::<BinaryHasher<H>>::open(config.get_user_options())?;
+        // The kernel and user databases are independent, so open them concurrently.
+        let (kernel, user) = std::thread::scope(|s| {
+            let kernel = s.spawn(|| {
+                crate::timed_open(KERNEL, || {
+                    Nomt::<BinaryHasher<H>>::open(config.get_kernel_options())
+                })
+            });
+            let user = crate::timed_open(USER, || {
+                Nomt::<BinaryHasher<H>>::open(config.get_user_options())
+            });
+            (crate::join_scoped(kernel), user)
+        });
+        let (kernel, user) = (kernel?, user?);
 
         let kernel_buckets =
             check_nomt_hashtable_buckets(KERNEL, &kernel, config.kernel_hashtable_buckets())?;
         let user_buckets =
             check_nomt_hashtable_buckets(USER, &user, config.user_hashtable_buckets())?;
 
-        if kernel_buckets.needs_growth() || user_buckets.needs_growth() {
+        let (kernel, user) = if kernel_buckets.needs_growth() || user_buckets.needs_growth() {
             drop(kernel);
             drop(user);
 
@@ -54,11 +67,16 @@ impl<H: digest::Digest<OutputSize = digest::typenum::U32> + Send + Sync> NomtSta
                 config.user_hashtable_buckets(),
                 config.get_user_options(),
             )?;
+            (kernel, user)
+        } else {
+            (kernel, user)
+        };
 
-            return Ok(Self { user, kernel });
-        }
-
-        Ok(Self { user, kernel })
+        Ok(Self {
+            user,
+            kernel,
+            metrics_enabled: config.nomt_metrics_enabled,
+        })
     }
 
     /// Commit [`StateOverlay`] to disk.
@@ -132,8 +150,8 @@ impl<H: digest::Digest<OutputSize = digest::typenum::U32> + Send + Sync> NomtSta
     }
 
     pub(crate) fn send_metrics(&self) {
-        let user_metrics = NomtDbMetric::new(USER, &self.user);
-        let kernel_metrics = NomtDbMetric::new(KERNEL, &self.kernel);
+        let user_metrics = NomtDbMetric::new(USER, &self.user, self.metrics_enabled);
+        let kernel_metrics = NomtDbMetric::new(KERNEL, &self.kernel, self.metrics_enabled);
         sov_metrics::track_metrics(|tracker| {
             tracker.submit(user_metrics);
             tracker.submit(kernel_metrics);
@@ -521,6 +539,34 @@ mod tests {
             roots_before_growth.kernel
         );
         assert_value(&state_db, 7);
+    }
+
+    #[test]
+    fn db_metric_reports_occupancy_without_page_stats_when_nomt_metrics_disabled() {
+        use sov_metrics::{prometheus, Metric};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_buckets(temp_dir.path().to_path_buf(), 4096);
+        config.nomt_metrics_enabled = false;
+        let state_db = NomtStateDb::<H>::new(config).unwrap();
+
+        let metric = NomtDbMetric::new(USER, &state_db.user, state_db.metrics_enabled);
+        let mut buffer = Vec::new();
+        metric.serialize_for_telegraf(&mut buffer).unwrap();
+
+        assert_eq!(
+            String::from_utf8(buffer).unwrap(),
+            "sov_nomt_db_stats,db=user_state ht_capacity=4096,ht_occupied=0",
+            "Hashtable occupancy must still be reported when NOMT metrics are disabled"
+        );
+
+        metric.track_in_prometheus();
+        let output = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        assert!(output.contains(r#"sov_nomt_db_stats_ht_occupied{db="user_state"} 0"#));
+        assert!(!output.contains(r#"sov_nomt_db_stats_page_requests_total{db="user_state"}"#));
+        assert!(!output.contains(r#"sov_nomt_db_stats_page_cache_misses_total{db="user_state"}"#));
     }
 
     #[test]

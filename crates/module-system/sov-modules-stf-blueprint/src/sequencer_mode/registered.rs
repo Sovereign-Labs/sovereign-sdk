@@ -57,13 +57,11 @@ where
     let visible_slot_number =
         sov_modules_api::VersionReader::current_visible_slot_number(&pre_exec_working_set);
 
+    // Name the call before starting the clock, so `execution_time` covers execution only.
     #[cfg(feature = "native")]
-    let (start, discriminant) = {
-        (
-            std::time::Instant::now(),
-            call_message_repr::<R>(&validated_output.2),
-        )
-    };
+    let discriminant = call_message_repr::<R>(&validated_output.2);
+    #[cfg(feature = "native")]
+    let start = std::time::Instant::now();
 
     let result = process_tx_and_reward_prover_inner(
         runtime,
@@ -86,7 +84,6 @@ where
         start.elapsed(),
         execution_context,
         visible_slot_number,
-        sequencer_da_address,
         discriminant,
         &result.2,
         metrics,
@@ -101,7 +98,6 @@ fn track_transaction_metrics<S: Spec>(
     execution_time: std::time::Duration,
     execution_context: ExecutionContext,
     visible_slot_number: sov_rollup_interface::common::VisibleSlotNumber,
-    sequencer_address: &<S::Da as DaSpec>::Address,
     message_discriminant: String,
     basic_gas_meter: &BasicGasMeter<S>,
     mut processing_metrics: AuthAndProcessMetrics,
@@ -136,7 +132,6 @@ fn track_transaction_metrics<S: Spec>(
             tx_effect,
             execution_context: execution_context.str(),
             visible_slot_number: visible_slot_number.get(),
-            sequencer_address: sequencer_address.to_string(),
             call_message: message_discriminant,
             gas_used: gas_used.as_ref().to_vec(),
         };
@@ -455,25 +450,7 @@ where
 
     let mut clean_scratchpad = checkpoint.to_tx_scratchpad();
 
-    // Optimistically execute each transaction in the batch.
-    // We need...
-    // - A pool of threads that can "run ahead" of the main thread
-    // - To periodically update the checkpoint that the worker threads are using
-    // - For each worker...
-    //   - Grab the next tx from the queue
-    //   - Update state from the broadcast channel
-    //   - Run the tx
-    //   - Send the result back to the main thread.
-    //
-    // For the main thread:
-    //   - For each tx...
-    //     - Check if optimistic results are available
-    //     - If so, do a consistency check (each read needs to match the latest value)
-    //        - If the check passes, apply the tx to the state
-    //        - If the check fails, discard the result and execute the tx on the main thread
-    for (idx, (raw_tx, mut injected_control_flow)) in batch_with_id.enumerate() {
-        injected_control_flow.try_warm_up_cache(&mut clean_scratchpad);
-
+    for (idx, (raw_tx, injected_control_flow)) in batch_with_id.enumerate() {
         // Authorize and process the transaction, handling sequencer rewards/penalties internally.
         // The caller is responsible for maintaining the global gas limit.
         let AuthAndProcessOutput {
