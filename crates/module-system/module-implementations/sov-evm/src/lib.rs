@@ -12,11 +12,14 @@ mod genesis;
 mod hooks;
 #[cfg(feature = "native")]
 mod metrics;
+pub mod precompiles;
 mod sov_evm;
 mod sov_fee_and_gas_utils;
 mod state_access;
 use sov_rollup_interface::da::Time;
 use sov_state::{Kernel, User};
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 
 pub use call::*;
@@ -94,7 +97,7 @@ const BLOB_GAS_PRICE: u128 = 0;
 
 /// The sov-evm module provides compatibility with the EVM.
 #[derive(Clone, ModuleInfo)]
-pub struct Evm<S: Spec> {
+pub struct Evm<S: Spec, P: precompiles::EvmPrecompileSet<S> = precompiles::NoCustomPrecompiles<S>> {
     /// The ID of the evm module.
     #[id]
     pub(crate) id: ModuleId,
@@ -188,7 +191,7 @@ pub struct Evm<S: Spec> {
     pub(crate) chain_state_module: sov_chain_state::ChainState<S>,
 
     #[phantom]
-    phantom: core::marker::PhantomData<S>,
+    phantom: PhantomData<(S, P)>,
 
     /// When true, the max fee check in the authenticator is disabled.
     /// This is set to true when an EvmRuntimeConfigUpdate with all fields None is received.
@@ -198,6 +201,28 @@ pub struct Evm<S: Spec> {
     /// Used only by the RPC: actual gas-token fee paid per tx index.
     #[state]
     pub receipt_fees: AccessoryStateMap<u64, Amount, BcsCodec>,
+
+    /// Custom precompile addresses enabled for EVM execution.
+    #[state]
+    pub(crate) enabled_custom_precompiles: StateValue<BTreeSet<Address>, BcsCodec>,
+}
+
+/// Implemented by runtimes that include the EVM module, exposing its custom precompile set.
+///
+/// Node components outside the runtime (e.g. `sov-ethereum`'s RPC handlers) use this to
+/// simulate EVM execution with the same custom precompile set as the runtime.
+pub trait HasEvm<S: Spec> {
+    /// The custom precompile set of the runtime's EVM module, i.e. `P` in its `Evm<S, P>` field.
+    type EvmPrecompiles: precompiles::EvmPrecompileSet<S>;
+
+    /// Returns the runtime's EVM module field.
+    ///
+    /// This method is not called by the SDK. It exists so that implementing it (by returning
+    /// the runtime's EVM module field) fails to compile unless [`Self::EvmPrecompiles`] matches
+    /// the precompile set the runtime actually executes with. A mismatch would otherwise compile
+    /// silently and make RPC simulations (e.g. `eth_estimateGas`) run without the runtime's
+    /// custom precompiles.
+    fn evm(&self) -> &Evm<S, Self::EvmPrecompiles>;
 }
 
 /// The top-level error type for all EVM module operations.
@@ -223,9 +248,10 @@ impl From<anyhow::Error> for Error {
     }
 }
 
-impl<S: Spec> Module for Evm<S>
+impl<S: Spec, P> Module for Evm<S, P>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: precompiles::EvmPrecompileSet<S>,
 {
     type Spec = S;
 
@@ -257,11 +283,17 @@ where
             CallMessage::UpdateRuntimeConfig(update) => {
                 Ok(self.update_runtime_config(update, context, state)?)
             }
+            CallMessage::UpdateEnabledCustomPrecompiles(update) => {
+                Ok(self.update_enabled_custom_precompiles(update, context, state)?)
+            }
         }
     }
 }
 
-impl<S: Spec> Evm<S> {
+impl<S: Spec, P> Evm<S, P>
+where
+    P: precompiles::EvmPrecompileSet<S>,
+{
     pub(crate) fn base_fee<Reader, E>(&self, state: &mut Reader) -> Result<u64, E>
     where
         Reader: VersionReader + StateReader<User, Error = E> + StateReader<Kernel, Error = E>,
@@ -282,6 +314,37 @@ impl<S: Spec> Evm<S> {
     {
         let admin = self.admin.get(state)?;
         Ok(admin.expect("Admin must be set at genesis and cannot be removed"))
+    }
+
+    pub(crate) fn precompile_provider<'a, Reader, E>(
+        &self,
+        context: Option<&'a Context<S>>,
+        state: &mut Reader,
+    ) -> Result<precompiles::SovPrecompileProvider<'a, S, P>, E>
+    where
+        Reader: StateReader<User, Error = E>,
+    {
+        // Keep this read unconditional so changing the compiled precompile set does not change gas.
+        // Its cost depends only on the enabled set stored in state.
+        let enabled_custom_precompiles = self.enabled_custom_precompile_addresses(state)?;
+        Ok(precompiles::SovPrecompileProvider::new(
+            P::default(),
+            context,
+            enabled_custom_precompiles,
+        ))
+    }
+
+    pub(crate) fn enabled_custom_precompile_addresses<Reader, E>(
+        &self,
+        state: &mut Reader,
+    ) -> Result<BTreeSet<Address>, E>
+    where
+        Reader: StateReader<User, Error = E>,
+    {
+        Ok(self
+            .enabled_custom_precompiles
+            .get(state)?
+            .unwrap_or_default())
     }
 }
 

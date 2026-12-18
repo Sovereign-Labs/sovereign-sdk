@@ -4,10 +4,10 @@ use crate::preferred::replica::event_receiver::EventReceiver;
 use crate::preferred::replica::event_receiver::EventReceiverStartNotifier;
 use async_trait::async_trait;
 use sov_full_node_configs::sequencer::PostgresConfig;
-use sov_rollup_interface::node::future_or_shutdown;
-use sov_rollup_interface::node::FutureOrShutdownOutput;
+use sov_shutdown::BackgroundHandle;
+use sov_shutdown::FutureOrShutdownOutput;
+use sov_shutdown::PrimaryShutdownController;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio::time::Duration;
 
 // Process events in pages to avoid excessive memory consumption
@@ -27,26 +27,26 @@ pub(crate) trait ReplicaEventHandler: Send + Sync + 'static {
 }
 
 pub(crate) struct ReplicaTaskHandles {
-    pub(crate) data_fetcher_handle: JoinHandle<()>,
-    pub(crate) sync_task_handle: JoinHandle<()>,
+    pub(crate) data_fetcher_handle: BackgroundHandle<()>,
+    pub(crate) sync_task_handle: BackgroundHandle<()>,
 }
 
 pub(crate) struct ReplicaSyncTask {
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
     page_size: usize,
     start_replica_task_receiver: watch::Receiver<()>,
 }
 
 impl ReplicaSyncTask {
     pub(crate) async fn new(
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
         seq_role: SequencerRole,
     ) -> anyhow::Result<(Self, EventReceiverStartNotifier)> {
-        Self::new_with_page_size(shutdown_sender, PAGE_SIZE, seq_role).await
+        Self::new_with_page_size(primary_shutdown, PAGE_SIZE, seq_role).await
     }
 
     pub(crate) async fn new_with_page_size(
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
         page_size: usize,
         seq_role: SequencerRole,
     ) -> anyhow::Result<(Self, EventReceiverStartNotifier)> {
@@ -54,7 +54,7 @@ impl ReplicaSyncTask {
             EventReceiverStartNotifier::new(seq_role);
         Ok((
             Self {
-                shutdown_sender,
+                primary_shutdown,
                 page_size,
                 start_replica_task_receiver,
             },
@@ -69,17 +69,17 @@ impl ReplicaSyncTask {
     ) -> ReplicaTaskHandles {
         let (event_receiver, db_data_receiver) = EventReceiver::new(
             postgres_config.postgres_connection_string.clone(),
-            self.shutdown_sender.clone(),
+            self.primary_shutdown.clone(),
             self.page_size,
             self.start_replica_task_receiver.clone(),
         )
         .await;
 
         let data_fetcher_handle = event_receiver.spawn_db_data_fetcher().await;
-        let shutdown_receiver = self.shutdown_sender.subscribe();
+        let primary_shutdown = self.primary_shutdown.clone();
 
-        let sync_task_handle = tokio::spawn(async move {
-            Self::run_handler(handler, db_data_receiver, shutdown_receiver).await;
+        let sync_task_handle = BackgroundHandle::spawn("replica-sync", async move {
+            Self::run_handler(handler, db_data_receiver, primary_shutdown).await;
         });
 
         ReplicaTaskHandles {
@@ -91,16 +91,16 @@ impl ReplicaSyncTask {
     async fn run_handler<R: ReplicaEventHandler>(
         handler: R,
         mut db_data_receiver: tokio::sync::mpsc::Receiver<DbData>,
-        shutdown_receiver: watch::Receiver<()>,
+        primary_shutdown: PrimaryShutdownController,
     ) {
         'outer: loop {
-            let fut = future_or_shutdown(db_data_receiver.recv(), &shutdown_receiver);
+            let fut = primary_shutdown.future_or_shutdown(db_data_receiver.recv());
             let FutureOrShutdownOutput::Output(Some(mut data)) = fut.await else {
                 break 'outer;
             };
 
             'inner: loop {
-                if shutdown_receiver.has_changed().unwrap_or(true) {
+                if primary_shutdown.is_triggered() {
                     break 'outer;
                 }
 
@@ -113,8 +113,7 @@ impl ReplicaSyncTask {
                     Err(DBDataRejected::ExecutorAhead(executor_seq_nr)) => {
                         // The executor is ahead of the db. Drain the queue and wait until we catch up.
                         loop {
-                            let fut =
-                                future_or_shutdown(db_data_receiver.recv(), &shutdown_receiver);
+                            let fut = primary_shutdown.future_or_shutdown(db_data_receiver.recv());
 
                             let FutureOrShutdownOutput::Output(Some(new_data)) = fut.await else {
                                 break 'outer;
@@ -157,8 +156,7 @@ impl ReplicaSyncTask {
                         // stop height, this will need to be taken into account for replicas.
                         tracing::info!("Replica reached stop height, stopping event processing. Draining db events until node shutdown.");
                         loop {
-                            let fut =
-                                future_or_shutdown(db_data_receiver.recv(), &shutdown_receiver);
+                            let fut = primary_shutdown.future_or_shutdown(db_data_receiver.recv());
                             match fut.await {
                                 FutureOrShutdownOutput::Shutdown
                                 | FutureOrShutdownOutput::Output(None) => {
@@ -195,6 +193,7 @@ mod tests {
     use sov_modules_api::VisibleSlotNumber;
     use sov_test_utils::postgres::config_from_postgres_container;
     use sov_test_utils::postgres::{create_postgres_container, CreatePostgresError};
+    use sqlx::postgres::PgPoolOptions;
     use std::net::Ipv4Addr;
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
@@ -270,7 +269,7 @@ mod tests {
         BatchEnd(u64),
     }
 
-    async fn execute(mut db: PostgresBackend, data: Vec<TestCase>) {
+    async fn execute(db: &mut PostgresBackend, data: Vec<TestCase>) {
         let mut index = 0;
         for db_data in data {
             match db_data {
@@ -305,6 +304,21 @@ mod tests {
                     db.end_rollup_block(stored_batch).await.unwrap();
                 }
             };
+        }
+    }
+
+    async fn burn_event_ids(connection_string: &str, count: usize) {
+        let pool = PgPoolOptions::new()
+            .connect(connection_string)
+            .await
+            .unwrap();
+
+        for _ in 0..count {
+            let _: i64 =
+                sqlx::query_scalar("SELECT nextval(pg_get_serial_sequence('events', 'event_id'))")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
         }
     }
 
@@ -379,6 +393,71 @@ mod tests {
         run(test_data, expected, 6).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_notifications_with_event_id_gap_larger_than_page_size() {
+        let postgres = create_postgres_container().await;
+        let postgres = match postgres {
+            Ok(pg) => pg,
+            Err(CreatePostgresError::DockerNotSupported) => return,
+            Err(CreatePostgresError::DockerError(e)) => {
+                panic!("Failed to create Postgres container: {e}");
+            }
+        };
+
+        let postgres_config = config_from_postgres_container(
+            &postgres,
+            "Replica".into(),
+            ConfiguredNodeRole::Replica,
+        )
+        .await
+        .unwrap();
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let mut db = PostgresBackend::connect(&postgres_config, addr)
+            .await
+            .unwrap();
+
+        let _ = db
+            .heartbeat(Some(postgres_config.leader_election))
+            .await
+            .unwrap();
+
+        let primary_shutdown = PrimaryShutdownController::new();
+        let (mut sync_task, start_replica_task_notifier) =
+            ReplicaSyncTask::new_with_page_size(primary_shutdown, 2, SequencerRole::PgSyncReplica)
+                .await
+                .unwrap();
+
+        start_replica_task_notifier.notify();
+
+        let (test_handler, mut recv) = TestHandler::new(0);
+        sync_task.start(test_handler, &postgres_config).await;
+
+        // Wait for sync_task.start to spawn the sync task
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let first_batch = vec![TestCase::CompleteBatch(1, 1)];
+        let first_expected = to_db_data(&first_batch);
+        execute(&mut db, first_batch).await;
+
+        for data in first_expected {
+            let recv_data = recv.recv().await.unwrap();
+            assert_eq!(recv_data, data, "Expected: {data:?}, got: {recv_data:?}");
+        }
+
+        // Burn enough ids to create an empty numeric range larger than the receiver page size.
+        burn_event_ids(&postgres_config.postgres_connection_string, 5).await;
+
+        let second_batch = vec![TestCase::CompleteBatch(2, 1)];
+        let second_expected = to_db_data(&second_batch);
+        execute(&mut db, second_batch).await;
+
+        for data in second_expected {
+            let recv_data = recv.recv().await.unwrap();
+            assert_eq!(recv_data, data, "Expected: {data:?}, got: {recv_data:?}");
+        }
+    }
+
     async fn run(test_cases: Vec<TestCase>, expected: Vec<DbData>, exec_seq_nr: u64) {
         let postgres = create_postgres_container().await;
         let postgres = match postgres {
@@ -407,9 +486,9 @@ mod tests {
             .await
             .unwrap();
 
-        let (shutdown_snd, _shutdown_rcv) = watch::channel(());
+        let primary_shutdown = PrimaryShutdownController::new();
         let (mut sync_task, start_replica_task_notifier) =
-            ReplicaSyncTask::new_with_page_size(shutdown_snd, 8, SequencerRole::PgSyncReplica)
+            ReplicaSyncTask::new_with_page_size(primary_shutdown, 8, SequencerRole::PgSyncReplica)
                 .await
                 .unwrap();
 
@@ -421,7 +500,8 @@ mod tests {
         // Wait for sync_task.start to spawn the sync task
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        execute(db, test_cases).await;
+        let mut db = db;
+        execute(&mut db, test_cases).await;
 
         for data in expected {
             let recv_data = recv.recv().await.unwrap();
@@ -462,7 +542,7 @@ mod tests {
     }
 
     async fn check_sync_task(test_cases: Vec<DbData>, expected: Vec<DbData>, exec_seq_nr: u64) {
-        let (_shutdown_snd, shutdown_rcv) = watch::channel(());
+        let primary_shutdown = PrimaryShutdownController::new();
         let (db_data_sender, db_data_receiver) = tokio::sync::mpsc::channel(100);
 
         for db_data in test_cases.clone() {
@@ -471,7 +551,7 @@ mod tests {
 
         let (test_handler, mut recv) = TestHandler::new(exec_seq_nr);
         tokio::task::spawn(async move {
-            ReplicaSyncTask::run_handler(test_handler, db_data_receiver, shutdown_rcv).await;
+            ReplicaSyncTask::run_handler(test_handler, db_data_receiver, primary_shutdown).await;
         });
 
         for exp in expected.into_iter() {
@@ -488,7 +568,7 @@ mod tests {
         let test_case = to_db_data(&test_case);
         let expected = test_case.clone();
 
-        let (_shutdown_snd, shutdown_rcv) = watch::channel(());
+        let primary_shutdown = PrimaryShutdownController::new();
         let (db_data_sender, db_data_receiver) = tokio::sync::mpsc::channel(100);
 
         for db_data in test_case.clone() {
@@ -499,7 +579,7 @@ mod tests {
         let test_handler_clone = test_handler.clone();
 
         tokio::task::spawn(async move {
-            ReplicaSyncTask::run_handler(test_handler, db_data_receiver, shutdown_rcv).await;
+            ReplicaSyncTask::run_handler(test_handler, db_data_receiver, primary_shutdown).await;
         });
 
         for exp in expected {

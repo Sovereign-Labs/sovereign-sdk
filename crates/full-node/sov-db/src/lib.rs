@@ -2,17 +2,16 @@
 //!
 //! - Types and traits for storing and retrieving ledger data can be found in the [`ledger_db`] module
 //! - DB "Table" definitions can be found in the [`schema`] module
-//! - Types and traits for storing state data can be found in the [`state_db`] module
 //! - The default db configuration is generated in the [`rocks_db_config`] module
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub use flat_db::DbCache;
-use rockbound::rocksdb::ColumnFamilyDescriptor;
+use rockbound::rocksdb::{self, ColumnFamilyDescriptor};
 use rockbound::{SchemaKey, SchemaValue};
 
 pub(crate) mod flat_db;
-/// Simpler version of `StateDb`, that stores key-values with versions for historical queries.
+/// Stores key-values with versions for historical state queries.
 pub mod historical_state;
 /// Implements a wrapper around RocksDB meant for storing rollup history ("the ledger").
 /// This wrapper implements helper traits for writing blocks to the ledger, and for
@@ -22,13 +21,10 @@ pub mod ledger_db;
 pub mod rocks_db_config;
 /// Defines the tables used by the Sovereign SDK.
 pub mod schema;
-/// Implements a wrapper around [RocksDB](https://rocksdb.org/) meant for storing rollup state.
-/// This is primarily used as the backing store for the [JMT(JellyfishMerkleTree)](https://docs.rs/jmt/latest/jmt/).
-pub mod state_db;
 
 /// Implements a wrapper around RocksDB meant for storing state only accessible
 /// outside of the zkVM execution environment, as this data is not included in
-/// the JMT and does not contribute to proofs of execution.
+/// the provable state root and does not contribute to proofs of execution.
 pub mod accessory_db;
 
 /// Define namespaces at the database level
@@ -74,7 +70,24 @@ impl DbOptions {
         db_path: impl AsRef<std::path::Path>,
     ) -> anyhow::Result<rockbound::DB> {
         let config = rocks_db_config::gen_rocksdb_options(&Default::default(), false);
-        rockbound::DB::open(db_path.as_ref(), self.name, self.columns, &config)
+        self.setup_db_with_options_and_cfs(db_path, &config, |_, _| {})
+    }
+
+    /// Setup [`rockbound::DB`] at an explicit path with caller-provided DB options and
+    /// per-column-family customization.
+    pub(crate) fn setup_db_with_options_and_cfs(
+        self,
+        db_path: impl AsRef<std::path::Path>,
+        db_options: &rocksdb::Options,
+        customize_cf: impl FnMut(&str, &mut rockbound::CfDescriptorBuilder),
+    ) -> anyhow::Result<rockbound::DB> {
+        rockbound::DB::open_with_default_cfs(
+            db_path.as_ref(),
+            self.name,
+            self.columns,
+            db_options,
+            customize_cf,
+        )
     }
 
     /// Setup [`rockbound::DB`] with default options
@@ -85,6 +98,18 @@ impl DbOptions {
         let db_path = path.as_ref().join(self.path_suffix);
         self.default_setup_db(db_path)
     }
+
+    /// Setup [`rockbound::DB`] with caller-provided DB options and per-column-family
+    /// customization under the DB's subdirectory.
+    pub(crate) fn setup_db_as_subdir_with_options_and_cfs(
+        self,
+        path: impl AsRef<std::path::Path>,
+        db_options: &rocksdb::Options,
+        customize_cf: impl FnMut(&str, &mut rockbound::CfDescriptorBuilder),
+    ) -> anyhow::Result<rockbound::DB> {
+        let db_path = path.as_ref().join(self.path_suffix);
+        self.setup_db_with_options_and_cfs(db_path, db_options, customize_cf)
+    }
 }
 
 impl DbOptions<ColumnFamilyDescriptor> {
@@ -94,9 +119,50 @@ impl DbOptions<ColumnFamilyDescriptor> {
         path: impl AsRef<std::path::Path>,
     ) -> anyhow::Result<rockbound::DB> {
         let config = rocks_db_config::gen_rocksdb_options(&Default::default(), false);
-        let db_path = path.as_ref().join(self.path_suffix);
-        rockbound::DB::open_with_cfds(&config, db_path, self.name, self.columns)
+        self.setup_db_in_path_with_column_descriptors_with_options(path, &config)
     }
+
+    /// Setup [`rockbound::DB`] with caller-provided DB options and explicit column family
+    /// descriptors.
+    pub(crate) fn setup_db_in_path_with_column_descriptors_with_options(
+        self,
+        path: impl AsRef<std::path::Path>,
+        db_options: &rocksdb::Options,
+    ) -> anyhow::Result<rockbound::DB> {
+        let db_path = path.as_ref().join(self.path_suffix);
+        rockbound::DB::open_with_cfds(db_options, db_path, self.name, self.columns)
+    }
+}
+
+/// Runs `open` and logs how long it took, so that node startup time can be attributed
+/// to individual databases.
+pub(crate) fn timed_open<T>(
+    db: &'static str,
+    open: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let start = std::time::Instant::now();
+    let result = open();
+    let elapsed = start.elapsed();
+    match &result {
+        Ok(_) => tracing::info!(db, ?elapsed, "Finished opening database"),
+        // `{:#}` prints the whole `anyhow` context chain, not just the outermost message.
+        Err(error) => {
+            tracing::error!(
+                db,
+                ?elapsed,
+                error = format!("{error:#}"),
+                "Failed to open database"
+            );
+        }
+    }
+    result
+}
+
+/// Joins a scoped thread and re-raises its panic, if any, on the current thread.
+pub(crate) fn join_scoped<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 pub(crate) fn ensure_version_is_correct(

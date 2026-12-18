@@ -7,10 +7,10 @@ use sov_modules_api::capabilities::RollupHeight;
 use sov_modules_api::{CryptoSpec, Runtime};
 use sov_modules_api::{Spec, Storage};
 use sov_rollup_interface::common::SlotNumber;
+use sov_shutdown::BackgroundHandle;
 use sov_state::sequencer_state::{RawStateChanges, SequencerStateChanges};
 use sov_state::{NativeStorage, ProvableNamespace, SlotKey, SlotValue, StateAccesses, StateRoot};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tracing::{debug, error, info, span, trace, Level};
 use uuid::Uuid;
 
@@ -192,7 +192,7 @@ async fn compute_state_root<S: Spec, Rt: Runtime<S>>(
                 }
 
                 storage
-                    .compute_state_update(state_accesses, &Default::default(), prev_root, None)
+                    .compute_state_update(state_accesses, &Default::default(), prev_root)
                     .expect("Failed to compute state update").0
             })
     });
@@ -204,7 +204,7 @@ impl<S: Spec> StateRootTask<S> {
     pub(super) fn create<Rt: Runtime<S>>(
         mut block_executors_shutdown_receiver: mpsc::Receiver<()>,
         check_state_roots: bool,
-    ) -> (JoinHandle<()>, StateRootTask<S>) {
+    ) -> (BackgroundHandle<()>, StateRootTask<S>) {
         let span = span!(Level::DEBUG, "state_root_compute_background_task");
         let _enter = span.enter();
         info!("Starting sequencer state root computation background task");
@@ -213,7 +213,7 @@ impl<S: Spec> StateRootTask<S> {
         let mut cached_results: BTreeMap<StateRootCacheKey, StateRootCacheEntry<S>> =
             BTreeMap::new();
         let mut cached_results_size = 0;
-        let handle = tokio::spawn(async move {
+        let handle = BackgroundHandle::spawn("state-root-compute", async move {
             loop {
                 let request = tokio::select! {
                     biased;
@@ -359,36 +359,13 @@ mod tests {
     use sov_rollup_interface::storage::HierarchicalStorageManager;
     use sov_state::SlotKey;
     use sov_state::StateUpdate;
-    use sov_test_utils::storage::{
-        ForklessStorageManager, SimpleJmtStorageManager, SimpleStorageManager,
-    };
-    use sov_test_utils::{
-        generate_optimistic_runtime, TestHasher, TestJmtSpec, TestSpec, TestStorageSpec,
-    };
-    use tokio::task::JoinHandle;
+    use sov_test_utils::storage::{ForklessStorageManager, SimpleStorageManager};
+    use sov_test_utils::{generate_optimistic_runtime, TestHasher, TestSpec, TestStorageSpec};
     use uuid::Uuid;
 
     generate_optimistic_runtime!(TestRuntime <=);
 
     use super::*;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_jmt_new_rollup_height_state_root_on_stale_storage() {
-        let storage_manager = SimpleJmtStorageManager::<TestStorageSpec>::new();
-        new_rollup_height_state_root_on_stale_storage::<TestJmtSpec, _, TestRuntime<TestJmtSpec>>(
-            storage_manager,
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_jmt_known_rollup_height_state_root_on_stale_storage() {
-        let storage_manager = SimpleJmtStorageManager::<TestStorageSpec>::new();
-        known_rollup_height_state_root_on_stale_storage::<TestJmtSpec, _, TestRuntime<TestJmtSpec>>(
-            storage_manager,
-        )
-        .await;
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_nomt_new_rollup_height_state_root_on_stale_storage() {
@@ -427,7 +404,7 @@ mod tests {
     ) -> Arc<RawStateChanges> {
         let mut rt = Rt::default();
         let mut kernel = rt.kernel();
-        let mut checkpoint = StateCheckpoint::new(storage.clone(), &kernel, None);
+        let mut checkpoint = StateCheckpoint::new(storage.clone(), &kernel);
         let mut state_with_partially_stale_heights =
             KernelStateAccessor::from_checkpoint(&kernel, &mut checkpoint);
         let height = header.height;
@@ -507,7 +484,7 @@ mod tests {
     {
         let mut rt = Rt::default();
         let mut kernel = rt.kernel();
-        let mut checkpoint = StateCheckpoint::new(storage.clone(), &kernel, None);
+        let mut checkpoint = StateCheckpoint::new(storage.clone(), &kernel);
         let mut state_with_partially_stale_heights =
             KernelStateAccessor::from_checkpoint(&kernel, &mut checkpoint);
         let height = header.height;
@@ -531,7 +508,7 @@ mod tests {
     }
 
     fn start_background_task<S: Spec, Rt: Runtime<S>>(
-    ) -> (StateRootTask<S>, JoinHandle<()>, mpsc::Sender<()>) {
+    ) -> (StateRootTask<S>, BackgroundHandle<()>, mpsc::Sender<()>) {
         let (shutdown_sender, shutdown_receiver) = mpsc::channel(1);
 
         let (handle, task) = StateRootTask::<S>::create::<Rt>(shutdown_receiver, true);
@@ -626,7 +603,7 @@ mod tests {
         let writes_on_the_node = writes_only_kernel::<S, Rt>(&node_storage);
         let prev_root = <S::Storage as Storage>::PRE_GENESIS_ROOT;
         let (node_new_root, changes) = node_storage
-            .compute_state_update(writes_on_the_node, &Default::default(), prev_root, None)
+            .compute_state_update(writes_on_the_node, &Default::default(), prev_root)
             .unwrap();
         storage_manager.commit_state_update(node_storage, changes, node_new_root);
     }
@@ -655,7 +632,6 @@ mod tests {
                 writes_on_the_node.to_state_accesses_for_sequencer_state_root_computation(),
                 &Default::default(),
                 prev_root,
-                None,
             )
             .unwrap();
 
@@ -794,7 +770,7 @@ mod tests {
         let writes_on_the_node = writes_only_kernel::<S, Rt>(&node_storage);
         let mut prev_root = <S::Storage as Storage>::PRE_GENESIS_ROOT;
         let (node_new_root, changes) = node_storage
-            .compute_state_update(writes_on_the_node, &Default::default(), prev_root, None)
+            .compute_state_update(writes_on_the_node, &Default::default(), prev_root)
             .unwrap();
         prev_root = node_new_root;
         let to_commit = node_storage.materialize_changes(changes);
@@ -832,7 +808,6 @@ mod tests {
                     raw_state_changes.to_state_accesses_for_sequencer_state_root_computation(),
                     &Default::default(),
                     prev_root,
-                    None,
                 )
                 .unwrap();
             changes.add_accessory_items(
@@ -856,7 +831,7 @@ mod tests {
                 sequencer_storages: Vec::new(),
                 uncommitted_changes: uncommitted_changes.clone(),
                 rollup_height: RollupHeight::new(((idx + 1) / 2) as u64),
-                slot_number: SlotNumber::new_dangerous(idx as u64),
+                slot_number: SlotNumber::new(idx as u64),
             });
         }
 
@@ -953,7 +928,6 @@ mod tests {
                 writes_on_the_node.to_state_accesses_for_sequencer_state_root_computation(),
                 &Default::default(),
                 prev_root,
-                None,
             )
             .unwrap();
 

@@ -149,6 +149,45 @@ where
 /// slightly more restrictive traits defined in the module system.
 impl<C: CryptoHelper> CryptoSpecExt for C {}
 
+/// Sequencer-provided data plus native-only execution scratchpad.
+#[derive(Clone, Debug)]
+pub struct SequencingContext {
+    /// Timestamp attached by the preferred sequencer.
+    timestamp: Option<crate::HDTimestamp>,
+    /// Serialized format-specific data payload.
+    data: Option<Bytes>,
+    #[cfg(feature = "native")]
+    scratchpad: SequencingScratchpad,
+}
+
+impl SequencingContext {
+    /// Creates a new sequencing context, decoding the raw sequencing data attached to the
+    /// transaction. Undecodable sequencing data is treated as absent; this keeps execution
+    /// deterministic across all node types for garbage submitted by a malicious sequencer.
+    #[must_use]
+    pub(crate) fn new(raw_data: Option<Bytes>) -> Self {
+        let decoded = raw_data.and_then(|bytes| match crate::SequencingData::decode(&bytes) {
+            Ok(decoded) => Some(decoded),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to decode sequencing data; treating it as absent");
+                None
+            }
+        });
+        let (timestamp, data) = decoded
+            .map(|decoded| (decoded.timestamp, decoded.data))
+            .unwrap_or_default();
+        Self {
+            timestamp,
+            data,
+            #[cfg(feature = "native")]
+            scratchpad: SequencingScratchpad::default(),
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+pub use native_sequencing::{SequencingScratchpad, SequencingScratchpadContents};
+
 /// The context in which a transaction executes
 
 #[derive(Clone, Debug)]
@@ -162,7 +201,7 @@ pub struct Context<S: Spec> {
     /// The DA layer address of the sequencer who included the transaction.
     sequencer_da_address: <S::Da as DaSpec>::Address,
     /// Sequencing data provided by the sequencer
-    sequencing_data: Option<Bytes>,
+    sequencing: SequencingContext,
     /// The rollup address that pays the gas fees for the transaction.
     gas_refund_recipient: S::Address,
     /// The execution context of the transaction.
@@ -187,9 +226,50 @@ impl<S: Spec> Context<S> {
         &self.sequencer_da_address
     }
 
-    /// Returns the sequencing data
-    pub fn sequencing_data(&self) -> &Option<Bytes> {
-        &self.sequencing_data
+    /// Returns `true` if the transaction carries sequencing data, i.e. a timestamp or a data
+    /// payload.
+    ///
+    /// Only preferred-sequencer transactions carry sequencing data; data attached by any other
+    /// sequencer is discarded at context construction. There is deliberately no accessor for
+    /// the raw sequencing data: in-execution reads of the data payload must go through the
+    /// access-recording [`Self::sequencing_data_view`], since unrecorded reads are invisible
+    /// to sequencing data pruning and would make the published transaction replay differently
+    /// on other nodes.
+    pub fn has_sequencing_data(&self) -> bool {
+        self.sequencing.timestamp.is_some() || self.sequencing.data.is_some()
+    }
+
+    /// Returns the timestamp the sequencer attached to the transaction, if any.
+    pub fn sequencing_timestamp(&self) -> Option<crate::HDTimestamp> {
+        self.sequencing.timestamp
+    }
+
+    /// Returns a typed view over the format-specific sequencing data.
+    ///
+    /// `F` must be the runtime's configured
+    /// [`HasSequencingData::SequencingData`](crate::capabilities::HasSequencingData::SequencingData)
+    /// format. Recorded accesses are decoded with that format when the sequencer prunes the
+    /// published transaction, so reads through a view with any other format break pruning: the
+    /// sequencer then publishes the full unpruned payload (and logs a warning) on every
+    /// transaction whose scratchpad contains a foreign key.
+    pub fn sequencing_data_view<F>(&self) -> crate::capabilities::SequencingDataView<'_, F>
+    where
+        F: crate::capabilities::SequencingDataFormat,
+    {
+        let data = self.sequencing.data.as_ref();
+
+        #[cfg(feature = "native")]
+        {
+            crate::capabilities::SequencingDataView::with_scratchpad(
+                data,
+                self.sequencing.scratchpad(),
+            )
+        }
+
+        #[cfg(not(feature = "native"))]
+        {
+            crate::capabilities::SequencingDataView::new(data)
+        }
     }
 
     /// Returns the rollup address which will receive any gas refund from the transaction.
@@ -250,13 +330,24 @@ impl<S: Spec> Context<S> {
         execution_context: ExecutionContext,
         sequencer_type: SequencerType,
     ) -> Self {
+        // Sequencing data is only trusted from the preferred sequencer; discard it for every
+        // other sequencer type so that neither pre-dispatch hooks nor in-transaction reads
+        // (e.g. precompiles) can observe untrusted sequencing data. This is deterministic
+        // across all node types: `sequencer_type` is derived from the on-chain sequencer
+        // registry, so replaying nodes classify each batch identically to the sequencer that
+        // published it.
+        let sequencing_data = match sequencer_type {
+            SequencerType::Preferred => sequencing_data,
+            SequencerType::NonPreferred => None,
+        };
+
         Self {
             sender_credentials,
             sender,
             sequencer,
             sequencer_da_address,
             gas_refund_recipient: payer,
-            sequencing_data,
+            sequencing: SequencingContext::new(sequencing_data),
             execution_context,
             sequencer_type,
         }
@@ -265,6 +356,62 @@ impl<S: Spec> Context<S> {
     /// Returns the sender's credentials.
     pub fn get_sender_credential<T: core::any::Any>(&self) -> Option<&T> {
         self.sender_credentials.get::<T>()
+    }
+}
+
+#[cfg(feature = "native")]
+mod native_sequencing {
+    use std::sync::{Arc, Mutex};
+
+    /// Native-only scratchpad contents for sequencing data access tracking.
+    pub type SequencingScratchpadContents = std::collections::BTreeSet<Vec<u8>>;
+
+    /// Native-only scratchpad for recording sequencing data keys accessed during execution.
+    #[derive(Clone, Debug, Default)]
+    pub struct SequencingScratchpad {
+        inner: Arc<Mutex<SequencingScratchpadContents>>,
+    }
+
+    impl SequencingScratchpad {
+        /// Records a serialized sequencing data key.
+        pub(crate) fn insert(&self, value: Vec<u8>) {
+            let mut guard = self
+                .inner
+                .lock()
+                .expect("sequencing scratchpad mutex was poisoned");
+            guard.insert(value);
+        }
+
+        /// Takes the scratchpad contents, leaving it empty.
+        pub(crate) fn take(&self) -> SequencingScratchpadContents {
+            let mut guard = self
+                .inner
+                .lock()
+                .expect("sequencing scratchpad mutex was poisoned");
+            std::mem::take(&mut *guard)
+        }
+    }
+
+    impl super::SequencingContext {
+        /// Returns the native sequencing scratchpad.
+        pub(crate) fn scratchpad(&self) -> super::SequencingScratchpad {
+            self.scratchpad.clone()
+        }
+    }
+
+    impl<S: super::Spec> super::Context<S> {
+        /// Takes the native sequencing scratchpad contents, i.e. the record of sequencing data
+        /// keys accessed so far during this transaction's execution.
+        ///
+        /// This is an SDK-internal API: the STF blueprint calls it exactly once, after the
+        /// transaction has executed, to drive sequencing data pruning. Calling it from anywhere
+        /// else erases the access record mid-execution, which causes the sequencer to prune
+        /// data its own execution actually read and to diverge from nodes replaying the
+        /// published transaction.
+        #[doc(hidden)]
+        pub fn take_sequencing_scratchpad(&self) -> super::SequencingScratchpadContents {
+            self.sequencing.scratchpad().take()
+        }
     }
 }
 

@@ -1,6 +1,262 @@
+# 2026-12-16
+- #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
+    - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
+    - Each zkVM guest crate (rollup-starter: all four under `crates/provers/`, including the mock guests): `cargo update --manifest-path <guest>/Cargo.toml -p nmt-rs -p jsonrpsee -p jsonrpsee-types`
+    - `cargo update` rejects a `-p` package that isn't in that lockfile; drop it from the list.
+
+# 2026-12-11
+- #3223 Metrics: `Metric` gains `track_in_prometheus`, which does nothing by default and is called on every submit in addition to the Telegraf pipeline, so both backends can run side by side. `sov-metrics` re-exports the `prometheus` crate for implementations. Hyperlane reports rate limiter capacity per route and direction in Prometheus and per destination in Telegraf. The snapshot markers of `sov-blob-sender` only delimit snapshots in InfluxDB. Labels carry bounded values only: addresses, blob and node ids, hashes and call metadata stay in InfluxDB. The SDK itself does not serve the Prometheus registry. demo-rollup: the new optional `--prometheus-exporter-bind <ADDR>` argument serves the registry at `http://<ADDR>/metrics`.
+
+# 2026-11-26
+- #3197 **Breaking Change** Added `storage.nomt_metrics_enabled` (default `true`) to control NOMT page-cache and fetch-time metrics. Add `nomt_metrics_enabled: true` to `RollupDbConfig` literals.
+
+# 2026-11-17
+- #3149 Metrics: `sov_rollup_transaction_execution_us` no longer carries the `sequencer` tag (the DA address of the batch's sequencer). Formatting it cost an address encoding and allocation per tx, and no dashboard used it. **Breaking**: the `sequencer_address` field of `sov_metrics::TransactionProcessingMetrics` is removed.
+- #3148 **Breaking Change** Preferred sequencer: removed the cache warm-up workers and the `sequencer.preferred.num_cache_warmup_workers` config value. The workers re-executed every transaction but delivered results to the main executor in time for ~0.04% of transactions; ingest throughput rises ~4% without them. `num_cache_warmup_workers` is still accepted but ignored (an info message is logged at startup when it is set); delete it from your rollup config, as it will stop being accepted in a future release (#3228). The `sov_sequencer_cache_warmup_metrics` metric is gone. Not state- or chain-hash-breaking.
+    - **Breaking Change** API: removed `ExecutionContext::SequencerWarmUp` (and `ExecutionContext::SEQUENCER_WARM_UP`), `InjectedControlFlow::try_warm_up_cache`, `TxChangeSet::reads`, `TxScratchpad::apply_change_set`, `StateCheckpoint::{first_reads, add_read_if_not_present}`, `ProvableStorageCache::add_read_if_not_present_in_cache` (`sov-state`), `sov_full_node_configs::default_num_cache_warmup_workers`, and `sov_test_utils::TEST_NUM_CACHE_WARMUP_WORKERS`. `TxScratchpad::tx_changes` no longer takes an `ExecutionContext`. Custom `InjectedControlFlow` impls must delete their `try_warm_up_cache` method.
+# 2026-11-12
+- #3131 Preferred sequencer replica: Postgres notifications are now used only as wake-up signals. The replica fetches every event row from its last position in pages, instead of one query per notification targeting that notification's event id, so it no longer falls behind the leader (and the leader's pruning) under load. Notifications for already fetched rows are skipped without a query.
+- #3054 Patchable chain identity: the chain ID, chain name, and chain-hash override schedule are embedded in every binary that reads them (native and zkVM guest) as a dedicated section. A rollup binary's chain identity can be changed by patching its artifacts rather than rebuilding, to avoid requiring recompilation when using the same code for e.g. testnet and mainnet. 
+  * **Breaking Change** `Runtime::CHAIN_HASH: [u8; 32]` is replaced by `fn chain_hash() -> [u8; 32]`. Implement it with the memoizing SDK helper and the generated template:
+```rust
+static RUNTIME_CHAIN_HASH: LazyChainHash = LazyChainHash::new(&__generated::CHAIN_HASH_TEMPLATE_BORSH);
+
+impl<S> sov_modules_stf_blueprint::Runtime<S> for YourRuntime<S> {
+    /* ... */
+    fn chain_hash() -> [u8; 32] {
+        RUNTIME_CHAIN_HASH.get()
+    }
+}
+
+```
+Update call sites from `Rt::CHAIN_HASH` to `Rt::chain_hash()`. Remove any `__generated::CHAIN_HASH` re-exports and use `Runtime::chain_hash()`.
+  * `/rollup/schema`: `StandardSchemaEndpoint::new` now always serves the binary's embedded chain data, so a runtime that passes it the build-time `__generated::SCHEMA_JSON` schema needs no further change. Custom `SchemaEndpoint` implementations, and any other code handing a build-time schema to wallets, must rebind it with `schema.with_chain_data(sov_modules_api::chain_data())` so the schema matches the patched chain hash.
+  * `config_value!("CHAIN_ID")` / `config_value!("CHAIN_NAME")` reads still compile but return the build-time values; migrate them to the new `sov_modules_api::CHAIN_ID` / `CHAIN_NAME` accessors (`*CHAIN_ID`, `CHAIN_NAME.as_str()`) so patched values are observed.
+  * **Breaking Change** `config_value!("CHAIN_HASH_OVERRIDES")` is now a compile error; use `sov_modules_api::chain_hash_overrides()`, which returns the embedded (patchable) schedule.
+  * **Breaking Change** `CHAIN_HASH_OVERRIDES` entries in `constants.toml` reject unknown fields and reversed ranges (`start_height > end_height`).
+  * Optional patching flow on Linux: the `sov-chain-config-patcher` library copies the binaries, rewrites the embedded record from a `constants.toml` (only `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` are read), optionally patches and recommits SP1 guest ELFs (risc0 is currently not supported), and writes a bundle plus manifest. Add a bin target to your rollup by copying `examples/demo-rollup/sov-chain-config-patcher-cli`, or drive the library directly. Currently supports Linux ELF patching only.
+
+# 2026-11-02
+- #3106 Dependencies: Updated `quinn-proto` to 0.11.15 (GHSA-4w2j-m93h-cj5j), `rustls` to 0.23.45 (GHSA-2mjx-qc3c-rqvc), `serde_with` to 3.21.0 (GHSA-7gcf-g7xr-8hxj; the workspace now requires `serde_with = "3.21"`) and `pyo3` to 0.29 (`py_sovereign_web3` only). To apply the same updates to a rollup (e.g. rollup-starter), run these commands in the workspace root and again in each zkVM guest crate with `--manifest-path <guest>/Cargo.toml`, skipping any package that isn't in that lockfile:
+    - `cargo update -p quinn-proto --precise 0.11.15`
+    - `cargo update -p rustls --precise 0.23.45` (if cargo reports multiple `rustls` versions, use `-p rustls@<current 0.23.x version>`)
+    - `cargo update -p serde_with --precise 3.21.0` (3.23+ pulls in `syn` 3, `darling` 0.24 and `base64` 0.23 as duplicate majors)
+# 2026-10-21
+- #3080 DB: Added optional `storage.live_db_path` and `storage.user_nomt_db_path` config values, which set exact directories for the live state DB and the user NOMT DB (alongside the existing `storage.ledger_db_path`). When unset, databases stay under `storage.path` as before. Relative paths are resolved from the process working directory.
+    - **Breaking Change** Migrations: `migrate_to_v1` and `mockda-to-celestia-migrate` accept `--live-db-path`, `--ledger-db-path` and `--user-nomt-db-path` overrides. `--db-path` now refuses to run if the rollup config sets a per-DB path that isn't overridden too, because that DB would otherwise be migrated at its original location. `sov_migrations::MigrationArgs::db_path` is replaced by `db_paths: DbPathOverrides`, and `load_storage_config` takes `&DbPathOverrides`.
+# 2026-10-20
+- #3077 Make benchmark inputs reproducible and report median-block TPS and a receipt digest.
+# 2026-10-23
+- #PR_NUMBER **Breaking Change** EVM RPC: `eth_estimateGas` now executes the runtime's custom EVM precompiles. Previously its revert pre-check and its fallback estimator (used for requests without `from`, or with state/block overrides) simulated without them, so calls into custom precompiles could fail or be mis-estimated. `sov_ethereum::get_ethereum_rpc` now requires the runtime to implement the new `sov_evm::HasEvm<S>` trait: set `type EvmPrecompiles` to the precompile set `P` of the runtime's `Evm<S, P>` module, and return that module field from `evm()` (which makes the compiler check that the two match). Not state- or chain-hash-breaking.
+
+# 2026-10-13
+- #3075 Added a new config value: `runner.http_config.max_rpc_response_body_size`. This overrides the maximum response size for JSON-RPC requests (primarily used for the Ethereum RPC interface). When unset, keeps the old default of 10 MiB.
+# 2026-10-06
+- Replies that read the rollup's latest state now carry `x-sov-last-event-number` and `x-sov-event-epoch` headers, naming the last rollup event the returned state reflects, and every event served by the sequencer gains a matching `epoch` field (events from the node's ledger API carry none, which counts as the all-zero epoch). A client can take a state snapshot and then apply exactly the events numbered above it from `/sequencer/events/ws`, resynchronising whenever the epoch changes. See the `EventEpoch` docs in `sov-modules-api` and the `sov-rest-utils` crate docs for the rules.
+    - Breaking: `ConcurrentStateCheckpoint::apply_tx_changes` takes an additional `Option<u64>` argument, and `RuntimeEventResponse` gains an `epoch: Option<EventEpoch>` field (serialized only when present). New public API: `sov_modules_api::{EventEpoch, EventFrontier}`, `sov_rest_utils::record_last_event_number`, `ApiStateAccessor::event_frontier`, `ConcurrentStateCheckpoint::with_event_frontier`, `NodeClient::http_get_with_header`.
+
+# 2026-09-28
+- #3061 **Breaking Change (chain hash)** Universal wallet: tuple structs (e.g. newtypes) now record their type name in the schema, via a new `type_name: Option<String>` field on `Tuple` types (`None` for plain tuples and enum variant contents). A tuple struct can opt out of name recording with the new `#[sov_wallet(anonymize_tuple)]` attribute. The borsh encoding of schemas changes, and with it every chain hash; schema JSONs from older SDKs still parse. Display output, JSON-to-borsh parsing and EIP-712 encodings are unaffected (except for the changed chain hash). The `sov-universal-wallet`, `sov-universal-wallet-macros` and `sov-universal-wallet-macro-helpers` crates are bumped to 0.5.0.
+
+# 2026-09-04
+- #3063 Authentication: The standard authenticator accepts certain V0 transactions in the pre-fork format, authenticating them with the pre-fork rules (`CHAIN_ID` check, signature tried against every chain hash valid at the execution height). This lets clients lag behind the hard fork upgrade. Accepted transactions must be V0, in the standard authenticator only, and not using account abstraction/mapping.
+    - Add `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT` to `constants.toml`. Legacy V0 transactions are rejected at or above this rollup execution height.
+
+# 2026-08-17
+## #2892 Multisig and accounts hard fork - major breaking change
+This commit constitutes a hard fork of the SDK. Rollups existing before this commit will need to coordinate an upgrade to a new binary.
+
+The hard fork introduces:
+* A redesign of `sov-accounts` for improved account abstraction and authorization management. Rather than mapping signing data to accounts one-to-many, instead signing credentials can have explicit authorization set or revoked for any account (many-to-many), and transactions can explicitly specify a target account to execute as. A credential's default address can also now have authorization explicitly revoked.
+* An improved transaction format which reduces malleability of multisig transactions, resulting in more predictable UX and eliminating some safety footguns.
+* A fix for a hash malleability issue with Generation uniqueness used in combination with V1 (multisig) transactions.
+* A limit on generation and window-based uniqueness nonce growth, rejecting values larger than 2x the last used generation/nonce as a sanity check against user error (as these mechanisms are ratcheting, and unlimited increases made it trivial to accidentally burn an account).
+* On-chain tracking of a state version across hard forks, together with a library for the offline state migrations between versions.
+* A refactor of custom sequencing data support, which among other things makes correct implementation of custom EVM precompiles much simpler for developers.
+
+The transaction wire format, the signing payloads, and the chain hash all change. Signatures produced before the fork are no longer valid (in-flight multisigs must be re-signed after the upgrade). Upgrading requires adapting rollup and client code to the breaking changes below, an operational upgrade with a state migration, and upgraded client SDKs to sign transactions in the new format: the TypeScript `@sovereign-sdk/*` packages (see the `@sovereign-sdk/multisig` README and the package changesets for migration notes) and the Python bindings.
+
+### Operating across a hard fork
+Major hard forks of Sovereign SDK require operating separate rollup binaries pre- and post-fork. The rollup blueprint accepts `stop_at_rollup_height` and `start_at_rollup_height` parameters, conventionally exposed through the CLI as `--stop-at-rollup-height` and `--start-at-rollup-height`; to upgrade, a fork height (in the future) must be selected, and the old rollup binary restarted with the upgrade height passed in. State migrations must then be run at this point to prepare for the new version. The new rollup binary can then be started from the corresponding start block. To automate this, we provide the [`sov-rollup-manager`](https://github.com/Sovereign-Labs/sov-rollup-manager) utility which wraps the running rollup process, and takes a list of paths to binaries and the configured start-stop heights as configuration.
+
+The upgrade height becomes a property of consensus, and both binaries are subsequently required to resync the rollup from genesis.
+
+Concretely, for this fork (state version 0 -> 1):
+* #2856 #2864 #2938: Chain state now records a `state_version`, which must match the `STATE_VERSION` constant compiled into the binary — on mismatch the rollup refuses to start. Pre-fork state is implicitly version `0`; post-fork binaries must set `STATE_VERSION = 1` in constants.toml. On fresh chains, the chain-state genesis config now requires a `state_version` field (set it to the binary's version); on existing chains, migrations bump the stored version.
+* #2864 #2965: The migration for this fork is `sov_migrations::v1` in the new `sov-migrations` crate. It is a library — each rollup wraps it in a small binary; see demo-rollup's `migrate_to_v1` (`--rollup-config-path`, `--db-path`, `--dry-run`) for the reference implementation. It drains the legacy credential-to-address map into the new `account_owners` authorization map and bumps the stored state version. NOMT storage only. It is idempotent: re-running it against an already-migrated database is a safe no-op.
+* **If the rollup has ever accepted V1 (multisig) transactions**, the stored generation of every account that submitted one must additionally be incremented by `PAST_TRANSACTION_GENERATIONS` (5000 by default) to invalidate pre-fork transaction hashes (see the Generation malleability fix below). This step is not included in `sov_migrations::v1` and must be scripted by the operator. No action is needed if there are no such accounts.
+* constants.toml delta: `STATE_VERSION` is added; `INITIAL_GAS_LIMIT`/`UPDATED_GAS_LIMIT`/`CHANGE_GAS_LIMIT_AFTER_HEIGHT` are replaced by a single `BLOCK_GAS_LIMIT`; `EVM_RECEIPT_ACTUAL_FEE_HEIGHT` is removed; the per-type borsh gas constants (`{DEFAULT,TX,PROOF,STRING}_*_BORSH_DESERIALIZATION`) are replaced by `BORSH_PER_BYTE_READ` and `BORSH_PER_READ_BIAS` (`BIAS_BORSH_DESERIALIZATION` remains).
+
+### Accounts and authorization
+- #2770 #2771 **Breaking change (code, wire, consensus)**: Credential authorization is now stored as an explicit (address, credential) map, and V0/V1 transactions gain a signed optional `address_override` field selecting the account to execute as. `None` resolves to the credential's default address, which is admitted unless explicitly revoked; `Some(addr)` requires an explicit authorization for that (address, credential) pair, otherwise the transaction is skipped pre-execution (the user is not charged). Context resolution no longer writes state: `InsertCredentialId` records an explicit authorization for the sender's address but no longer re-routes the credential's default address — acting as another account is done per-transaction via `address_override`. Removed native APIs: `Accounts::resolve_sender_address{,_read_only}` and `get_account`; use the new `is_explicitly_authorized` / `is_default_address_authorized` / `is_authorized_for` capabilities. Genesis `accounts` entries now create explicit authorizations, and genesis rejects addresses that correspond to a real keypair where this is checkable (only synthetic addresses may be pre-registered).
+- #2773 #2850 **Breaking change (code, wire, consensus)**: `sov_accounts::CallMessage` is now generic in `S: Spec` and gains four variants: `AddCredentialToAddress`, `RemoveCredentialFromAddress`, and `RotateCredentialOnAddress` (all three require `context.sender() == address`; rotate is a remove+add collapsed into one call for key rotation; there is no orphan guard on remove), plus `CreateSyntheticAddress { salt }`, which registers an address with no canonical-signer derivation (suitable for e.g. DAO/treasury accounts). The synthetic address is derived from `(domain || visible_slot_hash || sender || sender_credential || salt)` and the caller's credential is authorized for it; re-issuing the same `(caller, salt)` in the same visible slot is an idempotent no-op. Note this is *bind-then-use*, not *counterfactual*: because the visible slot hash is part of the preimage, the address cannot be predicted and prefunded ahead of the creating transaction (unlike CREATE2 / ERC-4337). The module now emits `CredentialAdded` / `CredentialRemoved` / `CredentialRotated` / `SyntheticAddressCreated` events (`sov_accounts::Module::Event` changes from `()` to `Event<S>`).
+- #2853 Accounts REST: `GET /modules/accounts/authorizations/{address}/{credential_id}` gains `admit_as_override` and `admit_as_default` fields, mirroring the two on-chain admit paths above. The pre-existing `authorized` field is deprecated — its canonical-fallback semantic can disagree with the chain for VM credentials (notably EVM); read `admit_as_default` instead. Additive.
+- #3043 Sequencer APIs: recent (cached) transactions in the REST API and the websocket transaction subscription now include the submitting `credential_id`. Additive; transactions already evicted from the sequencer cache into the ledger do not carry the field.
+
+### Transaction format and signing
+- #2688 **Breaking change (code, wire, consensus)**: The transaction format is versioned and changed to fix Credential ID malleability that allowed the same signed bytes to be replayed for different credentials — across V0 and V1 (multisig) transactions, and with different V1 multisig parameters — a footgun that could cause security issues if accounts were not separated properly. Multisig transactions now explicitly include the multisig parameters in the signed bytes; with the malleability eliminated, signing key reuse across different multisigs is no longer a concern.
+- #2876 **Breaking change (code, client code)**: The transaction signing preimage types have been renamed to `TransactionSigningPayload{,V0,V1}` and now include the chain hash directly. `UnsignedTransaction` is now the user-created payload containing only the runtime call, uniqueness data, transaction details, and optional address override. For creating a multisig, use `UnsignedTransaction::to_multisig_tx()`.
+- #3035 **Breaking change (wire, client code)**: `TxDetails` replaces `chain_id` with `chain_hash_fragment`, a `u64` fragment of the target chain hash. This allows nodes to deterministically select the chain hash a transaction was signed over when multiple chain-hash overrides are active, instead of verifying by trial and error. V1 signing flows now also verify that all signatures are collected over the same chain hash.
+- #2751 **Breaking change (consensus)**: The `Generation` uniqueness (replay protection) mechanism now uses non-malleable transaction hashes, fixing a hash malleability vulnerability with V1 transactions (see the operator migration step above for rollups with prior V1 traffic).
+- #3032 **Breaking change (consensus)**: Generation and windowed-nonce uniqueness values that jump too far ahead of the last observed value are rejected: generations above `max(2 * last, last + PAST_TRANSACTION_GENERATIONS + 1)` and window nonces above `max(2 * highest_seen, PAST_TRANSACTIONS_WINDOW)`. This protects against user error irreversibly ratcheting an account's generation or nonce window to an unusable value (or even u64::MAX).
+- #2813 **Breaking change (wire, client code)**: The Solana-offchain authenticator's V0 JSON payload now includes an explicit `"version": 0` field, aligning V0 with V1 and with the standard authenticator's version discriminator.
+
+### Gas and EVM
+- #2890 #2899 **Breaking change (code, consensus)**: Borsh deserialization is now metered by work done, via `MeteredReader` + `MeteredBorshDeserialize` (blanket-impl'd for `T: BorshDeserialize`), replacing the previous flat per-type charges (see the constants.toml delta above); a redundant extra gas charge is also removed.
+- #2904 **Breaking change (code)**, EVM rollups only: receipt `effectiveGasPrice` and projected `gasUsed` are now unconditionally derived from the actual metered fee. The `EVM_RECEIPT_ACTUAL_FEE_HEIGHT` activation constant is removed; the new behavior is mandatory.
+- #2934 **Breaking change (code)**: The block gas limit is now a single `BLOCK_GAS_LIMIT` constant for all heights, removing the `CHANGE_GAS_LIMIT_AFTER_HEIGHT` fork mechanism, the `sequencer.height_for_gas_limit_computation` config field, and the `ChainStateCapability::block_gas_limit` / `ChainState::block_gas_limit{,_at}` methods (use `<S as GasSpec>::block_gas_limit()` instead; test override env var `SOV_TEST_CONST_OVERRIDE_INITIAL_GAS_LIMIT` -> `SOV_TEST_CONST_OVERRIDE_BLOCK_GAS_LIMIT`). The per-block sequencer safeguards remain unconditionally enabled.
+- #3037 **Breaking change (consensus)**, EVM rollups only: the enabled-custom-precompiles configuration is now unconditionally read from state during EVM execution, so gas depends only on the stored enabled set and never on the precompiles compiled into the binary. Custom precompiles can therefore be added or removed in a binary upgrade without forking execution, at the cost of one metered state read per EVM transaction.
+
+### Other breaking changes
+- #2948 Hyperlane: `IGPMetadata` deserialization now validates the `variant` field (must be `1`) and decodes the gas limit as a full 256-bit value with an overflow check; buffers may omit the trailing refund-address/custom-metadata bytes. Fixes audit finding SOV-2; `msg.value` and `refundAddress` remain intentionally ignored.
+- #2741 #2908 *Minor breaking change (code)*: `UnsignedTransaction`'s redundant owned `call()` getter is removed (use `runtime_call()`), and the `resolve_context` authorization-capability signature is tightened to reflect that context resolution is now read-only.
+- #3034 **Breaking change (code)**: Refactors Runtime traits to make custom sequencing data support more ergonomic: `HasSequencingData` is now independent of `HasCapabilities`, sequencing data is only populated for preferred-sequencer batches (no per-usage gating needed), and access is key-based with SDK-side access recording — custom data types only implement `get()` and `prune_to_used_keys()`. This considerably simplifies correct implementation of custom EVM precompiles that consume sequencing data. As a side-effect, rollups that don't use sequencing data must now define
+```
+impl<S: Spec> HasSequencingData<S> for Runtime<S>
+where
+    S::Address: FromVmAddress<EthereumAddress> + FromVmAddress<Base58Address> + HyperlaneAddress,
+{
+    type SequencingData = ();
+}
+```
+since a fully default blanket implementation is not possible with the new traits.
+
+# 2026-07-21
+- #3042 The `sequencer/unstable/events` REST endpoint changes behaviour when a negative event range is supplied (i.e. `end` < `start`): this previously silently returned an empty response, now it returns an explicit error since this can never be a valid range.
+
+# 2026-06-25
+- #3018 demo-rollup: split the example into two DA-layer Cargo features — `mock_da` (default; mock + SP1 zkVMs) and `celestia_da` (Risc0) — to cut compile time. The DA layer is selected at compile time while the zkVM stays a runtime `--zk-vm` choice within `mock_da`, so a build only compiles the selected DA's zkVM guests: a default `mock_da` build no longer pulls the Celestia/Risc0 adapters, and a `celestia_da` build skips the SP1 guests. When both DA features are enabled (`--all-features`), mock DA is selected by default. Also drops the unused SP1 Celestia guest build. Example crate only (`publish = false`) — no SDK API, state, or protocol change.
+# 2026-06-30
+- #3023 Celestia adapter: adds secondary (fallback) RPC endpoint support, so the node can fail over when its primary Celestia RPC node is unreachable and automatically switch back to the primary once it recovers. New config values (all under the `[da]` table, all optional and backward-compatible):
+  * `rpc_fallback_endpoints` — ordered list of secondary RPC endpoints, backed by the new public `RpcEndpointConfig { url: String, token: Option<String> }` (re-exported from the crate root). `url` is required (e.g. `ws://fallback1:26658`); `token` is an optional per-endpoint JWT auth token, redacted in `Debug` output. The primary stays `rpc_url`; entries are tried in order when the primary fails. Default: empty (no failover).
+  * `rpc_health_check_interval_secs` — how often (seconds) the background task probes the primary to decide whether to switch back. Only used when `rpc_fallback_endpoints` is non-empty. Default: the celestia-client built-in value (3s).
+  * `rpc_max_head_age_secs` — maximum age (seconds) of the primary's head for it to be considered healthy enough to switch back to. Only used when `rpc_fallback_endpoints` is non-empty. Default: the celestia-client built-in value (30s).
+  * Environment-variable fallback: when `rpc_fallback_endpoints` is omitted from the config, a single secondary endpoint is read from `SOV_CELESTIA_RPC_SECONDARY_URL` / `SOV_CELESTIA_RPC_SECONDARY_AUTH_TOKEN`; likewise `grpc_fallback_endpoints` now reads `SOV_CELESTIA_GRPC_SECONDARY_URL` / `SOV_CELESTIA_GRPC_SECONDARY_AUTH_TOKEN`. The URL is taken from the environment because managed providers often treat the endpoint URL itself as a secret. An explicit config list always overrides the env value, and a blank/whitespace-only env URL yields no fallback.
+  * Not state- or API-breaking: with no config entries and no env vars set, behavior is unchanged (no fallback endpoints).
+# 2026-06-27
+- #3024 Shutdown diagnostics: shutdown controllers now log the source location that triggered the shutdown. `PrimaryShutdownController`, `SecondaryShutdownController`, and `RunnerShutdownController` `shutdown()` are now `#[track_caller]` and emit a `"Shutdown triggered"` info log with the triggered `controller` name (`primary`/`secondary`/`runner`) and the caller's `file`/`line`/`column`. Adds a `shutdown_with_location` method for cases where the triggering call site was captured earlier (e.g. across an async boundary), used by the preferred sequencer's `exit_rollup`. Not state- or API-breaking.
+
+# 2026-06-26
+- #3020 Rollup shutdown: moves HTTP/RPC server task ownership into `StateTransitionRunner`, so runner-owned background tasks are stopped and joined as part of runner shutdown.
+  * **Breaking Change** `sov_modules_api::NodeEndpoints` no longer has a `background_handles` field. Endpoint constructors should return only `axum_router` and `jsonrpsee_module`; long-lived background tasks need to be owned by the rollup, runner, sequencer, or service lifecycle instead.
+
+# 2026-06-25
+- #3017 Shutdown utilities: extracts the shutdown controllers and graceful-shutdown helpers into a new published `sov-shutdown` crate.
+  * **Breaking Change** `PrimaryShutdownController`, `SecondaryShutdownController`, `FutureOrShutdownOutput`, `future_or_shutdown`, and the `consume_until_shutdown!` macro move from `sov_rollup_interface::node` to the `sov_shutdown` crate. Update imports from `sov_rollup_interface::node::…` (or `sov_rollup_interface::consume_until_shutdown!`) to `sov_shutdown::…`.
+
+# 2026-06-24
+- #2994 Celestia adapter: updates the approximate DA block time from 6s to 3s ahead of the upcoming Celestia upgrade (`get_approximate_block_time`). The preferred sequencer's PI controller derives its rates from this value, so it self-scales — the tx acceptance rate roughly doubles and batches close about twice as often. Re-derives the RPC timeout defaults to the new block time (`request_timeout_secs` 38→20, `api_request_timeout_secs` 8→5) and halves the block-time-coupled values in the Celestia example configs (`da_polling_interval_ms` 2000→1000, `batch_execution_time_limit_millis` 12000→6000, `blob_processing_timeout_secs` 600→300) to keep wall-clock behavior aligned. Not state- or API-breaking; nodes that set these values explicitly are unaffected.
+  * Block-count tolerances are intentionally left unchanged — in particular the consensus constant `DEFERRED_SLOTS_COUNT`. Because DA blocks now arrive twice as fast, the worst-case wall-clock tolerance to DA stalls / non-inclusion before the preferred sequencer recovers or shuts down is roughly halved (~5 min instead of ~10 min). Restoring the old wall-clock window would require raising `DEFERRED_SLOTS_COUNT`, a separate breaking change.
+- #3014 Celestia config: aligns the `compression` and `tx_priority` config enums to lowercase/snake_case so they match `verify_on_fetch_mode` (e.g. `compression = "lz4"`, `tx_priority = "high"`). Previously these required PascalCase (`"Lz4"`, `"High"`) and a natural lowercase value was rejected, crashing the node at startup. `tx_priority` keeps PascalCase aliases (`"Low"`/`"Medium"`/`"High"`) for back-compat; `compression` (unreleased) switches from `"Off"`/`"Lz4"` to `"off"`/`"lz4"` without an alias.
+  * **Breaking Change** `CelestiaConfig` and `GrpcEndpointConfig` now set `#[serde(deny_unknown_fields)]`: unknown or misspelled keys in the `[da]` config table fail at startup instead of being silently ignored. Existing field aliases (e.g. `celestia_rpc_address`) are unaffected.
+
+# 2026-04-20
+- #2764 Celestia adapter: re-adds block integrity verification on fetch. Replaces the previously-reverted boolean toggle (PR #2489 / reverted in PR #2520) with a
+  `verify_on_fetch_mode` enum accepting `"off"` (default), `"log_error"`, or `"return_error"`. `log_error` runs verification and logs via `tracing::error!` on failure while still returning the block, enabling staged rollouts without breaking the node.
+  The underlying verifier bug fix from PR #2525 is already in place.
+# 2026-06-18
+- #2985 blob-storage: Deserialize DA blobs lazily. Borsh reads through a reader that verifies (`advance`s) only the bytes it consumes, instead of verifying the whole blob via `full_data()`. A blob that fails to deserialize early now verifies only a few DA shares rather than all of them, lowering ZK proving cost. Slashing is unchanged: a truncation error counts as "malformed" only when the whole blob was verified; otherwise it signals a withholding prover and aborts. Pins `borsh` to `=1.6.1` (the path depends on borsh-internal error wording; test-guarded).
+  * Not state- or API-breaking — slashing decisions and processed data are identical. Affects ZK rollups only through a smaller proof footprint (fewer shares verified for early-failing blobs); prover and verifier must run the matching binary, as with any STF change.
+
+# 2026-06-12
+- #2974 Adds in-process aggregation of JSON-RPC call statistics, covering every call on both HTTP and WebSocket. New `monitoring.rpc_aggregation` config section (`flush_interval_secs`, `slow_call_threshold_ms`, `max_slow_call_points_per_window`; defaults apply when omitted). Two new measurements: `sov_rollup_rpc_aggregated` (one point per `(method, transport)` per flush window with call/error/batch/cancellation/notification counters and cumulative latency buckets) and `sov_rollup_rpc_slow_calls` (individual points for calls over the slow threshold, capped per window, with `status` and `cancelled` tags). Calls whose future is dropped mid-flight (client disconnect/timeout) are recorded as `cancelled`. Recording is lock-free on the hot path (bounded channel + atomics).
+  * **Breaking Change** `sov_stf_runner::rpc_module_to_router` now takes an `RpcAggregationConfig` parameter and additionally returns the `Arc<RpcStatsAggregator>`; callers must drive `RpcStatsAggregator::run_flush_loop` (the SDK's `start_http_server` does this and registers the task) for aggregated metrics to be emitted.
+  * **Breaking Change** `StateTransitionRunner::start_http_server` gains an `rpc_aggregation: RpcAggregationConfig` parameter, available from `rollup_config.monitoring.rpc_aggregation`.
+- #2973 Preferred sequencer: increases the default `leader_timeout_millis` (leader-election) from 500ms to 1000ms. A leader is now considered inactive only after 1s without a heartbeat, reducing spurious failovers at the cost of slightly slower dead-leader detection. Configurable via `[sequencer.preferred.postgres_config.leader_election]`; existing configs that set the value explicitly are unaffected.
+# 2026-06-23
+- #3010 REST API: Fix single-item lookups (`GET .../state/{map}/items/{key}`) for `StateMaps` with composite (multi-field struct) keys, which previously failed with HTTP 400 `missing field ...`. The handler now parses the key path segment via the key's `FromStr`/`Display` string form instead of serde deserialization. Simple keys are unaffected.
+  * To keep every composite key a single path segment, `sov-bank` `BalanceKey` and `sov-paymaster` `PolicyKey` now use a `:` separator (uniform with warp's `RouterKey`): balances are `<address>:<token_id>` and policies `<payer>:<payee>`, both previously `/`-separated. This changes the REST URL and pagination-cursor string form for those two maps.
+- #2989 Celestia adapter: the ZK verifier now rejects blobs whose witness-recorded total length does not match the `sequence_length` of the authenticated first share (`BlobDataError::MismatchedBlobLength`). Previously this prover-supplied value was never cross-checked, so a malicious prover could forge `total_len()` — which feeds gas accounting and size gates in the STF — while still producing a valid DA proof. Also introduces internal `compressed_*`/`rollup_*` accessors on `BlobWithSender` separating DA from rollup-visible byte accounting, in preparation for blob compression.
+- #2989 Celestia adapter: adds the compressed-blob envelope (v1) parser/classifier (new `envelope` module: magic detection, fixed 24-byte header parsing, codec and per-chunk decompression-cap checks) and a serde-skipped `OnceLock` envelope cache on `BlobWithSender` (ignored by `PartialEq`, reconstructed deterministically after deserialization).
+- #2989 **Breaking Change** Adds `BlobReaderTrait::rollup_decode_failed` (defaulted `false`) and restructures `sov-blob-storage`'s blob-acceptance gate to consult it: when an adapter's authenticated DA bytes are fully present but do not decode into the claimed rollup payload the sender is slashed, whereas a prover that exposes a valid prefix while withholding the tail fails closed. Identity adapters keep the default and are unaffected; only transforming adapters (Celestia compression) override it. Provers and full nodes must run the matching binary.
+- #2989 Celestia adapter: wires transparent, config-gated LZ4 compression for batch blobs (`compression`, default `Off`; `compression_chunk_size`, default 482, validated to `1..=16384` at startup). The per-chunk verifier caps live in the root `constants.toml` — `CELESTIA_MAX_ROLLUP_CHUNK_LEN` (16 KiB uncompressed, the decompression-bomb bound) and `CELESTIA_MAX_COMPRESSED_CHUNK_SIZE` (1394 B, ≤ three signed shares, bounding the shares proven per chunk in ZK) — so an operator can tune them without an SDK release; they are consensus-relevant and compiled into both native and guest binaries. Blobs are posted as a chunked, forward-only-decodable envelope so verifier work still scales with bytes consumed. The LZ4 chunks are linked-block — each is compressed against the rolling 64 KiB dictionary window of the preceding decoded output — so cross-chunk redundancy is exploited and the small-chunk ratio approaches whole-blob LZ4 (≈60% fewer on-DA bytes than independent per-chunk compression on real batches), at the cost of in-order rather than random-access chunk decoding. Legacy raw blobs are unchanged and proofs always post verbatim. Emission only — read/verify semantics never depend on it; adds compression-ratio metrics.
+
+# 2026-06-11
+- #2966 Genesis configs are now deserialized only when the rollup state is empty. Nodes restarting with populated state no longer read genesis files, so after a hard fork the on-disk genesis configs don't need to match the new binary's `GenesisConfig`; `operating_mode` and `genesis_da_height` are read from chain state instead. Fresh nodes (empty state) still require genesis files valid for the current binary.
+  * **Breaking Change** `FullNodeBlueprint::create_new_rollup_with_genesis_params` is renamed to `create_new_rollup_with_genesis_source` and takes a `GenesisSource` (wrap existing params in `GenesisSource::CustomParams(...)`). The genesis source is only consulted when state is empty. `GenesisSource` moved from `sov-test-utils` to `sov-modules-rollup-blueprint` (re-exported at the old path).
+  * **Breaking Change** New required method `genesis_da_height` on `sov_modules_api::capabilities::ChainState`; custom kernel implementations must add a one-line delegation to the chain-state module's getter.
+
+# 2026-06-10
+- #2960 Chain state: Adds a WebSocket subscription streaming the current rollup height. New endpoint `GET /modules/chain-state/rollup-height/ws` sends the current rollup height (`current_heights.0`) on connection, then every subsequent height in order as the rollup height advances (heights are never skipped or repeated).
+- #2960 **Breaking Change** Module REST API: `ApiState::build` now requires a node shutdown receiver (`watch::Receiver<()>`), exposed to handlers via the new `ApiState::shutdown_receiver()`. This gives module custom REST APIs (e.g. WebSocket subscriptions) a real graceful-shutdown signal instead of each handler faking one.
+- #2959 **Breaking Change** Ledger API: renames the `rollup_height` field to `slot_number` in the WebSocket slot-events subscription message (`SlotEvents`); the value was always a slot number, not a rollup height. Mirrors the #2886 `BatchResponse` rename.
+- #2963 **Breaking Change** `sov-rollup-interface`: removes the unchecked slot-number coercions `SlotNumber::new_dangerous` (use `SlotNumber::new`), `SlotNumber::as_visible`, `RollupHeight::to_slot_number`, and `IntoSlotNumber::to_visible_slot_number`. These were stateless `u64` reinterpretations with no validation; cross-type conversion between slot numbers, visible slot numbers, and rollup heights must go through the `KernelWithSlotMapping` kernel capability instead.
+
+# 2026-06-08
+- #2953 Preferred sequencer: replica nodes now deregister from the `nodes` table on graceful shutdown, so node discovery reroutes reads off a departing replica within milliseconds instead of waiting for staleness. Best-effort and bounded; leader removal is unchanged (still timeout-based).
+
+# 2026-06-02
+- #2886 Re-enables NOMT state-version pruning (disabled since the rockbound type-aware refactor). **Breaking config change**: the flat `storage.pruner_block_interval` / `pruner_versions_to_keep` / `pruner_max_batch_size` fields are replaced by a single `[storage.pruner]` enum with three modes — omit it or `pruner = "off"` to disable pruning (default), `[storage.pruner.periodic]` for the previous interval-driven background pruning, and `[storage.pruner.once_at_startup]` to prune once synchronously at node startup (optionally compacting to reclaim disk). Existing configs must migrate: the deprecated flat `pruner_*` keys, and `0` for the now-non-zero `versions_to_keep` / `max_batch_size`, are rejected at config-parse time instead of being silently ignored. Bumps `rockbound` to `0aa43d4`.
+
+# 2026-05-27
+- #2936 Request rate limiting uses milli-requests instead of always rounding down.
+  * Per-request budget (`milli_req_counter`) is now more fine-grained and will work even with single digit requests per second.
+# 2026-05-26
+- #2918 Adds support for CIDR based rate limiting in preferred sequencer. Existing configs are backwards compatible.
+  * **Breaking (behavior)**: corrects a unit bug in the preferred sequencer rate limiter where the per-request budget (`req_counter`) was computed 1000× too large (per-second rate × milliseconds). It now enforces the true requests-per-batch, consistent with the size/execution-time/gas limits. Configs are unchanged; in typical setups the request-count dimension still doesn't bind, but the request-count limit is now 1000× tighter. At low configured request budgets, request-counter refill still uses integer per-millisecond refill and can round down to zero.
+  * **Breaking (behavior)**: also corrects a latent swapped-argument bug affecting only `address_custom_limits` and `ip_custom_limits` (the default limits were already correct): their per-key execution-time budget and refill rate were derived from `max_requests_per_second` instead of the batch duration, leaving custom-limited senders effectively unthrottled on execution time. Custom limits are now computed the same way as the default limits.
+
+# 2026-05-20
+- #2893 Adds a new interface for providing custom EVM precompiles that can access sov-state (read-only). Precompiles must implement the `EvmPrecopmile` trait. The `sov-evm::Evm` module is now generic on `EvmPrecompileSet`; a Set can be generated from several `EvmPrecopmile`s using the `generate_precompile_set!` macro. See e.g. `BankBalancePrecompile` or `SequencingTimestampPrecompile` for implementation examples, and the demo-rollup changes for a usage example.
+  * Breaking(code): This PR also changes the visibility of some `sov-evm` export which are intended for internal usage, as well as the signature and generic on `sov-evm` construction. Normal rollup usage should be unaffected.
+
+# 2026-05-15
+- #2875 Upgrades SP1 crates from 6.1.0 to 6.2.1. Centralizes the `sp1-*` and `slop-algebra` workspace dependencies in the root `Cargo.toml`; the upgrade also drops the transitive `halo2` / `zkhash` chain, allowing the `halo2` proprietary-license exception to be removed from `deny.toml`. Stale Plonky-3 / SP1 v5 entries in `.cargo/config.toml` are refreshed to match the v6 architecture.
+# 2026-05-18
+- #2881 **Breaking config change**: Moves `max_concurrent_proof_blobs` from `[sequencer]` to `[proof_manager]` in rollup TOML configs. The `[proof_manager]` section is now optional for `operator` rollups and remains required for `zk`/`optimistic` rollups (enforced at startup).
+- #2879 Updates NOMT crate version. **Breaking for existing ZK-rollups**. Proof type has changed.
+- #2882 Removes EVM pinned cache support. **Breaking config change**: operators must remove the `default_bucket_size_limit`, `privileged_deployer_addresses`, and `known_contracts_and_limits` fields from `evm_execution_config.json`; only `preferred_sequencer_publish_reverted_txs` remains.
+- #2884 Removes JMT crate and JMT-base storage. Please update rollup to use `NomtStorageManager` instead of `StorageManager`
+
+# 2026-05-11
+- #2847 Removes bincode support from `sov-risc0-adapter`
+
+# 2026-05-05
+- #2808 **Breaking config change**: Adds a required `sequencer.max_concurrent_proof_blobs` field to rollup TOML configs, capping the number of proof blobs in flight on the DA layer. When the cap is reached, the ZK aggregator triggers a rollup shutdown.
+# 2026-04-20
+- #2196 Renames 5 metrics to add the `sov_` prefix; update Grafana/Flux dashboards accordingly: `state_db_materialization` → `sov_state_db_materialization`, `nomt_db_stats` → `sov_nomt_db_stats`, `nomt_begin_session` → `sov_nomt_begin_session`, `storage_manager_finalization` → `sov_storage_manager_finalization`, `pruner` → `sov_db_pruner`. Also adds a metric inventory to the `sov-metrics` crate README.
+- #2196 The previously-inline metrics emitted by the SDK (`sov_rollup_num_of_in_flight_blobs`, `sov_rollup_blobs_enter_scope`, `sov_rollup_blobs_exit_scope`, `sov_rollup_current_sequence_number`, `sov_rollup_in_progress_batch_size`, `sov_rollup_sequence_number_delta`) now go through dedicated types implementing `Metric`. The blob-sender scope markers intentionally changed their placeholder field from `foo=1` to `marker=1i`; update Grafana/Flux dashboards accordingly. `MetricsTracker::submit_inline` is retained for external SDK users whose downstream code depends on it.
+- #2196 *Internal*: `sov_rollup_zkvm` and `sov_rollup_gas_constant` now emit caller-supplied `metadata` as InfluxDB string fields rather than tags. Previously these tags could explode series cardinality when the `bench` / `gas-constant-estimation` features were enabled. The on-the-wire field keys are unchanged; if you were selecting them via `group by` (a tag operation) you'll need to switch to field-based filtering.
+# 2026-05-04
+- #2805 **Breaking config change**: Renames `sequencer.max_concurrent_blobs` to `sequencer.max_concurrent_batch_blobs` in rollup TOML configs. The setting now caps only batch blobs in flight; proof blobs no longer count against it. This fixes a stall where a saturated proof buffer blocked batch production. Operators must rename the field in their configs; the JSON schema and example configs have been updated.
+- #2809 Reqwest 0.12→0.13 and progenitor 0.8→0.14 crates upgrade. Reqwest 0.12 is still in the tree for EVM rollups.
+
+# 2026-04-30
+- #2798 (Non-breaking) Adds timelock support to the SDK. To use, add the `sov-timelock` module to the runtime, override the `timelock()` accessor on `HasCapabilities`, and then override `Runtime::timelock_for_callmessage` to match `CallMessage`s and return `TimelockPolicy` for those that should be timelocked. The module supports configurable cancellation policies, including delegating to a separate cancel address. See the `sov-timelock` module README for more details. Existing rollups do not need to do anything.
+
+# 2026-04-23
+- #2693 Adds new apis for statemap iteration at `/modules/{module}/state/{map_name}/items`
+
+# 2026-04-21
+- #2768 *Minor breaking change (code)*: Removed unused `Runtime::resolve_address` method from the native `Runtime` trait in `sov-modules-api`.
+  The method had no call sites; address resolution continues to happen via `Accounts::resolve_sender_address{_read_only}` directly.
+  Downstream runtimes with a manual `Runtime` impl should delete their `resolve_address` function.
+
+# 2026-04-16
+- #2746 Removes re-export of `DaSyncState` and `SyncStatus` from sov-modules-api. Please use `sov-rollup-interface` directly
+- #2744 **Manual intervention might be needed**: Adds `serde(deny_unknown_fields)`, which can fail rollup at startup if genesis config is not tidy.
+  The change also affects call message de-serialization in sov-paymaster, for all call messages that use `PaymasterPolicyInitializer`
+- #2750 **Code breaking change**: `StateUpdateInfo`, `StateChannel`, `StateUpdateReceiver`, and `DaSyncState` have been moved out of `sov-rollup-interface` and `sov-modules-api` into a new crate `sov-rollup-full-node-interface`. This removes the `rockbound` (RocksDB) dependency from `sov-rollup-interface/native`. Update your imports:
+  - `sov_rollup_interface::StateUpdateInfo` -> `sov_rollup_full_node_interface::StateUpdateInfo`
+  - `sov_rollup_interface::StateChannel` -> `sov_rollup_full_node_interface::StateChannel`
+  - `sov_rollup_interface::node::DaSyncState` -> `sov_rollup_full_node_interface::DaSyncState`
+  - `sov_modules_api::StateChannel` -> `sov_rollup_full_node_interface::StateChannel`
+  - `sov_modules_api::rest::StateUpdateReceiver` -> `sov_rollup_full_node_interface::StateUpdateReceiver`
+  - `SyncStatus` remains in `sov_rollup_interface::node::SyncStatus` (unchanged)
+  - `MaximumProvableHeight::new` now takes `watch::Receiver<S::Storage>` instead of `StateUpdateReceiver`. Use `StateChannel::subscribe_storage()` instead of `StateChannel::subscribe_state_update()` when constructing it.
+
+# 2026-04-15
+- #2742 *Minor breaking change (code)*: The `UniversalWallet` macro exported by the `sov-universal-wallet` crate is now meant to be used by depending directly on the crate, and is no longer re-exported from `sov-rollup-interface`. The re-export from `sov-modules-api` is unchanged, so most usage is unaffected; this is only breaking if you were previously importing the macro specifically from `sov-rollup-interface`.
+
+# 2026-04-13
+- #2721 Adds support for fallback gRPC endpoints to celestia-adapter. Optional new field
+- #2735 Internal change: moves EVM RPC tests to sov-ethereum from sov-demo-rollup
+
 # 2026-04-08
 - #2686 Updates hive testing suite and simplifies analysis
+- #2695 adds a new `ext_getStorageProof` RPC endpoint to the EVM module
 - #2704 Replaces `reth`-related crates. No breakage is intended.
+- #2710 Marks demo-rollup's bank test as flaky.
 
 # 2026-04-02
 - #2682 Upgrades axum from 0.7 to 0.8. OpenAPI specs are now served as version 3.1.0 (previously 3.0.2). Manual intervention for upgrading pinned dependencies might be needed. Check Cargo.lock after the upgrade

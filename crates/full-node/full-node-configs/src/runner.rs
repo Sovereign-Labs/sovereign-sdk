@@ -56,6 +56,14 @@ pub struct HttpServerConfig {
     /// Enable or disable CORS policy headers. Enabled by default.
     #[serde(default)]
     pub cors: CorsConfiguration,
+    /// Maximum size in bytes of a single JSON-RPC response. Requests whose response would
+    /// exceed this fail with a "Response is too big" error. Defaults to 10 MiB.
+    #[serde(default = "default_max_rpc_response_body_size")]
+    pub max_rpc_response_body_size: u32,
+}
+
+fn default_max_rpc_response_body_size() -> u32 {
+    10 * 1024 * 1024
 }
 
 /// See [`HttpServerConfig::cors`].
@@ -93,6 +101,7 @@ impl HttpServerConfig {
             bind_port: port,
             public_address: None,
             cors: CorsConfiguration::Permissive,
+            max_rpc_response_body_size: default_max_rpc_response_body_size(),
         }
     }
 
@@ -104,6 +113,7 @@ impl HttpServerConfig {
             bind_port: port,
             public_address: None,
             cors: CorsConfiguration::Permissive,
+            max_rpc_response_body_size: default_max_rpc_response_body_size(),
         }
     }
 
@@ -117,7 +127,7 @@ impl HttpServerConfig {
 }
 
 /// Prover service configuration.
-#[derive(Debug, Clone, Deserialize, Serialize, Copy, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, Copy, PartialEq, Eq, JsonSchema)]
 pub struct ProofManagerConfig<Address> {
     /// The "distance" measured in the number of blocks between two consecutive aggregated proofs.
     pub aggregated_proof_block_jump: NonZero<usize>,
@@ -133,10 +143,32 @@ pub struct ProofManagerConfig<Address> {
     /// When false, submission is deferred until the batch is full, then submitted concurrently.
     #[serde(default = "default_eager_proof_submission")]
     pub eager_proof_submission: bool,
+    /// Override for the number of prover threads. When `None`, defaults to
+    /// `2 * aggregated_proof_block_jump + 1`, which covers inner proofs for
+    /// the current and next batch plus one outer-aggregation worker.
+    #[serde(default)]
+    pub prover_thread_count_override: Option<NonZero<usize>>,
+    /// Maximum number of completed aggregation windows that can be buffered in
+    /// memory between the intake task and the aggregator task. When the
+    /// aggregator falls behind by this many windows, intake stalls and
+    /// back-pressure propagates upstream.
+    pub max_number_of_aggregated_proofs_in_memory: NonZero<usize>,
+    /// Maximum number of proof blobs sent in parallel. Batch blobs are not
+    /// counted against this limit.
+    pub max_concurrent_proof_blobs: usize,
 }
 
 fn default_eager_proof_submission() -> bool {
     true
+}
+
+impl<Address> ProofManagerConfig<Address> {
+    /// Number of prover threads.
+    pub fn prover_thread_count(&self) -> usize {
+        self.prover_thread_count_override
+            .map(|n| n.get())
+            .unwrap_or_else(|| 2 * self.aggregated_proof_block_jump.get() + 1)
+    }
 }
 
 /// Rollup Configuration
@@ -153,8 +185,10 @@ pub struct RollupConfig<Address: Copy, Da: DaService, M> {
     pub runner: RunnerConfig,
     /// Data Availability service configuration.
     pub da: Da::Config,
-    /// Proof manager configuration.
-    pub proof_manager: ProofManagerConfig<Address>,
+    /// Proof manager configuration. Required for `zk` and `optimistic` rollups,
+    /// optional for `operator` rollups.
+    #[serde(default = "Option::<ProofManagerConfig<Address>>::default")]
+    pub proof_manager: Option<ProofManagerConfig<Address>>,
     /// Sequencer (and batch builder) configuration.
     pub sequencer: SequencerConfig<Address, SequencerKindConfig<Address>>,
     /// Monitoring configuration.
@@ -216,12 +250,14 @@ mod tests {
             [proof_manager]
             aggregated_proof_block_jump = 22
             prover_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
-            max_number_of_transitions_in_db = 1025
-            max_number_of_transitions_in_memory = 768
+            max_number_of_transitions_in_db = 1000
+            max_number_of_transitions_in_memory = 100
+            max_number_of_aggregated_proofs_in_memory = 5
+            max_concurrent_proof_blobs = 16
             [sequencer]
             blob_processing_timeout_secs = 60
             max_batch_size_bytes = 1048576
-            max_concurrent_blobs = 16
+            max_concurrent_batch_blobs = 16
             max_allowed_node_distance_behind = 5
             rollup_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
             [sequencer.standard]
@@ -259,19 +295,20 @@ mod tests {
             [proof_manager]
             aggregated_proof_block_jump = 22
             prover_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
-            max_number_of_transitions_in_db = 1025
-            max_number_of_transitions_in_memory = 768
+            max_number_of_transitions_in_db = 1000
+            max_number_of_transitions_in_memory = 100
+            max_number_of_aggregated_proofs_in_memory = 5
+            max_concurrent_proof_blobs = 16
             [sequencer]
             blob_processing_timeout_secs = 60
             max_batch_size_bytes = 1048576
-            max_concurrent_blobs = 16
+            max_concurrent_batch_blobs = 16
             max_allowed_node_distance_behind = 5
             rollup_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
             [sequencer.preferred]
             disable_state_root_consistency_checks = true
             recovery_strategy = "TryToSave"
-            batch_execution_time_limit_millis = 2000 
-            num_cache_warmup_workers = 0
+            batch_execution_time_limit_millis = 2000
             ideal_lag_behind_finalized_slot = 3
             [sequencer.preferred.postgres_config]
             postgres_connection_string = "postgresql://postgres:pass@localhost:5432/db"
@@ -312,19 +349,20 @@ mod tests {
             [proof_manager]
             aggregated_proof_block_jump = 22
             prover_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
-            max_number_of_transitions_in_db = 1025
-            max_number_of_transitions_in_memory = 768
+            max_number_of_transitions_in_db = 1000
+            max_number_of_transitions_in_memory = 100
+            max_number_of_aggregated_proofs_in_memory = 5
+            max_concurrent_proof_blobs = 16
             [sequencer]
             blob_processing_timeout_secs = 60
             max_batch_size_bytes = 1048576
-            max_concurrent_blobs = 16
+            max_concurrent_batch_blobs = 16
             max_allowed_node_distance_behind = 5
             rollup_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
             [sequencer.preferred]
             disable_state_root_consistency_checks = true
             recovery_strategy = "TryToSave"
             batch_execution_time_limit_millis = 2000 
-            num_cache_warmup_workers = 0
             ideal_lag_behind_finalized_slot = 3
             [sequencer.preferred.postgres_config]
             postgres_connection_string = "postgresql://postgres:pass@localhost:5432/db"
@@ -349,5 +387,181 @@ mod tests {
                 .unwrap();
 
         insta::assert_json_snapshot!(config);
+    }
+
+    #[test]
+    fn test_correct_config_without_proof_manager() {
+        let config_s = r#"
+            [da]
+            connection_string = "sqlite:///tmp/mockda.sqlite?mode=rwc"
+            sender_address = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+            [da.block_producing.periodic]
+            block_time_ms = 1_000
+            [storage]
+            path = "/tmp"
+            [runner]
+            da_polling_interval_ms = 10000
+            concurrent_sync_tasks = 18
+            [runner.http_config]
+            bind_host = "127.0.0.1"
+            bind_port = 12346
+            public_address = "https://rollup.sovereign.xyz"
+            cors = "restrictive"
+            [monitoring]
+            telegraf_address = "udp://192.168.4.5:8543"
+            max_datagram_size = 1024
+            max_pending_metrics = 2560
+            [sequencer]
+            blob_processing_timeout_secs = 60
+            max_batch_size_bytes = 1048576
+            max_concurrent_batch_blobs = 16
+            max_allowed_node_distance_behind = 5
+            rollup_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
+            [sequencer.standard]
+        "#;
+
+        let config =
+            toml::from_str::<RollupConfig<Address, MockDaService, MonitoringConfig>>(config_s)
+                .unwrap();
+
+        assert_eq!(config.proof_manager, None);
+    }
+
+    /// Locks in the externally-tagged TOML representation of `PrunerConfig`: an omitted section
+    /// (and an explicit `"off"`) means no pruning, while `periodic` / `once_at_startup` parse into
+    /// the matching variants.
+    #[test]
+    fn pruner_config_round_trips_through_toml() {
+        use sov_db::config::{default_max_pruning_batch_size, PrunerConfig, RollupDbConfig};
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        // Omitted `pruner` defaults to `Off`.
+        let omitted: RollupDbConfig = toml::from_str(r#"path = "/tmp""#).unwrap();
+        assert_eq!(omitted.pruner, PrunerConfig::Off);
+
+        // Explicit `off`.
+        let off: RollupDbConfig = toml::from_str(
+            r#"
+            path = "/tmp"
+            pruner = "off"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(off.pruner, PrunerConfig::Off);
+
+        // Periodic (max_batch_size omitted -> default).
+        let periodic: RollupDbConfig = toml::from_str(
+            r#"
+            path = "/tmp"
+            [pruner.periodic]
+            block_interval = 100
+            versions_to_keep = 20
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            periodic.pruner,
+            PrunerConfig::Periodic {
+                block_interval: 100,
+                versions_to_keep: NonZeroU64::new(20).unwrap(),
+                max_batch_size: default_max_pruning_batch_size(),
+            }
+        );
+
+        // OnceAtStartup with every knob set.
+        let once: RollupDbConfig = toml::from_str(
+            r#"
+            path = "/tmp"
+            [pruner.once_at_startup]
+            versions_to_keep = 500
+            max_batch_size = 4096
+            compact_after = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            once.pruner,
+            PrunerConfig::OnceAtStartup {
+                versions_to_keep: NonZeroU64::new(500).unwrap(),
+                max_batch_size: NonZeroUsize::new(4096).unwrap(),
+                compact_after: true,
+            }
+        );
+    }
+
+    /// A config still carrying the deprecated flat `pruner_*` keys must fail to deserialize
+    /// (`RollupDbConfig` uses `deny_unknown_fields`) rather than being silently parsed with
+    /// pruning disabled.
+    #[test]
+    fn legacy_flat_pruner_keys_are_rejected() {
+        use sov_db::config::RollupDbConfig;
+
+        let result: Result<RollupDbConfig, _> = toml::from_str(
+            r#"
+            path = "/tmp"
+            pruner_block_interval = 100
+            pruner_versions_to_keep = 20
+            "#,
+        );
+        assert!(
+            result.is_err(),
+            "legacy flat pruner_* keys must be rejected by deny_unknown_fields, got {result:?}",
+        );
+    }
+
+    /// An unknown key inside a `[pruner.*]` subtable must also be rejected (`PrunerConfig` uses
+    /// `deny_unknown_fields`), catching typos like `block_intervl`.
+    #[test]
+    fn unknown_pruner_subkey_is_rejected() {
+        use sov_db::config::RollupDbConfig;
+
+        let result: Result<RollupDbConfig, _> = toml::from_str(
+            r#"
+            path = "/tmp"
+            [pruner.periodic]
+            block_interval = 100
+            versions_to_keep = 20
+            bogus_key = 1
+            "#,
+        );
+        assert!(
+            result.is_err(),
+            "unknown pruner subkey must be rejected by deny_unknown_fields, got {result:?}",
+        );
+    }
+
+    /// `versions_to_keep = 0` and `max_batch_size = 0` are rejected at parse time by the `NonZero`
+    /// field types (zero versions is meaningless; a zero batch would stop the pruner from making
+    /// progress).
+    #[test]
+    fn zero_pruner_values_are_rejected() {
+        use sov_db::config::RollupDbConfig;
+
+        let zero_versions: Result<RollupDbConfig, _> = toml::from_str(
+            r#"
+            path = "/tmp"
+            [pruner.periodic]
+            block_interval = 100
+            versions_to_keep = 0
+            "#,
+        );
+        assert!(
+            zero_versions.is_err(),
+            "versions_to_keep = 0 must be rejected by NonZeroU64, got {zero_versions:?}",
+        );
+
+        let zero_batch: Result<RollupDbConfig, _> = toml::from_str(
+            r#"
+            path = "/tmp"
+            [pruner.periodic]
+            block_interval = 100
+            versions_to_keep = 20
+            max_batch_size = 0
+            "#,
+        );
+        assert!(
+            zero_batch.is_err(),
+            "max_batch_size = 0 must be rejected by NonZeroUsize, got {zero_batch:?}",
+        );
     }
 }

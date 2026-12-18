@@ -1,5 +1,6 @@
 mod db;
 mod in_flight_blob;
+mod metrics;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,16 +11,16 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use db::BlobSenderDb;
 pub use db::BlobToSend;
-use in_flight_blob::{track_num_of_in_flight_blobs, InFlightBlob, InFlightBlobInfo};
+use in_flight_blob::{InFlightBlob, InFlightBlobInfo, InFlightBlobsCount};
+use metrics::{submit_blobs_enter_scope_marker, submit_blobs_exit_scope_marker};
 use sov_db::ledger_db::LedgerDb;
 use sov_modules_api::{DaSpec, EventModuleName, RuntimeEventResponse};
 use sov_rollup_interface::common::HexHash;
 use sov_rollup_interface::node::da::{DaService, SubmitBlobReceipt};
 use sov_rollup_interface::node::ledger_api::{LedgerStateProvider, QueryMode};
-use sov_rollup_interface::node::{future_or_shutdown, FutureOrShutdownOutput};
 use sov_rollup_interface::stf::BlobDiscardReason;
-use tokio::sync::{broadcast, oneshot, watch, Mutex};
-use tokio::task::JoinHandle;
+use sov_shutdown::{BackgroundHandle, FutureOrShutdownOutput, PrimaryShutdownController};
+use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio::time::{interval, sleep};
 use tracing::{debug, error, info, trace};
 
@@ -78,11 +79,11 @@ pub struct BlobSender<Da: DaService, H, FM: FinalizationManager> {
     db: Arc<BlobSenderDb>,
     hooks: Arc<H>,
     in_flight_blobs: Arc<Mutex<HashMap<BlobInternalId, InFlightBlob<Da::Spec>>>>,
-    shutdown_receiver: watch::Receiver<()>,
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
     da: Da,
     finalization_manager: FM,
-    nb_of_concurrent_blob_submissions: Arc<AtomicUsize>,
+    nb_of_concurrent_batch_blob_submissions: Arc<AtomicUsize>,
+    nb_of_concurrent_proof_blob_submissions: Arc<AtomicUsize>,
     blob_processing_timeout: Duration,
     blob_sender_channel: Option<broadcast::Sender<BlobExecutionStatus<Da::Spec>>>,
     ledger_pool_interval: Duration,
@@ -100,23 +101,25 @@ where
         finalization_manager: FM,
         storage_path: &Path,
         hooks: H,
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
         blob_processing_timeout: Duration,
         blob_sender_channel: Option<broadcast::Sender<BlobExecutionStatus<Da::Spec>>>,
         completed_blobs_to_send: Vec<(BlobToSend, BlobInternalId)>,
-        nb_of_concurrent_blob_submissions: Arc<AtomicUsize>,
-    ) -> anyhow::Result<(Self, JoinHandle<()>)> {
+        nb_of_concurrent_batch_blob_submissions: Arc<AtomicUsize>,
+        nb_of_concurrent_proof_blob_submissions: Arc<AtomicUsize>,
+    ) -> anyhow::Result<(Self, BackgroundHandle<()>)> {
         Self::new_with_task_intervals(
             da,
             finalization_manager,
             storage_path,
             hooks,
-            shutdown_sender,
+            primary_shutdown,
             blob_processing_timeout,
             blob_sender_channel,
             LEDGER_POLL_INTERVAL,
             completed_blobs_to_send,
-            nb_of_concurrent_blob_submissions,
+            nb_of_concurrent_batch_blob_submissions,
+            nb_of_concurrent_proof_blob_submissions,
         )
         .await
     }
@@ -126,14 +129,14 @@ where
         finalization_manager: FM,
         storage_path: &Path,
         hooks: H,
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
         blob_processing_timeout: Duration,
         blob_sender_channel: Option<broadcast::Sender<BlobExecutionStatus<Da::Spec>>>,
         ledger_pool_interval: Duration,
         completed_blobs_to_send: Vec<(BlobToSend, BlobInternalId)>,
-        nb_of_concurrent_blob_submissions: Arc<AtomicUsize>,
-    ) -> anyhow::Result<(Self, JoinHandle<()>)> {
-        let shutdown_receiver = shutdown_sender.subscribe();
+        nb_of_concurrent_batch_blob_submissions: Arc<AtomicUsize>,
+        nb_of_concurrent_proof_blob_submissions: Arc<AtomicUsize>,
+    ) -> anyhow::Result<(Self, BackgroundHandle<()>)> {
         let db = Arc::new(BlobSenderDb::new(storage_path).await?);
 
         let mut all_blobs = db.get_all::<Da::Spec>().await?;
@@ -159,41 +162,65 @@ where
             db,
             hooks,
             in_flight_blobs: in_flight_blobs.clone(),
-            shutdown_receiver: shutdown_receiver.clone(),
-            shutdown_sender,
+            primary_shutdown: primary_shutdown.clone(),
             da,
             finalization_manager,
-            nb_of_concurrent_blob_submissions,
+            nb_of_concurrent_batch_blob_submissions,
+            nb_of_concurrent_proof_blob_submissions,
             blob_processing_timeout,
             blob_sender_channel,
             ledger_pool_interval,
             blobs_to_send_after_restart: Some(all_blobs),
         };
 
-        let handle = Self::main_task(in_flight_blobs, shutdown_receiver).await;
+        let handle = Self::main_task(in_flight_blobs, primary_shutdown).await;
 
         Ok((sender, handle))
     }
 
-    /// Number of concurrent blob submissions in flight.
+    /// Total number of concurrent blob submissions in flight (sum of batch and proof counters).
     pub fn nb_of_concurrent_blob_submissions(&self) -> usize {
-        self.nb_of_concurrent_blob_submissions
+        self.nb_of_concurrent_batch_blob_submissions
+            .load(Ordering::Relaxed)
+            + self
+                .nb_of_concurrent_proof_blob_submissions
+                .load(Ordering::Relaxed)
+    }
+
+    /// Number of concurrent batch blob submissions in flight.
+    pub fn nb_of_concurrent_batch_blob_submissions(&self) -> usize {
+        self.nb_of_concurrent_batch_blob_submissions
             .load(Ordering::Relaxed)
     }
 
-    /// Returns a handle to the (atomic) number of blob submissions currently in flight.
-    pub fn nb_of_in_flight_blobs_handle(&self) -> Arc<AtomicUsize> {
-        self.nb_of_concurrent_blob_submissions.clone()
+    /// Number of concurrent proof blob submissions in flight.
+    pub fn nb_of_concurrent_proof_blob_submissions(&self) -> usize {
+        self.nb_of_concurrent_proof_blob_submissions
+            .load(Ordering::Relaxed)
     }
 
-    fn inc_nb_of_concurrent_blob_submissions(&self) {
-        self.nb_of_concurrent_blob_submissions
-            .fetch_add(1, Ordering::Relaxed);
+    /// Returns a handle to the (atomic) number of batch blob submissions currently in flight.
+    pub fn nb_of_in_flight_batch_blobs_handle(&self) -> Arc<AtomicUsize> {
+        self.nb_of_concurrent_batch_blob_submissions.clone()
+    }
+
+    /// Returns a handle to the (atomic) number of proof blob submissions currently in flight.
+    pub fn nb_of_in_flight_proof_blobs_handle(&self) -> Arc<AtomicUsize> {
+        self.nb_of_concurrent_proof_blob_submissions.clone()
     }
 
     /// Returns a reference to the [`BlobSenderHooks`] instance.
     pub fn hooks(&self) -> &H {
         &self.hooks
+    }
+
+    /// Returns the blobs that were loaded from storage and will be submitted on
+    /// the first publish call after restart.
+    pub fn blobs_to_send_after_restart(&self) -> impl Iterator<Item = &BlobToSend> {
+        self.blobs_to_send_after_restart
+            .as_deref()
+            .into_iter()
+            .flat_map(|blobs| blobs.iter().map(|blob| &blob.blob))
     }
 
     /// Can be called again with the same [`BlobInternalId`] to resume publishing.
@@ -258,7 +285,7 @@ where
         blob_id: BlobInternalId,
         latest_known_processing_state: BlobExecutionStatus<Da::Spec>,
     ) -> anyhow::Result<()> {
-        if self.shutdown_receiver.has_changed()? {
+        if self.primary_shutdown.is_triggered() {
             info!("BlobSender: shutdown signal received, skipping blob submission");
             return Ok(());
         }
@@ -285,16 +312,21 @@ where
             db: self.db.clone(),
             hooks: self.hooks.clone(),
             in_flight_blobs: self.in_flight_blobs.clone(),
-            nb_of_concurrent_blob_submissions: self.nb_of_concurrent_blob_submissions.clone(),
+            nb_of_concurrent_batch_blob_submissions: self
+                .nb_of_concurrent_batch_blob_submissions
+                .clone(),
+            nb_of_concurrent_proof_blob_submissions: self
+                .nb_of_concurrent_proof_blob_submissions
+                .clone(),
             blob_processing_timeout: self.blob_processing_timeout,
             ledger_pool_interval: self.ledger_pool_interval,
             blob_sender_channel: self.blob_sender_channel.clone(),
-            shutdown_sender: self.shutdown_sender.clone(),
+            primary_shutdown: self.primary_shutdown.clone(),
         };
 
-        let shutdown_receiver = self.shutdown_receiver.clone();
+        let primary_shutdown = self.primary_shutdown.clone();
 
-        self.inc_nb_of_concurrent_blob_submissions();
+        task_state.inc_nb_of_concurrent_blob_submissions(is_batch);
         let handle = tokio::task::spawn({
             let state = task_state;
             let blob = blob.clone();
@@ -306,7 +338,7 @@ where
                     blob_id,
                     latest_known_processing_state,
                 );
-                let res = future_or_shutdown(fut, &shutdown_receiver).await;
+                let res = primary_shutdown.future_or_shutdown(fut).await;
 
                 match res {
                     FutureOrShutdownOutput::Output(()) => {}
@@ -314,7 +346,7 @@ where
                         info!(%blob_id, "BlobSender: Shutting down task");
                     }
                 }
-                state.dec_nb_of_concurrent_blob_submissions();
+                state.dec_nb_of_concurrent_blob_submissions(is_batch);
             }
         });
 
@@ -341,16 +373,16 @@ where
 
     async fn main_task(
         in_flight_blobs: Arc<Mutex<HashMap<BlobInternalId, InFlightBlob<Da::Spec>>>>,
-        mut shutdown_receiver: watch::Receiver<()>,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
+        primary_shutdown: PrimaryShutdownController,
+    ) -> BackgroundHandle<()> {
+        BackgroundHandle::spawn("blob-sender", async move {
             let mut metrics_interval = interval(Duration::from_secs(10));
             loop {
-                let fut = future_or_shutdown(metrics_interval.tick(), &shutdown_receiver);
+                let fut = primary_shutdown.future_or_shutdown(metrics_interval.tick());
 
                 match fut.await {
                     FutureOrShutdownOutput::Shutdown => {
-                        if let Err(err) = shutdown_receiver.changed().await {
+                        if let Err(err) = primary_shutdown.wait_for_shutdown().await {
                             error!(%err, "BlobSender: The shutdown sender was dropped, shutting down anyway");
                         }
                     }
@@ -364,16 +396,20 @@ where
                                 .collect::<Vec<_>>()
                         };
 
-                        let len = infos.len();
+                        let batch_count = infos.iter().filter(|b| b.is_batch).count() as u64;
+                        let proof_count = infos.len() as u64 - batch_count;
+                        let counts = InFlightBlobsCount {
+                            batch: batch_count,
+                            proof: proof_count,
+                        };
                         sov_metrics::track_metrics(|tracker| {
-                            tracker.submit_inline("sov_rollup_blobs_enter_scope", "foo=1");
+                            submit_blobs_enter_scope_marker(tracker);
                             for b in infos {
                                 tracker.submit(b);
                             }
-                            tracker.submit_inline("sov_rollup_blobs_exit_scope", "foo=1");
+                            submit_blobs_exit_scope_marker(tracker);
+                            tracker.submit(counts);
                         });
-
-                        track_num_of_in_flight_blobs(len as u64);
 
                         continue;
                     }
@@ -455,17 +491,31 @@ struct TaskState<Da: DaService, FM: FinalizationManager> {
     db: Arc<BlobSenderDb>,
     hooks: Arc<dyn BlobSenderHooks<Da = Da::Spec>>,
     in_flight_blobs: Arc<Mutex<HashMap<BlobInternalId, InFlightBlob<Da::Spec>>>>,
-    nb_of_concurrent_blob_submissions: Arc<AtomicUsize>,
+    nb_of_concurrent_batch_blob_submissions: Arc<AtomicUsize>,
+    nb_of_concurrent_proof_blob_submissions: Arc<AtomicUsize>,
     blob_processing_timeout: Duration,
     ledger_pool_interval: Duration,
     blob_sender_channel: Option<broadcast::Sender<BlobExecutionStatus<Da::Spec>>>,
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
 }
 
 impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
-    fn dec_nb_of_concurrent_blob_submissions(&self) {
-        self.nb_of_concurrent_blob_submissions
-            .fetch_sub(1, Ordering::Relaxed);
+    fn inc_nb_of_concurrent_blob_submissions(&self, is_batch: bool) {
+        let counter = if is_batch {
+            &self.nb_of_concurrent_batch_blob_submissions
+        } else {
+            &self.nb_of_concurrent_proof_blob_submissions
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dec_nb_of_concurrent_blob_submissions(&self, is_batch: bool) {
+        let counter = if is_batch {
+            &self.nb_of_concurrent_batch_blob_submissions
+        } else {
+            &self.nb_of_concurrent_proof_blob_submissions
+        };
+        counter.fetch_sub(1, Ordering::Relaxed);
     }
 
     async fn remove_blob_or_err(&self, blob_id: BlobInternalId) -> anyhow::Result<()> {
@@ -579,7 +629,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                         .is_err()
                     {
                         // If we can't save the state, we shut down.
-                        let _ = self.shutdown_sender.send(());
+                        self.primary_shutdown.shutdown();
                         return;
                     }
 
@@ -600,7 +650,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                                 ?blob_status,
                                 "BlobSender: unable to send blob. Shutting down."
                             );
-                            let _ = self.shutdown_sender.send(());
+                            self.primary_shutdown.shutdown();
                             return;
                         }
                     }
@@ -616,7 +666,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                         .is_err()
                     {
                         // If we can't save the state, we shut down.
-                        let _ = self.shutdown_sender.send(());
+                        self.primary_shutdown.shutdown();
                         return;
                     }
 
@@ -641,7 +691,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                                     %blob_hash,
                                     "Shutting down the rollup. Blob processing wasn't completed on time."
                                 );
-                                let _ = self.shutdown_sender.send(());
+                                self.primary_shutdown.shutdown();
                                 return;
                             }
 
@@ -667,7 +717,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                             // Error is logged inside the method
                             Err(_) => {
                                 // If we can't check the finality status, we shut down.
-                                let _ = self.shutdown_sender.send(());
+                                self.primary_shutdown.shutdown();
                                 return;
                             }
                         };
@@ -702,7 +752,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                         .is_err()
                     {
                         // If we can't save the state, we shut down.
-                        let _ = self.shutdown_sender.send(());
+                        self.primary_shutdown.shutdown();
                         return;
                     }
 
@@ -718,7 +768,7 @@ impl<Da: DaService, FM: FinalizationManager> TaskState<Da, FM> {
                             Ok(finality_status) => finality_status,
                             Err(_) => {
                                 // If we can't check the finality status, we shut down.
-                                let _ = self.shutdown_sender.send(());
+                                self.primary_shutdown.shutdown();
                                 return;
                             }
                         };

@@ -13,8 +13,7 @@ use revm::primitives::HashMap as RevmHashMap;
 use revm::state::{Account, AccountStatus, Bytecode, EvmStorageSlot};
 use revm::{Database, DatabaseCommit};
 use sov_address::{EthereumAddress, FromVmAddress};
-use sov_modules_api::macros::config_value;
-use sov_modules_api::{ApiStateAccessor, Spec};
+use sov_modules_api::{ApiStateAccessor, Spec, CHAIN_ID};
 use sov_rpc_eth_types::{invalid_params_rpc_err, EthApiError, RpcInvalidTransactionError};
 
 use super::maybe_archival_state::MaybeArchivalState;
@@ -23,6 +22,7 @@ use crate::error::into_rpc_error;
 use crate::evm::executor;
 use crate::executor::get_cfg_env;
 use crate::helpers::prepare_call_env;
+use crate::precompiles::{EvmPrecompileSet, PrecompileDb, SovPrecompileProvider};
 use crate::{verify_contract_creation_allowlist, Evm};
 
 /// Validates fee-field consistency in an `eth_call` / `eth_estimateGas` /
@@ -68,9 +68,10 @@ pub(crate) fn validate_simulation_max_fee_against_base_fee(
     Ok(())
 }
 
-impl<S: Spec> Evm<S>
+impl<S: Spec, P> Evm<S, P>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: EvmPrecompileSet<S>,
 {
     pub(crate) fn resolve_simulation_nonce(
         &self,
@@ -187,10 +188,17 @@ where
         self.resolve_simulation_nonce(&mut request, &mut maybe_archival_state)?;
 
         if !has_overrides {
+            // The precompile constructor clones the active precompiles state item and then drops the reference
+            let precompiles = self
+                .precompile_provider(None, maybe_archival_state.deref_mut())
+                .map_err(|e| EthApiError::other(into_rpc_error(e)))?;
             let mut evm_db: EvmDb<_, S> = self.db(maybe_archival_state.deref_mut());
-            return simulate_call(&mut evm_db, &block_env, cfg, request);
+            return simulate_call(&mut evm_db, &block_env, cfg, request, precompiles);
         }
 
+        let precompiles = self
+            .precompile_provider(None, maybe_archival_state.deref_mut())
+            .map_err(|e| EthApiError::other(into_rpc_error(e)))?;
         let evm_db: EvmDb<_, S> = self.db(maybe_archival_state.deref_mut());
         let mut evm_state = RevmState::builder().with_database(evm_db).build();
         apply_call_overrides(
@@ -199,7 +207,7 @@ where
             state_overrides,
             block_overrides,
         )?;
-        simulate_call(&mut evm_state, &block_env, cfg, request)
+        simulate_call(&mut evm_state, &block_env, cfg, request, precompiles)
     }
 }
 
@@ -209,19 +217,23 @@ fn invalid_override_params(message: impl Into<String>) -> EthApiError {
 
 /// Executes the shared tail of a simulation call: builds the EVM config, prepares
 /// the transaction environment, runs the transaction, and verifies the allowlist.
-fn simulate_call<DB: Database>(
+fn simulate_call<'a, S, P, DB>(
     db: &mut DB,
     block_env: &BlockEnv,
     cfg: &crate::config::EvmRuntimeConfig,
     request: TransactionRequest,
+    precompiles: SovPrecompileProvider<'a, S, P>,
 ) -> Result<ResultAndState, EthApiError>
 where
+    S: Spec,
+    P: EvmPrecompileSet<S>,
+    DB: Database + PrecompileDb<S>,
     DB::Error: Into<EthApiError> + revm_database_interface::DBErrorMarker + std::fmt::Display,
 {
     let cfg_env = get_cfg_env(block_env, cfg, Some(get_cfg_env_template()));
     let tx_env = prepare_call_env(block_env, request, cfg.chain_spec.tx_gas_limit)?;
     let caller = tx_env.caller;
-    let result = executor::transact(&mut *db, block_env, tx_env, cfg_env)?;
+    let result = executor::transact(&mut *db, block_env, tx_env, cfg_env, precompiles)?;
     verify_contract_creation_allowlist(&result.state, &caller, cfg, db).map_err(|e| {
         EthApiError::other(sov_rpc_eth_types::rpc_error_with_code(
             alloy_rpc_types::error::EthRpcErrorCode::TransactionRejected.code(),
@@ -397,7 +409,7 @@ pub(crate) fn get_cfg_env_template() -> CfgEnv {
     cfg_env.disable_block_gas_limit = false;
     cfg_env.disable_eip3607 = true;
     cfg_env.disable_base_fee = true;
-    cfg_env.chain_id = config_value!("CHAIN_ID");
+    cfg_env.chain_id = *CHAIN_ID;
     cfg_env.limit_contract_code_size = None;
     cfg_env.memory_limit = 50 * 1024 * 1024; // 50MB
     cfg_env

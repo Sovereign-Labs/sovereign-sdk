@@ -1,5 +1,6 @@
 use crate::{
     get_spec_id,
+    precompiles::{EvmPrecompileSet, PrecompileDb, SovPrecompileProvider},
     sov_evm::{SovEvm, StorageAccessInspector},
     EvmRuntimeConfig,
 };
@@ -14,8 +15,8 @@ use revm::{
 };
 #[cfg(feature = "native")]
 use revm::{interpreter::interpreter::EthInterpreter, Inspector};
-use revm_database_interface::{DBErrorMarker, TryDatabaseCommit};
-use sov_modules_api::macros::config_value;
+use revm_database_interface::DBErrorMarker;
+use sov_modules_api::CHAIN_ID;
 
 /// The maximum contract code size is 512KiB by default.
 pub const DEFAULT_MAX_CONTRACT_CODE_SIZE: usize = 512 * 1024;
@@ -29,7 +30,7 @@ pub(crate) fn get_cfg_env(
     template_cfg: Option<CfgEnv>,
 ) -> CfgEnv {
     let mut cfg_env = template_cfg.unwrap_or_default();
-    cfg_env.chain_id = config_value!("CHAIN_ID");
+    cfg_env.chain_id = *CHAIN_ID;
     cfg_env.tx_chain_id_check = false;
     cfg_env.memory_limit = 50 * 1024 * 1024; // 50MiB
     cfg_env.limit_contract_code_size = Some(
@@ -46,32 +47,47 @@ pub(crate) fn get_cfg_env(
 }
 
 /// Execute an Ethereum transaction and commit it to the database.
-pub fn transact_commit<DB: Database<Error = E> + TryDatabaseCommit<Error = E>, E: DBErrorMarker>(
+#[cfg(feature = "native")]
+pub(crate) fn transact_commit<'a, S, P, DB, E>(
     mut db: &mut DB,
-    block_env: &BlockEnv,
+    block_env: &'a BlockEnv,
     tx: TxEnv,
     cfg: CfgEnv,
-) -> Result<ExecutionResult, EVMError<E>> {
-    let ExecResultAndState { result, state } = transact(&mut db, block_env, tx, cfg)?;
+    precompiles: SovPrecompileProvider<'a, S, P>,
+) -> Result<ExecutionResult, EVMError<E>>
+where
+    S: sov_modules_api::Spec,
+    P: EvmPrecompileSet<S>,
+    DB: Database<Error = E>
+        + revm_database_interface::TryDatabaseCommit<Error = E>
+        + PrecompileDb<S>,
+    E: DBErrorMarker,
+{
+    let ExecResultAndState { result, state } = transact(&mut db, block_env, tx, cfg, precompiles)?;
     // We don't use transact_commit as it does not support returning an error
-    db.try_commit(state)?;
+    revm_database_interface::TryDatabaseCommit::try_commit(db, state)?;
     Ok(result)
 }
 
 #[cfg(feature = "native")]
-pub(crate) fn inspect<'a, DB: Database<Error = E>, E: DBErrorMarker, I>(
+pub(crate) fn inspect<'a, S, P, DB, E, I>(
     db: DB,
     block_env: &'a BlockEnv,
     tx: TxEnv,
     cfg: CfgEnv,
     inspector: I,
+    precompiles: SovPrecompileProvider<'a, S, P>,
 ) -> Result<ExecResultAndState<ExecutionResult>, EVMError<E>>
 where
+    S: sov_modules_api::Spec,
+    P: EvmPrecompileSet<S>,
+    DB: Database<Error = E> + PrecompileDb<S>,
+    E: DBErrorMarker,
     I: Inspector<Context<&'a BlockEnv, TxEnv, CfgEnv, DB>, EthInterpreter>,
 {
     let context = context(db, block_env, cfg);
     let storage_inspector = StorageAccessInspector::new();
-    let mut evm = SovEvm::new(context, (inspector, storage_inspector));
+    let mut evm = SovEvm::new(context, (inspector, storage_inspector), precompiles);
     let mut exec_result = evm.inspect_tx(tx)?;
     // Rebate the gas we charged for storage access during execution. We rebate after rather than during execution so that
     // a loop of SSTORE/SLOADs will still terminate due to OOG despite the rebate.
@@ -82,15 +98,22 @@ where
     Ok(exec_result)
 }
 
-/// Execute ethereum transaction
-pub fn transact<DB: Database<Error = E>, E: DBErrorMarker>(
+/// Execute ethereum transaction.
+pub(crate) fn transact<'a, S, P, DB, E>(
     db: DB,
-    block_env: &BlockEnv,
+    block_env: &'a BlockEnv,
     tx: TxEnv,
     cfg: CfgEnv,
-) -> Result<ExecResultAndState<ExecutionResult>, EVMError<E>> {
+    precompiles: SovPrecompileProvider<'a, S, P>,
+) -> Result<ExecResultAndState<ExecutionResult>, EVMError<E>>
+where
+    S: sov_modules_api::Spec,
+    P: EvmPrecompileSet<S>,
+    DB: Database<Error = E> + PrecompileDb<S>,
+    E: DBErrorMarker,
+{
     let context = context(db, block_env, cfg);
-    let mut evm = SovEvm::new(context, StorageAccessInspector::new());
+    let mut evm = SovEvm::new(context, StorageAccessInspector::new(), precompiles);
     let mut exec_result = evm.inspect_tx(tx)?;
     // Rebate the gas we charged for storage access during execution. We rebate after rather than during execution so that
     // a loop of SSTORE/SLOADs will still terminate due to OOG despite the rebate.
@@ -130,7 +153,6 @@ fn rebate_gas(exec_result: &mut ExecResultAndState<ExecutionResult>, gas_to_reba
 mod tests {
     use alloy_primitives::U256;
     use revm::primitives::hardfork::SpecId;
-    use sov_modules_api::macros::config_value;
 
     use crate::ContractCreationPolicy;
 
@@ -158,7 +180,7 @@ mod tests {
         let cfg_env = get_cfg_env(&block_env, &cfg, Some(template_cfg_env));
 
         let mut expected_cfg_env = CfgEnv::default();
-        expected_cfg_env.chain_id = config_value!("CHAIN_ID");
+        expected_cfg_env.chain_id = *CHAIN_ID;
         expected_cfg_env.tx_chain_id_check = false;
         expected_cfg_env.disable_base_fee = true;
         expected_cfg_env.limit_contract_code_size = Some(100);

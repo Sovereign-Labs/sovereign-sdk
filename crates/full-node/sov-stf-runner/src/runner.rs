@@ -10,32 +10,69 @@ use sov_db::schema::{DeltaReader, SchemaBatch};
 use sov_full_node_configs::runner::{CorsConfiguration, ProofManagerConfig, RunnerConfig};
 use sov_metrics::RunnerMetrics;
 
+use sov_rollup_full_node_interface::DaSyncState;
+use sov_rollup_full_node_interface::{StateChannel, StateUpdateInfo};
 use sov_rollup_interface::common::{RollupHeight, SlotNumber};
 use sov_rollup_interface::da::{BlobReaderTrait, BlockHeaderTrait, DaSpec};
 use sov_rollup_interface::node::da::{DaService, SlotData};
 use sov_rollup_interface::node::ledger_api::LedgerStateProvider;
-use sov_rollup_interface::node::{
-    future_or_shutdown, DaSyncState, FutureOrShutdownOutput, SyncStatus,
-};
+use sov_rollup_interface::node::SyncStatus;
 use sov_rollup_interface::stf::{
     ExecutionContext, PartialProofReceipt, ProofOutcome, ProofReceipt, ProofReceiptContents,
     StateTransitionFunction,
 };
 use sov_rollup_interface::storage::HierarchicalStorageManager;
-use sov_rollup_interface::zk::aggregated_proof::SerializedAggregatedProof;
 use sov_rollup_interface::zk::StateTransitionWitness;
-use sov_rollup_interface::{ProvableHeightTracker, StateUpdateInfo};
-use tokio::sync::watch;
+use sov_rollup_interface::ProvableHeightTracker;
+use sov_shutdown::{
+    BackgroundHandle, FutureOrShutdownOutput, PrimaryShutdownController, RunnerShutdownController,
+};
 use tracing::{debug, info, trace};
 
 use crate::da::{DaServiceWithCachedFinalizedHeaders, FinalizedBlocksBulkFetcher};
+use crate::http::HttpServerStart;
 use crate::processes::{new_stf_info_channel, Receiver};
-use crate::state_manager::{BlockCandidateResolution, StateManager};
+use crate::state_manager::{AggregatedProofs, BlockCandidateResolution, StateManager};
 use tokio::net::TcpListener;
 
 type GenesisParams<ST, Da> = <ST as StateTransitionFunction<Da>>::GenesisParams;
 
 type NextDaHeightToProcess = u64;
+
+fn validate_proof_manager_config<Address>(
+    config: &ProofManagerConfig<Address>,
+) -> anyhow::Result<()> {
+    let aggregated_proof_block_jump = u64::try_from(config.aggregated_proof_block_jump.get())
+        .context("aggregated_proof_block_jump does not fit in u64")?;
+    let buffered_windows = u64::try_from(config.max_number_of_aggregated_proofs_in_memory.get())
+        .context("max_number_of_aggregated_proofs_in_memory does not fit in u64")?;
+    // Windows resident across the pipeline: the one intake is filling, the one
+    // the aggregator is working on, plus `buffered_windows` queued in the
+    // intake→aggregator channel.
+    let pipelined_windows = buffered_windows
+        .checked_add(2)
+        .context("aggregated proof window count overflowed")?;
+    let pipelined_backlog = aggregated_proof_block_jump
+        .checked_mul(pipelined_windows)
+        .context("aggregated proof backlog overflowed")?;
+    let required_transitions_in_db = config
+        .max_number_of_transitions_in_memory
+        .get()
+        .checked_add(pipelined_backlog)
+        .context("required STF info DB capacity overflowed")?;
+
+    anyhow::ensure!(
+        config.max_number_of_transitions_in_db.get() >= required_transitions_in_db,
+        "Invalid proof manager config: `max_number_of_transitions_in_db` must be at least `max_number_of_transitions_in_memory + (max_number_of_aggregated_proofs_in_memory + 2) * aggregated_proof_block_jump` for pipelined aggregated proof posting (got db={}, memory={}, jump={}, buffered={}, required={})",
+        config.max_number_of_transitions_in_db,
+        config.max_number_of_transitions_in_memory,
+        config.aggregated_proof_block_jump,
+        config.max_number_of_aggregated_proofs_in_memory,
+        required_transitions_in_db,
+    );
+
+    Ok(())
+}
 
 /// Combines `DaService` with `StateTransitionFunction` and "runs" the rollup.
 #[allow(clippy::type_complexity)]
@@ -43,6 +80,7 @@ pub struct StateTransitionRunner<Stf, Sm, Da>
 where
     Da: DaService,
     Sm: HierarchicalStorageManager<Da::Spec>,
+    Sm::StfState: Clone,
     Stf: StateTransitionFunction<Da::Spec>,
 {
     first_unprocessed_height_at_startup: u64,
@@ -53,14 +91,27 @@ where
     stf_info_receiver: Option<Receiver<Stf::StateRoot, Stf::Witness, Da::Spec>>,
     sync_state: Arc<DaSyncState>,
     sync_fetcher: FinalizedBlocksBulkFetcher<Da>,
-    shutdown_receiver: watch::Receiver<()>,
-    secondary_shutdown_sender: watch::Sender<()>,
-    background_handles: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    primary_shutdown: PrimaryShutdownController,
+    runner_shutdown: RunnerShutdownController,
+    background_handles: Vec<BackgroundHandle<anyhow::Result<()>>>,
     start_at_rollup_height: Option<RollupHeight>,
     stop_at_rollup_height: Option<RollupHeight>,
     save_tx_bodies: bool,
     finalized_headers_provider: DaServiceWithCachedFinalizedHeaders<Da>,
     axum_tcp: Option<TcpListener>,
+}
+
+// Guarantees the runner's background tasks are signalled to stop whenever the runner is dropped.
+impl<Stf, Sm, Da> Drop for StateTransitionRunner<Stf, Sm, Da>
+where
+    Da: DaService,
+    Sm: HierarchicalStorageManager<Da::Spec>,
+    Sm::StfState: Clone,
+    Stf: StateTransitionFunction<Da::Spec>,
+{
+    fn drop(&mut self) {
+        self.runner_shutdown.shutdown();
+    }
 }
 
 /// Initializes rollup genesis.
@@ -130,24 +181,26 @@ where
         ledger_db: LedgerDb,
         stf: Stf,
         storage_manager: Sm,
-        state_update_channel: watch::Sender<StateUpdateInfo<Sm::StfState>>,
+        state_channel: StateChannel<Sm::StfState>,
         prev_state_root: Stf::StateRoot,
         state_height_tracker: Box<dyn ProvableHeightTracker>,
-        shutdown_receiver: watch::Receiver<()>,
+        primary_shutdown: PrimaryShutdownController,
         start_at_rollup_height: Option<RollupHeight>,
         stop_at_rollup_height: Option<RollupHeight>,
         sync_state: Arc<DaSyncState>,
         da_service_with_cached_finalized_headers: DaServiceWithCachedFinalizedHeaders<Da>,
         genesis_da_height: u64,
+        latest_proof_final_slot: Option<SlotNumber>,
     ) -> anyhow::Result<Self> {
         error_if_tokio_runtime_is_not_multi_threaded()?;
         tracing::info!(config = ?runner_config, "Initializing StateTransitionRunner");
         let mut background_handles = Vec::new();
 
-        // This sender is not used immediately,
-        // But when REST and RPC handlers start, sender is used to get another subscription.
-        let (secondary_shutdown_sender, mut secondary_shutdown_receiver) = watch::channel(());
-        secondary_shutdown_receiver.mark_unchanged();
+        // Controls shutdown of the runner's own background tasks. It is not
+        // signalled immediately; background tasks subscribe to it as they are
+        // spawned (fetcher here, REST/RPC handlers and the sync-status updater
+        // later) and stop once `shutdown` is sent.
+        let runner_shutdown = RunnerShutdownController::new();
 
         let first_unprocessed_height_at_startup = sync_state
             .synced_da_height
@@ -168,10 +221,12 @@ where
             "Initializing StfRunner");
 
         let (stf_info_sender, stf_info_receiver) = if let Some(config) = pm_config {
+            validate_proof_manager_config(&config)?;
             let channel = new_stf_info_channel(
                 ledger_db.clone(),
                 config.max_number_of_transitions_in_memory,
                 config.max_number_of_transitions_in_db,
+                latest_proof_final_slot,
             )
             .await?;
 
@@ -186,7 +241,7 @@ where
             storage_manager,
             ledger_db,
             prev_state_root,
-            state_update_channel,
+            state_channel,
             stf_info_sender,
             state_height_tracker,
             sync_state.clone(),
@@ -200,7 +255,7 @@ where
             first_unprocessed_height_at_startup,
             runner_config.concurrent_sync_tasks,
             runner_config.pre_fetched_blocks_capacity.get(),
-            shutdown_receiver.clone(),
+            runner_shutdown.clone(),
         )
         .await?;
         background_handles.push(fetcher_background_handle);
@@ -214,8 +269,8 @@ where
             sync_state,
             stf_info_receiver,
             sync_fetcher,
-            shutdown_receiver,
-            secondary_shutdown_sender,
+            primary_shutdown,
+            runner_shutdown,
             background_handles,
             start_at_rollup_height,
             stop_at_rollup_height,
@@ -259,19 +314,39 @@ where
         router: axum::Router<()>,
         methods: RpcModule<()>,
         cors_configuration: CorsConfiguration,
+        max_rpc_response_body_size: u32,
+        rpc_aggregation: sov_metrics::RpcAggregationConfig,
     ) -> anyhow::Result<()> {
-        let http_task_handle = crate::http::start_http_server(
+        let HttpServerStart {
+            http_server_handle,
+            rpc_metrics_flush_handle,
+        } = crate::http::start_http_server(
             self.axum_tcp
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("HTTP server already started."))?,
             router,
             methods,
-            self.secondary_shutdown_sender.subscribe(),
+            self.runner_shutdown.clone(),
             cors_configuration,
+            max_rpc_response_body_size,
+            rpc_aggregation,
         )
         .await?;
 
-        self.background_handles.push(http_task_handle);
+        self.background_handles.push(http_server_handle);
+        self.background_handles.push(rpc_metrics_flush_handle);
+
+        Ok(())
+    }
+
+    /// Shuts down any background work spawned during initialization before the
+    /// runner enters its main loop.
+    pub async fn shutdown_before_run(mut self) -> anyhow::Result<()> {
+        self.runner_shutdown.shutdown();
+
+        // Drain concurrently.
+        let background_handles = std::mem::take(&mut self.background_handles);
+        futures::future::join_all(background_handles).await;
 
         Ok(())
     }
@@ -280,7 +355,7 @@ where
     fn spawn_sync_status_updater(
         &self,
         polling_interval: Duration,
-        shutdown_receiver: watch::Receiver<()>,
+        shutdown: RunnerShutdownController,
     ) -> tokio::task::JoinHandle<()> {
         let sync_state = self.sync_state.clone();
         let da_service_with_cache = self.finalized_headers_provider.clone();
@@ -296,11 +371,12 @@ where
             interval.tick().await; // Tick the interval once because it starts at 0ms.
 
             loop {
-                match future_or_shutdown(
-                    get_target_block(&da_service_with_cache, &stop_at_rollup_height),
-                    &shutdown_receiver,
-                )
-                .await
+                match shutdown
+                    .future_or_shutdown(get_target_block(
+                        &da_service_with_cache,
+                        &stop_at_rollup_height,
+                    ))
+                    .await
                 {
                     FutureOrShutdownOutput::Shutdown => break,
                     FutureOrShutdownOutput::Output(Err(error)) => {
@@ -349,7 +425,7 @@ where
                                 }
                             };
                         }
-                        future_or_shutdown(interval.tick(), &shutdown_receiver).await;
+                        shutdown.future_or_shutdown(interval.tick()).await;
                     }
                 }
             }
@@ -362,19 +438,19 @@ where
 
         let mut next_da_height = self.first_unprocessed_height_at_startup;
 
-        let status_updater_handle = self
-            .spawn_sync_status_updater(self.da_polling_interval, self.shutdown_receiver.clone());
+        let status_updater_handle =
+            self.spawn_sync_status_updater(self.da_polling_interval, self.runner_shutdown.clone());
 
         let start_at_rollup_height = self.start_at_rollup_height;
         let stop_at_rollup_height = self.stop_at_rollup_height;
-        let shutdown_receiver = self.shutdown_receiver.clone();
+        let primary_shutdown = self.primary_shutdown.clone();
         loop {
             if self.stop_at_rollup_height.is_some() {
                 // Rollup is performing an upgrade procedure. We wait until the next_da_height is finalized.
                 let is_shutting_down = Self::wait_until_next_da_height_finalized_or_shutdown(
                     self,
                     next_da_height,
-                    &shutdown_receiver,
+                    &primary_shutdown,
                 )
                 .await?;
 
@@ -382,15 +458,13 @@ where
                     break;
                 }
             }
-            match future_or_shutdown(
-                self.process_next_slot(
+            match primary_shutdown
+                .future_or_shutdown(self.process_next_slot(
                     next_da_height,
                     &start_at_rollup_height,
                     &stop_at_rollup_height,
-                ),
-                &shutdown_receiver,
-            )
-            .await
+                ))
+                .await
             {
                 FutureOrShutdownOutput::Shutdown => break,
                 FutureOrShutdownOutput::Output(slot_result) => match slot_result? {
@@ -402,14 +476,22 @@ where
             }
         }
 
+        self.stop_runner(status_updater_handle).await
+    }
+
+    /// Signals the runner's background tasks to stop and waits for them to
+    /// finish.
+    ///
+    /// Sends the runner shutdown notification, then joins the sync-status
+    /// updater followed by all other tracked background handles (HTTP server,
+    /// finalized-block fetcher, etc.).
+    async fn stop_runner(
+        &mut self,
+        status_updater_handle: tokio::task::JoinHandle<()>,
+    ) -> anyhow::Result<()> {
         info!("Runner main loop is completed, keep shutting down...");
-        if let Err(e) = self.secondary_shutdown_sender.send(()) {
-            tracing::warn!(
-                error = ?e,
-                "Failed to send secondary shutdown signal. Happens if no HTTP handlers are running"
-            );
-        }
-        info!("Secondary shutdown sent, waiting for status updater to stop...");
+        self.runner_shutdown.shutdown();
+        info!("Runner shutdown sent, waiting for status updater to stop...");
         status_updater_handle
             .await
             .context("Status update handler")?;
@@ -425,7 +507,7 @@ where
     async fn wait_until_next_da_height_finalized_or_shutdown(
         &self,
         next_da_height: u64,
-        shutdown_receiver: &watch::Receiver<()>,
+        primary_shutdown: &PrimaryShutdownController,
     ) -> anyhow::Result<bool> {
         loop {
             let finalized_height = self
@@ -434,11 +516,9 @@ where
                 .height();
             if next_da_height > finalized_height {
                 info!(%finalized_height, %next_da_height, "Waiting until next DA height is finalized");
-                match future_or_shutdown(
-                    tokio::time::sleep(self.da_polling_interval),
-                    shutdown_receiver,
-                )
-                .await
+                match primary_shutdown
+                    .future_or_shutdown(tokio::time::sleep(self.da_polling_interval))
+                    .await
                 {
                     FutureOrShutdownOutput::Shutdown => return Ok(true),
                     FutureOrShutdownOutput::Output(()) => continue,
@@ -562,14 +642,20 @@ where
         let da_extraction_time = stf_execution_start.elapsed();
 
         let apply_slot_start = std::time::Instant::now();
-        let slot_result = self.stf.apply_slot(
-            &pre_state_root,
-            stf_pre_state,
-            Default::default(),
-            &filtered_block_header,
-            relevant_blobs.as_iters(),
-            ExecutionContext::Node,
-        );
+        // `apply_slot` is a CPU-bound, synchronous computation. Run it via
+        // `block_in_place` so the tokio worker hands off its scheduler core to
+        // another thread instead of stalling the async runtime while we execute
+        // the slot.
+        let slot_result = tokio::task::block_in_place(|| {
+            self.stf.apply_slot(
+                &pre_state_root,
+                stf_pre_state,
+                Default::default(),
+                &filtered_block_header,
+                relevant_blobs.as_iters(),
+                ExecutionContext::Node,
+            )
+        });
 
         let apply_slot_time = apply_slot_start.elapsed();
 
@@ -622,6 +708,7 @@ where
                 relevant_proofs,
                 relevant_blobs,
                 witness: slot_result.witness,
+                slot_number: slot_result.slot_number,
             };
 
         let (aggregated_proofs, proof_receipts) =
@@ -659,6 +746,9 @@ where
             let point = RunnerMetrics {
                 sync_distance: target_da_height as i64 - synced_da_height as i64,
                 da_height: next_da_height,
+                rollup_height: slot_result.rollup_height.get(),
+                start_at_rollup_height: start_at_rollup_height.as_ref().map(|h| h.get()),
+                stop_at_rollup_height: stop_at_rollup_height.as_ref().map(|h| h.get()),
                 get_block_time,
                 batches_processed: batch_count,
                 batch_bytes_processed,
@@ -704,10 +794,10 @@ where
             Item = ProofReceipt<Stf::Address, Da::Spec, Stf::StateRoot, Stf::StorageProof>,
         >,
     ) -> (
-        Vec<SerializedAggregatedProof>,
+        AggregatedProofs,
         Vec<PartialProofReceipt<Stf::Address, Da::Spec, Stf::StateRoot, Stf::StorageProof>>,
     ) {
-        let mut aggregated_proofs: Vec<SerializedAggregatedProof> = Vec::new();
+        let mut aggregated_proofs = AggregatedProofs::default();
         #[allow(clippy::type_complexity)]
         // Any type alias needs the STF bounds, which are more complex than the original type
         let mut partial_receipts: Vec<
@@ -719,12 +809,25 @@ where
                     _public_data,
                     raw_proof,
                 )) => {
-                    aggregated_proofs.push(std::mem::take(raw_proof));
+                    let raw_proof = std::mem::take(raw_proof);
+                    aggregated_proofs
+                        .all_aggregated_proofs
+                        .push(raw_proof.clone());
+                    aggregated_proofs.accepted_aggregated_proofs.push(raw_proof);
                 }
                 ProofOutcome::Valid(_) => {
                     tracing::info!("Not aggregated proof, probably running in a different mode. Will be fixed in the future.");
                 }
-                _ => {
+                ProofOutcome::Invalid(_, proof) => {
+                    if let Some(proof) = proof.take() {
+                        aggregated_proofs.all_aggregated_proofs.push(proof);
+                    }
+                    tracing::error!(
+                        outcome = ?receipt.outcome,
+                        blob_hash = hex::encode(receipt.blob_hash),
+                        "Invalid proof outcome");
+                }
+                ProofOutcome::Ignored => {
                     tracing::error!(
                         outcome = ?receipt.outcome,
                         blob_hash = hex::encode(receipt.blob_hash),

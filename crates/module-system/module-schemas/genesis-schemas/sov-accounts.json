@@ -1,47 +1,45 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AccountConfig",
   "description": "Initial configuration for sov-accounts module.",
   "type": "object",
-  "required": [
-    "accounts"
-  ],
   "properties": {
     "accounts": {
-      "description": "Accounts to initialize the rollup.",
+      "description": "Credential/address authorizations to initialize.",
       "type": "array",
       "items": {
-        "$ref": "#/definitions/AccountData_for_Address"
+        "$ref": "#/$defs/AccountData"
       }
     },
     "enable_custom_account_mappings": {
-      "description": "Enable custom `CredentailId` => `Account` mapping.",
-      "default": true,
-      "type": "boolean"
+      "description": "Enable configured credential authorizations and `InsertCredentialId`.",
+      "type": "boolean",
+      "default": true
     }
   },
-  "definitions": {
-    "AccountData_for_Address": {
-      "description": "Account data for the genesis.",
+  "additionalProperties": false,
+  "required": [
+    "accounts"
+  ],
+  "$defs": {
+    "AccountData": {
+      "description": "Credential/address authorization data for genesis.",
       "type": "object",
-      "required": [
-        "address",
-        "credential_id"
-      ],
       "properties": {
         "address": {
-          "description": "Address of the account.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/Address"
-            }
-          ]
+          "description": "Address the credential may act as.",
+          "$ref": "#/$defs/Address"
         },
         "credential_id": {
-          "description": "Credential ID of the account.",
+          "description": "Credential ID to authorize.",
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false,
+      "required": [
+        "credential_id",
+        "address"
+      ]
     },
     "Address": {
       "description": "Address",

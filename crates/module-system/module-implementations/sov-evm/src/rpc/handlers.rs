@@ -17,17 +17,29 @@ use revm_inspectors::access_list::AccessListInspector;
 use sov_address::{EthereumAddress, FromVmAddress};
 use sov_modules_api::macros::{config_value, rpc_gen};
 use sov_modules_api::prelude::UnwrapInfallible;
-use sov_modules_api::{ApiStateAccessor, Spec};
+use sov_modules_api::{ApiStateAccessor, Spec, CHAIN_ID};
 use sov_rpc_eth_types::{EthApiError, LogWithExecutionTimestamp};
+use sov_state::{NativeStorage, Storage, StorageProof, User};
 use std::ops::DerefMut;
 use tracing::trace;
 
+use super::HeadView;
 use crate::Evm;
 
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct GetProofResponse<S: Spec> {
+    pub proof: StorageProof<<S::Storage as Storage>::Proof>,
+    pub state_root: <S::Storage as Storage>::Root,
+    /// The ethereum block which contains the state root as its storage root.
+    /// Note that since state roots are delayed, this is *not* the same as the block number which would have viewed the state root as its storage root.
+    pub state_root_block_number: u64,
+}
+
 #[rpc_gen(client, server)]
-impl<S: Spec> Evm<S>
+impl<S: Spec, P> Evm<S, P>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: crate::precompiles::EvmPrecompileSet<S>,
 {
     /// Handler for `net_version`
     #[rpc_method(name = "net_version")]
@@ -35,14 +47,14 @@ where
         trace!(method = "net_version", "EVM module JSON-RPC request");
 
         // Network ID is the same as chain ID for most networks
-        let chain_id: u64 = config_value!("CHAIN_ID");
+        let chain_id = *CHAIN_ID;
         Ok(chain_id.to_string())
     }
 
     /// Handler for: `eth_chainId`
     #[rpc_method(name = "eth_chainId")]
     pub fn chain_id(&self, _state: &mut ApiStateAccessor<S>) -> RpcResult<Option<U64>> {
-        let chain_id: u64 = config_value!("CHAIN_ID");
+        let chain_id = *CHAIN_ID;
         trace!(
             chain_id = chain_id,
             method = "eth_chainId",
@@ -52,9 +64,10 @@ where
     }
 
     /// Handler for `eth_getBlockByHash`
-    #[rpc_method(name = "eth_getBlockByHash")]
+    #[rpc_method(name = "eth_getBlockByHash", blocking)]
     pub fn get_block_by_hash(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_hash: B256,
         details: Option<bool>,
         state: &mut ApiStateAccessor<S>,
@@ -67,14 +80,16 @@ where
         Ok(self.get_maybe_synthetic_block_for_rpc(
             Some(BlockId::Hash(block_hash.into())),
             details.unwrap_or_default().into(),
+            HeadView::from_extensions(ext),
             state,
         )?)
     }
 
     /// Handler for: `eth_getBlockByNumber`
-    #[rpc_method(name = "eth_getBlockByNumber")]
+    #[rpc_method(name = "eth_getBlockByNumber", blocking)]
     pub fn get_block_by_number(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_id: Option<BlockId>,
         details: Option<bool>,
         state: &mut ApiStateAccessor<S>,
@@ -85,7 +100,12 @@ where
             "EVM module JSON-RPC request"
         );
         let kind = details.unwrap_or_default().into();
-        Ok(self.get_maybe_synthetic_block_for_rpc(block_id, kind, state)?)
+        Ok(self.get_maybe_synthetic_block_for_rpc(
+            block_id,
+            kind,
+            HeadView::from_extensions(ext),
+            state,
+        )?)
     }
 
     /// Handler for: `eth_getBalance`
@@ -135,6 +155,48 @@ where
         Ok(storage_slot.to_be_bytes::<32>().into())
     }
 
+    /// Returns merkle proofs of storage slots
+    #[rpc_method(name = "ext_getStorageProof", blocking)]
+    pub fn get_storage_proof(
+        &self,
+        address: Address,
+        index: U256,
+        state: &mut ApiStateAccessor<S>,
+    ) -> RpcResult<GetProofResponse<S>> {
+        let storage = state.storage();
+        let account_slot_key = self.account_storage.slot_key(&(&address, &index));
+        let accessory_block_numbers_key = self.block_numbers.slot_key();
+        let (proof, slot_number, root_hash) = storage
+            .get_with_proof::<User>(account_slot_key)
+            .map_err(|err| {
+                tracing::warn!(error = ?err, "Error getting storage proof after retries");
+                into_rpc_error(err)
+            })?;
+
+        let accessory_values =
+            storage.get_accessory_unbound(accessory_block_numbers_key, Some(slot_number));
+        let Some(block_number_slot_value) = accessory_values.as_ref() else {
+            tracing::error!(
+                %slot_number,
+                "Missing evm.block_numbers while building storage proof response. This is a bug, block numbers must always be set."
+            );
+            return Err(into_rpc_error(format!(
+                "evm.block_numbers returned None at slot {slot_number}."
+            )));
+        };
+
+        let block_number = *self
+            .block_numbers
+            .decode_unwrap(block_number_slot_value)
+            .end();
+        let block_number = block_number.saturating_add(config_value!("STATE_ROOT_DELAY_BLOCKS")); // Add state root delay blocks to get the state root for the block number
+        Ok(GetProofResponse {
+            proof,
+            state_root: root_hash,
+            state_root_block_number: block_number,
+        })
+    }
+
     /// Handler for: `eth_getTransactionCount`
     #[rpc_method(name = "eth_getTransactionCount")]
     pub fn get_transaction_count(
@@ -182,9 +244,10 @@ where
     ///
     /// This endpoint helps wallets and users determine appropriate gas prices
     /// by exposing the rollup's EIP-1559 style base fee history.
-    #[rpc_method(name = "eth_feeHistory")]
+    #[rpc_method(name = "eth_feeHistory", blocking)]
     pub fn fee_history(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_count: U64,
         newest_block: BlockNumberOrTag,
         reward_percentiles: Option<Vec<f64>>,
@@ -203,6 +266,7 @@ where
             block_count,
             newest_block,
             reward_percentiles.as_deref(),
+            HeadView::from_extensions(ext),
             state,
         )?)
     }
@@ -211,10 +275,11 @@ where
     #[rpc_method(name = "eth_getTransactionByHash")]
     pub fn get_transaction_by_hash(
         &self,
+        ext: &jsonrpsee::Extensions,
         hash: B256,
         state: &mut ApiStateAccessor<S>,
     ) -> RpcResult<Option<Transaction>> {
-        let transaction = self.get_transaction(hash, state);
+        let transaction = self.get_transaction(hash, HeadView::from_extensions(ext), state);
         trace!(
             %hash,
             ?transaction,
@@ -228,6 +293,7 @@ where
     #[rpc_method(name = "eth_getTransactionByBlockHashAndIndex")]
     pub fn get_transaction_by_block_hash_and_index(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_hash: B256,
         index: U64,
         state: &mut ApiStateAccessor<S>,
@@ -238,12 +304,15 @@ where
             method = "eth_getTransactionByBlockHashAndIndex",
             "EVM module JSON-RPC request"
         );
-        let maybe_block =
-            match self.get_maybe_sealed_block_by_id(BlockId::Hash(block_hash.into()), state) {
-                Ok(block) => block,
-                Err(EthApiError::HeaderNotFound(_)) => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
+        let maybe_block = match self.get_maybe_sealed_block_by_id(
+            BlockId::Hash(block_hash.into()),
+            HeadView::from_extensions(ext),
+            state,
+        ) {
+            Ok(block) => block,
+            Err(EthApiError::HeaderNotFound(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
         let Some(block) = maybe_block else {
             return Ok(None);
         };
@@ -254,6 +323,7 @@ where
     #[rpc_method(name = "eth_getTransactionByBlockNumberAndIndex")]
     pub fn get_transaction_by_block_number_and_index(
         &self,
+        ext: &jsonrpsee::Extensions,
         block: BlockNumberOrTag,
         index: U64,
         state: &mut ApiStateAccessor<S>,
@@ -264,7 +334,11 @@ where
             method = "eth_getTransactionByBlockNumberAndIndex",
             "EVM module JSON-RPC request"
         );
-        let maybe_block = self.get_maybe_sealed_block_by_id(BlockId::Number(block), state)?;
+        let maybe_block = self.get_maybe_sealed_block_by_id(
+            BlockId::Number(block),
+            HeadView::from_extensions(ext),
+            state,
+        )?;
         let Some(block) = maybe_block else {
             return Ok(None);
         };
@@ -272,9 +346,10 @@ where
     }
 
     /// Handler for: `eth_getBlockReceipts`
-    #[rpc_method(name = "eth_getBlockReceipts")]
+    #[rpc_method(name = "eth_getBlockReceipts", blocking)]
     pub fn get_block_receipts(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_id: Option<BlockId>,
         state: &mut ApiStateAccessor<S>,
     ) -> RpcResult<Option<Vec<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>>>>
@@ -284,13 +359,14 @@ where
             method = "eth_getBlockReceipts",
             "EVM module JSON-RPC request"
         );
-        Ok(self.get_receipts(block_id, state)?)
+        Ok(self.get_receipts(block_id, HeadView::from_extensions(ext), state)?)
     }
 
     /// Handler for: `eth_getTransactionReceipt`
     #[rpc_method(name = "eth_getTransactionReceipt")]
     pub fn get_transaction_receipt(
         &self,
+        ext: &jsonrpsee::Extensions,
         hash: B256,
         state: &mut ApiStateAccessor<S>,
     ) -> RpcResult<Option<TransactionReceipt<ReceiptEnvelope<LogWithExecutionTimestamp>>>> {
@@ -299,7 +375,7 @@ where
             method = "eth_getTransactionReceipt",
             "EVM module JSON-RPC request"
         );
-        Ok(self.get_receipt_by_hash(hash, state))
+        Ok(self.get_receipt_by_hash(hash, HeadView::from_extensions(ext), state))
     }
 
     /// Handler for: `eth_call`
@@ -323,8 +399,7 @@ where
     ///
     /// References:
     /// - Geth `doCall`: <https://github.com/ethereum/go-ethereum/blob/master/internal/ethapi/api.go>
-    /// - Reth `call`: <https://github.com/paradigmxyz/reth/blob/main/crates/rpc/rpc-eth-api/src/helpers/call.rs>
-    #[rpc_method(name = "eth_call")]
+    #[rpc_method(name = "eth_call", blocking)]
     pub fn eth_call(
         &self,
         request: TransactionRequest,
@@ -360,7 +435,7 @@ where
     ///
     /// See [`prepare_call_env`](crate::helpers::prepare_call_env) for the full
     /// affordability analysis and current divergence from geth.
-    #[rpc_method(name = "eth_createAccessList")]
+    #[rpc_method(name = "eth_createAccessList", blocking)]
     pub fn eth_create_access_list(
         &self,
         request: TransactionRequest,
@@ -385,12 +460,20 @@ where
             crate::helpers::prepare_call_env(&block_env, request, cfg.chain_spec.tx_gas_limit)?;
         let cfg_env =
             crate::executor::get_cfg_env(&block_env, &cfg, Some(super::get_cfg_env_template()));
-        let evm_db = self.db(maybe_archival_state.deref_mut());
-
         let mut inspector = AccessListInspector::new(initial_access_list);
-        let execution =
-            crate::executor::inspect(evm_db, &block_env, tx_env, cfg_env, &mut inspector)
-                .map_err(EthApiError::from)?;
+        let precompiles = self
+            .precompile_provider(None, maybe_archival_state.deref_mut())
+            .map_err(|e| EthApiError::other(into_rpc_error(e)))?;
+        let evm_db = self.db(maybe_archival_state.deref_mut());
+        let execution = crate::executor::inspect(
+            evm_db,
+            &block_env,
+            tx_env,
+            cfg_env,
+            &mut inspector,
+            precompiles,
+        )
+        .map_err(EthApiError::from)?;
 
         let (gas_used, error) = match execution.result {
             ExecutionResult::Success { gas_used, .. } => (U256::from(gas_used), None),
@@ -412,18 +495,26 @@ where
     /// Handler for: `eth_blockNumber`.
     /// Returns pending block if it has any transactions.
     /// This is in line with sovereign rollup `pending` == `latest` semantics.
+    /// With [`HeadView::SealedOnly`], returns the newest sealed block instead.
     #[rpc_method(name = "eth_blockNumber")]
-    pub fn block_number(&self, state: &mut ApiStateAccessor<S>) -> RpcResult<U256> {
+    pub fn block_number(
+        &self,
+        ext: &jsonrpsee::Extensions,
+        state: &mut ApiStateAccessor<S>,
+    ) -> RpcResult<U256> {
         trace!(method = "eth_blockNumber", "EVM module JSON-RPC request");
-        Ok(U256::from(
-            self.resolve_block_number(BlockNumberOrTag::Latest, state),
-        ))
+        Ok(U256::from(self.resolve_block_number(
+            BlockNumberOrTag::Latest,
+            HeadView::from_extensions(ext),
+            state,
+        )))
     }
 
     /// Handler for `debug_traceBlockByNumber`
-    #[rpc_method(name = "debug_traceBlockByNumber")]
+    #[rpc_method(name = "debug_traceBlockByNumber", blocking)]
     pub fn debug_trace_block_by_number(
         &self,
+        ext: &jsonrpsee::Extensions,
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
         state: &mut ApiStateAccessor<S>,
@@ -432,19 +523,30 @@ where
             method = "debug_traceBlockByNumber",
             "EVM module JSON-RPC request"
         );
-        Ok(self.trace_block_by_number(block, opts.unwrap_or_default(), state)?)
+        Ok(self.trace_block_by_number(
+            block,
+            opts.unwrap_or_default(),
+            HeadView::from_extensions(ext),
+            state,
+        )?)
     }
 
     /// Handler for: `debug_traceTransaction`
-    #[rpc_method(name = "debug_traceTransaction")]
+    #[rpc_method(name = "debug_traceTransaction", blocking)]
     pub fn debug_trace_transaction(
         &self,
+        ext: &jsonrpsee::Extensions,
         tx_hash: B256,
         opts: Option<GethDebugTracingOptions>,
         state: &mut ApiStateAccessor<S>,
     ) -> RpcResult<GethTrace> {
         trace!(method = "debug_traceTransaction", %tx_hash, "EVM module JSON-RPC request");
-        Ok(self.trace_transaction(tx_hash, opts.unwrap_or_default(), state)?)
+        Ok(self.trace_transaction(
+            tx_hash,
+            opts.unwrap_or_default(),
+            HeadView::from_extensions(ext),
+            state,
+        )?)
     }
 
     // ========== web3 namespace ==========
@@ -499,6 +601,7 @@ where
     #[rpc_method(name = "eth_getBlockTransactionCountByNumber")]
     pub fn get_block_transaction_count_by_number(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_id: Option<BlockId>,
         state: &mut ApiStateAccessor<S>,
     ) -> RpcResult<Option<U64>> {
@@ -507,8 +610,17 @@ where
             method = "eth_getBlockTransactionCountByNumber",
             "EVM module JSON-RPC request"
         );
-        let block = self.get_maybe_synthetic_block_for_rpc(block_id, false.into(), state)?;
-        Ok(block.map(|b| U64::from(b.transactions.len())))
+        let result = self
+            .get_maybe_sealed_block_by_id(
+                block_id.unwrap_or_else(BlockId::latest),
+                HeadView::from_extensions(ext),
+                state,
+            )
+            .map(|block| {
+                block
+                    .map(|b| U64::from(b.transactions_end().saturating_sub(b.transactions_start())))
+            })?;
+        Ok(result)
     }
 
     /// Handler for: `eth_getBlockTransactionCountByHash`
@@ -516,6 +628,7 @@ where
     #[rpc_method(name = "eth_getBlockTransactionCountByHash")]
     pub fn get_block_transaction_count_by_hash(
         &self,
+        ext: &jsonrpsee::Extensions,
         block_hash: B256,
         state: &mut ApiStateAccessor<S>,
     ) -> RpcResult<Option<U64>> {
@@ -524,14 +637,17 @@ where
             method = "eth_getBlockTransactionCountByHash",
             "EVM module JSON-RPC request"
         );
-        let maybe_block =
-            match self.get_maybe_sealed_block_by_id(BlockId::Hash(block_hash.into()), state) {
-                Ok(block) => block,
-                // For synthetic hashes that are not in cache, this endpoint should behave
-                // like unknown block hash and return `null` instead of an RPC error.
-                Err(EthApiError::HeaderNotFound(_)) => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
+        let maybe_block = match self.get_maybe_sealed_block_by_id(
+            BlockId::Hash(block_hash.into()),
+            HeadView::from_extensions(ext),
+            state,
+        ) {
+            Ok(block) => block,
+            // For synthetic hashes that are not in cache, this endpoint should behave
+            // like unknown block hash and return `null` instead of an RPC error.
+            Err(EthApiError::HeaderNotFound(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
 
         Ok(maybe_block.map(|block| {
             U64::from(
@@ -546,9 +662,10 @@ where
 /// Methods that are NOT auto-registered via `#[rpc_gen]`.
 /// `eth_estimate_gas` is registered by `sov-ethereum` which wraps it with
 /// paymaster-aware affordability checks.
-impl<S: Spec> Evm<S>
+impl<S: Spec, P> Evm<S, P>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: crate::precompiles::EvmPrecompileSet<S>,
 {
     /// Validates request-shape and base-fee rules for `eth_estimateGas` before any
     /// transport-specific affordability checks run.
@@ -617,14 +734,15 @@ where
     }
 }
 
-fn get_transaction_for_block_index<S: Spec>(
-    evm: &Evm<S>,
+fn get_transaction_for_block_index<S: Spec, P>(
+    evm: &Evm<S, P>,
     block: crate::MaybeSealedBlock,
     index: u64,
     state: &mut ApiStateAccessor<S>,
 ) -> Result<Option<Transaction>, EthApiError>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: crate::precompiles::EvmPrecompileSet<S>,
 {
     let tx_count = block
         .transactions_end()

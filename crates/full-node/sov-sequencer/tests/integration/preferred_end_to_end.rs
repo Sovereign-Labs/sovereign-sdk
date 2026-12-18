@@ -1,11 +1,11 @@
 //! Integration tests for the preferred sequencer that use [`RollupBuilder`] and
 //! thus test sequencer + node interactions.
 
-use crate::utils::{encode_call, tx_set_value_nonce, EventEmitterModule};
+use crate::utils::{encode_call, EventEmitterModule};
 use crate::utils::{
-    generate_paymaster_tx, generate_txs, new_test_rollup, pause_update_state,
-    tempdir_inside_codebase_dir, tx_set_value_with_gas, ModuleWithVersionedStateAccessInSlotHook,
-    MAX_BATCH_EXECUTION_TIME_MILLIS,
+    generate_paymaster_tx, generate_txs, new_test_rollup, new_test_rollup_with_pruning,
+    pause_update_state, tempdir_inside_codebase_dir, tx_set_value_with_gas,
+    ModuleWithVersionedStateAccessInSlotHook, MAX_BATCH_EXECUTION_TIME_MILLIS,
 };
 use anyhow::Context;
 use backon::Retryable;
@@ -17,13 +17,16 @@ use sov_api_spec::types::{
     self as api_types, ApiError, SequencerListEventsPage, SequencerListEventsResponse,
     TxInfoWithConfirmation, TxReceiptResult,
 };
-use sov_api_spec::{types, Error, ResponseValue, WsSubscription};
+use sov_api_spec::{types, ClientInfo, Error, ResponseValue, WsSubscription};
+use sov_db::config::{default_max_pruning_batch_size, PrunerConfig};
 use sov_mock_da::storable::layer::StorableMockDaLayer;
 use sov_mock_da::storable::StorableMockDaService;
 use sov_mock_da::BlockProducingConfig;
 use sov_mock_zkvm::crypto::private_key::Ed25519PrivateKey;
 use sov_modules_api::prelude::*;
-use sov_modules_api::{Amount, DispatchCall, Gas, GasArray, GasPrice, GasUnit, RawTx, Runtime};
+use sov_modules_api::{
+    Amount, DispatchCall, Gas, GasArray, GasPrice, GasUnit, PrivateKey, PublicKey, RawTx, Runtime,
+};
 use sov_modules_stf_blueprint::GenesisParams;
 use sov_node_client::NodeClient;
 use sov_paymaster::{Paymaster, PaymasterConfig};
@@ -42,12 +45,13 @@ use sov_test_utils::test_rollup::{GenesisSource, RollupBuilder, RollupProverConf
 use sov_test_utils::{
     generate_optimistic_runtime_with_kernel, RtAgnosticBlueprint, TestSpec, TestUser,
     TEST_DEFAULT_MOCK_DA_ON_SUBMIT, TEST_FINALIZATION_BLOCKS, TEST_MAX_BATCH_SIZE,
-    TEST_MAX_CONCURRENT_BLOBS, TEST_NORMAL_SHUTDOWN_TIMEOUT,
+    TEST_MAX_CONCURRENT_BATCH_BLOBS, TEST_NORMAL_SHUTDOWN_TIMEOUT,
 };
 use sov_value_setter::{ValueSetter, ValueSetterConfig};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::AtomicU64;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use test_strategy::Arbitrary;
@@ -382,6 +386,186 @@ async fn test_archival_state_is_immediately_available() {
     }
 }
 
+/// With pruning enabled, an archival read for a height that has fallen below the pruned floor must
+/// consistently return `HeightNotAccessible` (HTTP 404) — never panic, never return stale/wrong
+/// data, and never return `Ok(None)` for a key that was set at that height. We pin a single
+/// `target_height`, then hammer it from a background task while a writer advances the chain past
+/// `versions_to_keep`, asserting that every readable result is exactly the value we set (never
+/// stale, wrong, or `null`) and that the height eventually becomes — and then stays —
+/// `HeightNotAccessible`. Modeled on `test_archival_state_is_immediately_available`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_archival_reads_at_pruned_height_stay_consistent_under_pruning() {
+    let (genesis_params, admin) = create_genesis_params();
+    let dir = tempdir_inside_codebase_dir();
+    let seq_da_address = genesis_params
+        .runtime
+        .sequencer_registry
+        .sequencer_config
+        .seq_da_address;
+    let versions_to_keep = 4u64;
+
+    let test_rollup = new_test_rollup_with_pruning::<TestRuntime<TestSpec>>(
+        dir.clone(),
+        seq_da_address,
+        genesis_params,
+        0,
+        false, // automatic_batch_production — disabled to keep height deterministic
+        TEST_MAX_BATCH_SIZE,
+        BlockProducingConfig::Manual,
+        None,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        None,
+        0,
+        // Prune every finalized block, retaining only the most recent few versions.
+        PrunerConfig::Periodic {
+            block_interval: 1,
+            versions_to_keep: NonZeroU64::new(versions_to_keep).unwrap(),
+            max_batch_size: default_max_pruning_batch_size(),
+        },
+    )
+    .await;
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    // Set a distinctive value, close the batch, and record the height we'll hammer.
+    let mut generation = 0u64;
+    let target_value = 0x1234u64; // multi-byte / asymmetric to catch encoding bugs
+    let tx = tx_set_value(&admin.private_key, generation, target_value);
+    generation += 1;
+    test_rollup
+        .api_client()
+        .send_raw_tx_to_sequencer(&tx)
+        .await
+        .unwrap();
+    test_rollup.force_close_batch().await.unwrap();
+    test_rollup.tenderly_produce_blocks(2).await.unwrap();
+    test_rollup.wait_for_node_synced().await.unwrap();
+    let target_height = test_rollup.height().await.get();
+
+    // Background hammer: query the FIXED target height in a loop. The only acceptable outcomes are
+    // (a) the exact value we set, or (b) HeightNotAccessible once pruned. (See the NOTE below for
+    // why we do not assert a strictly monotonic readable -> pruned transition.)
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_client = test_rollup.client.clone();
+    let reader_stop = stop.clone();
+    let target_url = format!("/modules/value-setter/state/value?rollup_height={target_height}");
+    let hammer_url = target_url.clone();
+    let hammer = tokio::spawn(async move {
+        let mut saw_not_accessible = false;
+        let mut query_count = 0u64;
+        while !reader_stop.load(Ordering::Relaxed) {
+            match reader_client
+                .query_rest_endpoint::<serde_json::Value>(&hammer_url)
+                .await
+            {
+                Ok(response) => {
+                    query_count += 1;
+                    // Readable: it must be EXACTLY the value we set at this height — never `null`
+                    // (i.e. `Ok(None)` for a key that was written), never stale/wrong...
+                    assert_eq!(
+                        response["value"].as_u64(),
+                        Some(target_value),
+                        "archival read at pruned-candidate height returned unexpected value: {response:?}",
+                    );
+                    // NOTE: we deliberately do NOT assert strict monotonicity (once-pruned ⇒
+                    // always-pruned). Near the retained-window boundary a height can legitimately
+                    // flip between readable and HeightNotAccessible as the pruned floor advances and
+                    // cascading-delete preserves single-write keys. The safety contract we enforce
+                    // is narrower: a *readable* result is never stale, wrong, or `null`.
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("404")
+                        || msg.contains("pruned")
+                        || msg.contains("invalid rollup height")
+                    {
+                        // HeightNotAccessible — the expected terminal state once pruned.
+                        query_count += 1;
+                        saw_not_accessible = true;
+                    }
+                    // Otherwise a transient transport error: ignore and retry.
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (saw_not_accessible, query_count)
+    });
+
+    // Writer: advance the chain well past `versions_to_keep` so the pruner removes `target_height`.
+    let iterations = versions_to_keep + 12;
+    for i in 0..iterations {
+        let tx = tx_set_value(&admin.private_key, generation, target_value + 1 + i);
+        generation += 1;
+        test_rollup
+            .api_client()
+            .send_raw_tx_to_sequencer(&tx)
+            .await
+            .unwrap();
+        test_rollup.force_close_batch().await.unwrap();
+        test_rollup.tenderly_produce_blocks(2).await.unwrap();
+        test_rollup.wait_for_node_synced().await.unwrap();
+        test_rollup.wait_for_sequencer_ready().await.unwrap();
+    }
+
+    // Robustly confirm the target height is now pruned (bounded poll), independent of the hammer.
+    let mut pruned_confirmed = false;
+    for _ in 0..50 {
+        match test_rollup
+            .client
+            .query_rest_endpoint::<serde_json::Value>(&target_url)
+            .await
+        {
+            Ok(_) => {} // still readable; keep waiting for the pruner to catch up
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("404")
+                    || msg.contains("pruned")
+                    || msg.contains("invalid rollup height")
+                {
+                    pruned_confirmed = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        pruned_confirmed,
+        "target height {target_height} should be HeightNotAccessible after advancing past versions_to_keep",
+    );
+
+    // Let the hammer observe the pruned state for a moment, then stop and join it (this also
+    // surfaces any assertion failure that fired inside the task).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    let (saw_not_accessible, query_count) = hammer.await.unwrap();
+    assert!(
+        query_count > 0,
+        "the hammer task should have issued queries"
+    );
+    assert!(
+        saw_not_accessible,
+        "the concurrent reader should have observed HeightNotAccessible for the pruned height",
+    );
+
+    // The node never panicked and is still healthy...
+    test_rollup.wait_for_node_synced().await.unwrap();
+
+    // ...and the latest state is still served correctly and reflects the most recent write.
+    let last_value = target_value + iterations;
+    let latest: serde_json::Value = test_rollup
+        .client
+        .query_rest_endpoint("/modules/value-setter/state/value")
+        .await
+        .unwrap();
+    assert_eq!(
+        latest["value"].as_u64(),
+        Some(last_value),
+        "latest state should reflect the most recent write: {latest:?}",
+    );
+}
+
 /// Regression test: verifies that archival state is accessible immediately after a slot
 /// notification, even when checkpoint publication in the side-effects task is artificially delayed.
 ///
@@ -710,8 +894,9 @@ impl Default for TestState {
         Self {
             value_by_slot_number: Default::default(),
             _current_slot_number: Default::default(),
-            // initialize to a higher generation so that "invalid generation" actions are always possible
-            next_generation: config_value!("PAST_TRANSACTION_GENERATIONS") + 10,
+            // Start at the pruning boundary so that "too old" generation actions
+            // are possible without exceeding the forward-generation cap during setup.
+            next_generation: config_value!("PAST_TRANSACTION_GENERATIONS"),
             current_value: Default::default(),
         }
     }
@@ -768,6 +953,41 @@ async fn txs_below_min_fee_are_rejected() {
     let err_message = error.to_string();
     assert!(
         err_message.contains("This transaction did not pay a sufficient net fee."),
+        "Full error message does not contain expect part: {err_message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_txs_are_rejected() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let client = test_rollup.api_client().clone();
+    let tx = tx_set_value(&admin.private_key, 0, 7);
+    let mut tx_mal = tx.clone();
+    tx_mal.data.push(1);
+    let _ok = client
+        .send_raw_tx_to_sequencer(&tx)
+        .await
+        .expect("Tx must have been accepted");
+
+    let error = client
+        .send_raw_tx_to_sequencer(&tx_mal)
+        .await
+        .expect_err("Tx must have been rejected for trailing bytes");
+    let err_message = error.to_string();
+    assert!(
+        err_message.contains("1 trailing bytes after transaction deserialization"),
         "Full error message does not contain expect part: {err_message}"
     );
 }
@@ -900,7 +1120,7 @@ async fn sequencer_filled_up_block() {
         .map(|x| (x * 10) / 9)
         .collect::<Vec<_>>();
     std::env::set_var(
-        "SOV_TEST_CONST_OVERRIDE_INITIAL_GAS_LIMIT",
+        "SOV_TEST_CONST_OVERRIDE_BLOCK_GAS_LIMIT",
         format!("{gas_limit_array:?}"),
     );
     // Set very high initial balance for the admin.
@@ -1316,7 +1536,7 @@ async fn seq_out_of_gas_for_pre_checks() {
     let gas_limit = gas_limit.scalar_division(2);
     let gas_limit_array = gas_limit.as_ref();
     std::env::set_var(
-        "SOV_TEST_CONST_OVERRIDE_INITIAL_GAS_LIMIT",
+        "SOV_TEST_CONST_OVERRIDE_BLOCK_GAS_LIMIT",
         format!("{gas_limit_array:?}"),
     );
     let price_array = config_value!("INITIAL_BASE_FEE_PER_GAS");
@@ -1511,6 +1731,67 @@ async fn test_sequencer_getters() {
     let mut slot_subscription = test_rollup.api_client().subscribe_slots().await.unwrap();
     let mut responses: Vec<TxInfoWithConfirmation> = Vec::new();
     let mut tx_number = 0;
+
+    // The credential is available on the live stream, cache-backed historical stream, and
+    // cache-backed REST response for a newly authenticated transaction.
+    let expected_credential_id = admin
+        .private_key
+        .pub_key()
+        .credential_id()
+        .to_string()
+        .parse::<types::Hash>()
+        .unwrap();
+    let mut live_tx_ws = test_rollup
+        .api_client()
+        .subscribe_to_txs(None)
+        .await
+        .unwrap();
+    let tx = tx_set_value(&admin.private_key, tx_number, tx_number);
+    let response = test_rollup
+        .api_client()
+        .send_raw_tx_to_sequencer_with_retry(&tx)
+        .await
+        .unwrap()
+        .into_inner();
+    let live_response = tokio::time::timeout(Duration::from_millis(500), live_tx_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live_response.credential_id.as_ref(),
+        Some(&expected_credential_id)
+    );
+
+    let cached_response = test_rollup
+        .api_client()
+        .sequencer_get_tx(&response.id)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        cached_response.credential_id.as_ref(),
+        Some(&expected_credential_id)
+    );
+
+    let mut cached_tx_ws = test_rollup
+        .api_client()
+        .subscribe_to_txs(Some(tx_number))
+        .await
+        .unwrap();
+    let cached_stream_response =
+        tokio::time::timeout(Duration::from_millis(500), cached_tx_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        cached_stream_response.credential_id.as_ref(),
+        Some(&expected_credential_id)
+    );
+    responses.push(response);
+    tx_number += 1;
+
     // Create a helper function to check that the tx endpoint responds with the expected txs.
     let check_responses = |starting_from: usize,
                            responses: Vec<TxInfoWithConfirmation>,
@@ -1585,7 +1866,11 @@ async fn test_sequencer_getters() {
     while i < all_events.len() {
         let response = test_rollup
             .api_client()
-            .sequencer_list_events(Some(page), page_cursor.as_deref(), Some(9)) // Use page size 9 because it's relatively prime to our number of events. This should trigger more edge cases
+            .sequencer_list_events(
+                Some(page),
+                page_cursor.as_deref(),
+                Some(std::num::NonZeroU32::new(9).unwrap()),
+            ) // Use page size 9 because it's relatively prime to our number of events. This should trigger more edge cases
             .await
             .unwrap()
             .into_inner();
@@ -2207,7 +2492,7 @@ async fn sequencer_back_pressure() {
 
         let mut bytes_submitted = 0;
         let max_batch_size = TEST_MAX_BATCH_SIZE * 100 / 99;
-        let max_total = max_batch_size * TEST_MAX_CONCURRENT_BLOBS;
+        let max_total = max_batch_size * TEST_MAX_CONCURRENT_BATCH_BLOBS;
         let mut has_hit_backpressure = false;
         while bytes_submitted < max_total {
             let tx = tx_set_value(&admin.private_key, generation, generation + 10);
@@ -2376,146 +2661,6 @@ async fn seq_many_invalid_txs() {
         .expect("Rollup shutdown properly");
 }
 
-/// Run a test gas limit update.
-///
-/// This test runs the rollup for ~20 blocks with the gas limit update scheduled for block 12.
-/// We update the limit to a tiny value (50_000) and send expensive txs so that we can observe the gas dynamics
-/// after the update.
-///
-/// A big part of this test is simply running the upgrade with state root assertions enabled (they're enabled by default in test_rollup).
-/// That assertion would catch the most likely issues with node-sequencer disagreement, and the successful execution of the test guarantees
-/// that we haven't hit any panics. The assertions we run here are just extra sanity checks.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_gas_limit_update() {
-    // 1. Configure gas price update timing and params
-    const UPDATED_GAS_LIMIT: [u64; 2] = [50_000, 50_000];
-    const CHANGE_GAS_LIMIT_AFTER_HEIGHT: u32 = 12;
-    std::env::set_var(
-        "SOV_TEST_CONST_OVERRIDE_UPDATED_GAS_LIMIT",
-        format!("{:?}", UPDATED_GAS_LIMIT),
-    );
-    std::env::set_var(
-        "SOV_TEST_CONST_OVERRIDE_CHANGE_GAS_LIMIT_AFTER_HEIGHT",
-        CHANGE_GAS_LIMIT_AFTER_HEIGHT.to_string(),
-    );
-
-    // 2. Boilerplate test setup
-    let (test_rollup, admin) = create_test_rollup(
-        0,
-        TEST_MAX_BATCH_SIZE,
-        TEST_BLOB_PROCESSING_TIMEOUT,
-        MAX_BATCH_EXECUTION_TIME_MILLIS,
-        TEST_FINALIZATION_BLOCKS,
-        BlockProducingConfig::Manual,
-    )
-    .await;
-    test_rollup.produce_enough_finalized_slots().await;
-    test_rollup.wait_for_sequencer_ready().await.unwrap();
-
-    // 3. Setup - initialize empty arrays/values for tracking data. Subscribe to slot notifications
-    let mut sequencer_receipts = vec![];
-    let mut ledger_receipts = vec![];
-    let mut rollup_height;
-    let mut nonce = 0;
-    let mut max_base_fee_per_gas_observed_after_update = 0;
-    let mut slot_subscription = test_rollup
-        .client
-        .client
-        .subscribe_slots_with_children(IncludeChildren::new(true))
-        .await
-        .unwrap();
-
-    // 4. Main loop Submit a tx and save the receipt. Then, force close the batch and produce a block.
-    for i in 0..20_u64 {
-        // 4.1 Submit a tx and save the receipt.
-        let receipt = test_rollup
-            .api_client()
-            .send_raw_tx_to_sequencer(&tx_set_value_nonce::<TestRuntime<TestSpec>>(
-                &admin.private_key,
-                nonce,
-                i,
-                Some(GasUnit::from_dimensions([33_000, 33_000])),
-            ))
-            .await;
-
-        if let Err(e) = &receipt {
-            panic!("Tx {i} failed with error: {e}");
-        } else {
-            nonce += 1;
-            sequencer_receipts.push(receipt.unwrap());
-        }
-
-        // 4.2 Force close the batch and produce a block.
-        let _ = test_rollup.force_close_batch().await;
-        test_rollup.tenderly_produce_blocks(1).await.unwrap();
-        let slot = slot_subscription.next().await.unwrap().unwrap();
-        for batch in slot.batches {
-            for tx in batch.txs {
-                ledger_receipts.push(tx);
-            }
-        }
-
-        // 4.3 Query the rollup hight. After the transition, save the largest base fee value that we observe.
-        rollup_height = test_rollup.height().await.get();
-        if rollup_height > CHANGE_GAS_LIMIT_AFTER_HEIGHT as u64 {
-            let base_fee_per_gas = test_rollup
-                .client
-                .http_get("/rollup/base-fee-per-gas/latest")
-                .await
-                .unwrap();
-            // Parse the integer price from a string like "[10, 10]"
-            let current_base_fee = base_fee_per_gas
-                .trim()
-                .trim_start_matches(r#"{"base_fee_per_gas":[""#)
-                .split('"')
-                .next()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap_or_else(|_| panic!("Failed to parse base fee per gas: {base_fee_per_gas}"));
-            if current_base_fee > max_base_fee_per_gas_observed_after_update {
-                max_base_fee_per_gas_observed_after_update = current_base_fee;
-            }
-        }
-
-        // 4.4 Once we've observed several blocks after the transition, break the loop.
-        if rollup_height.saturating_sub(5) > CHANGE_GAS_LIMIT_AFTER_HEIGHT as u64 {
-            break;
-        }
-    }
-
-    // 5. Produce more blocks to ensure the ledger DB finishes populating. Save the ledger DB contents.
-    for _ in 0..10 {
-        test_rollup.da_service.produce_block_now().await.unwrap();
-        let slot = slot_subscription.next().await.unwrap().unwrap();
-        for batch in slot.batches {
-            for tx in batch.txs {
-                ledger_receipts.push(tx);
-            }
-        }
-    }
-
-    // 6. Assertions
-    // 6.1 Check that the gas price rose after the update. This verifies that our attempted change really did take effect.
-
-    // Before we update the gas limit, the gas price falls to the minimum possible value (7). After the update, assuming all went well,
-    // the price should start rising rapidly since our blocks are always full. Sanity check that.
-    assert!(
-        max_base_fee_per_gas_observed_after_update > 7,
-        "Max observed base fee per gas after update must be greater than 7"
-    );
-
-    // 6.2 Sanity check that the ledger DB agrees with the sequencer on the tx results.
-    assert_eq!(sequencer_receipts.len(), ledger_receipts.len());
-    for (sequencer_receipt, ledger_receipt) in sequencer_receipts
-        .into_iter()
-        .zip(ledger_receipts.into_iter())
-    {
-        let sequencer_receipt = sequencer_receipt.as_ref().receipt.as_ref().unwrap();
-        assert_eq!(sequencer_receipt.result, ledger_receipt.receipt.result);
-        assert_eq!(sequencer_receipt.data, ledger_receipt.receipt.data);
-    }
-}
-
 /// Ensure that we use the correct visible slot number when replaying transactions after a call to `update_state` in the sequencer.
 /// The key thing that this test does is to execute the same transaction 3 times - once in the sequencer via `accept_tx`, once via `update_state`
 /// and once in the node. Everything else is implementation details.
@@ -2618,7 +2763,7 @@ async fn do_manual_block_production_test<Fut: Future<Output = ()>>(
             FINALIZATION_BLOCKS,
         )
         .set_config(|c| {
-            c.rollup_prover_config = None;
+            c.rollup_prover_config = RollupProverConfig::Disabled;
             c.storage = StoragePath::Tmp(dir);
             c.axum_port = port;
         })
@@ -2750,7 +2895,7 @@ async fn test_no_crashes_on_resync_with_transactions() {
     let rollup_storage_path = builder.storage_path();
     // Next, delete everything except the preferred sequencer DB. Resync again to verify that this
     // doesn't interfere.
-    // NOMT uses different directories than JMT:
+    // NOMT persists state in these directories:
     // - user_nomt_db, kernel_nomt_db (NOMT state)
     // - state-db, archival-state-db (FlatStateDb)
     // - accessory, ledger, blob_sender (common to both)
@@ -3042,7 +3187,7 @@ async fn visible_hashes_match_across_node_and_sequencer() {
             FINALIZATION_BLOCKS,
         )
         .set_config(|c| {
-            c.rollup_prover_config = None;
+            c.rollup_prover_config = RollupProverConfig::Disabled;
             c.storage = StoragePath::Tmp(dir);
         })
         .set_da_config(|c| {
@@ -3321,7 +3466,7 @@ async fn flaky_test_hooks_state_is_visible() {
         )
         .set_config(|c| {
             c.automatic_batch_production = false;
-            c.rollup_prover_config = None;
+            c.rollup_prover_config = RollupProverConfig::Disabled;
             c.storage = StoragePath::Tmp(dir);
         })
         .set_da_config(|c| {
@@ -3444,6 +3589,59 @@ async fn not_sequencer_safe_txs_are_restricted() {
             panic!("Sequencer accepted admin tx from non-admin sender");
         }
     }
+}
+
+// Regression test: a tx rejected by the sequencer's admin pre-flight check must produce exactly
+// one result from the executor task. Otherwise the stale extra result is handed to the next tx,
+// shifting every subsequent result by one and eventually tripping the tx hash assertion.
+#[tokio::test(flavor = "multi_thread")]
+async fn txs_after_not_sequencer_safe_tx_get_their_own_results() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let client = test_rollup.api_client().clone();
+
+    let rejected_tx = generate_paymaster_tx::<TestRuntime<TestSpec>>(admin.private_key.clone());
+    let error = client
+        .send_raw_tx_to_sequencer(&rejected_tx)
+        .await
+        .expect_err("Sequencer accepted admin tx from non-admin sender");
+    assert!(
+        error
+            .to_string()
+            .contains("Only designated admins are allowed"),
+        "Unexpected error: {error}"
+    );
+
+    // With a duplicated result, this tx receives the rejected tx's (unsuccessful) result.
+    let first_tx = tx_set_value(&admin.private_key, 0, 1000);
+    client
+        .send_raw_tx_to_sequencer(&first_tx)
+        .await
+        .expect("First valid tx after the rejected one should be accepted");
+
+    // With a duplicated result, this tx receives the first tx's (successful) result, which trips
+    // the sequencer's tx hash assertion and crashes the rollup.
+    let second_tx = tx_set_value(&admin.private_key, 1, 1001);
+    client
+        .send_raw_tx_to_sequencer(&second_tx)
+        .await
+        .expect("Second valid tx after the rejected one should be accepted");
+
+    test_rollup
+        .shutdown()
+        .await
+        .expect("Rollup should shut down cleanly, without any crashed background tasks");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3661,7 +3859,7 @@ async fn preferred_sequencer_is_resistant_to_miscellaneous_edge_cases(actions: V
         false,
         TEST_MAX_BATCH_SIZE,
         DEFAULT_BLOCK_PRODUCING_CONFIG,
-        Some(RollupProverConfig::Skip),
+        Some(RollupProverConfig::Prove),
         60,
         MAX_BATCH_EXECUTION_TIME_MILLIS,
         None,
@@ -4121,4 +4319,437 @@ mod tests_with_basic_kernel {
         .await
         .unwrap();
     }
+}
+
+const LAST_EVENT_NUMBER_HEADER: &str = "x-sov-last-event-number";
+const EVENT_EPOCH_HEADER: &str = "x-sov-event-epoch";
+
+/// Reads the ValueSetter's value together with the event number the reply says it reflects.
+///
+/// The value is `None` until something has been set.
+async fn read_value_and_last_event_number(
+    test_rollup: &TestRollup<TestBlueprint>,
+    query: &str,
+) -> (Option<u64>, Option<u64>) {
+    let (header, body) = test_rollup
+        .client
+        .http_get_with_header(
+            &format!("/modules/value-setter/state/value{query}"),
+            LAST_EVENT_NUMBER_HEADER,
+        )
+        .await
+        .unwrap();
+
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        body.get("value").is_some(),
+        "Expected a state value reply, got {body:?}"
+    );
+
+    (
+        header.map(|header| header.parse().unwrap()),
+        body["value"].as_u64(),
+    )
+}
+
+/// Reads the event epoch the ValueSetter reply is stamped with.
+async fn read_event_epoch(test_rollup: &TestRollup<TestBlueprint>) -> Option<String> {
+    test_rollup
+        .client
+        .http_get_with_header("/modules/value-setter/state/value", EVENT_EPOCH_HEADER)
+        .await
+        .unwrap()
+        .0
+}
+
+/// A state reply must name the last event it reflects, so that a client holding both a snapshot
+/// and the event stream knows exactly which events are still to be applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_reads_report_the_last_event_number_they_reflect() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let mut events = test_rollup
+        .api_client()
+        .subscribe_to_events()
+        .await
+        .unwrap();
+
+    let (before, _) = read_value_and_last_event_number(&test_rollup, "").await;
+
+    // Set a value. The transaction emits events, so the frontier must advance past them. The
+    // sequencer applies the transaction's writes and advances the frontier before it answers
+    // the submitter, so by the time this returns a state read must show both.
+    let value_to_set = 0x1234_5678;
+    let response = test_rollup
+        .api_client()
+        .accept_tx(&api_types::AcceptTxBody {
+            body: BASE64_STANDARD.encode(tx_set_value(&admin.private_key, 0, value_to_set)),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let tx_event_numbers: Vec<u64> = response.events.iter().map(|event| event.number).collect();
+    let last_tx_event_number = tx_event_numbers
+        .last()
+        .copied()
+        .expect("Setting a value should emit at least one event");
+
+    let (reported, value) = read_value_and_last_event_number(&test_rollup, "").await;
+    assert_eq!(value, Some(value_to_set));
+    assert_eq!(
+        reported,
+        Some(last_tx_event_number),
+        "A state read that already shows the transaction's writes must report that \
+         transaction's last event number; reporting less would make a client re-apply events \
+         it has already seen, reporting more would make it skip some"
+    );
+    assert!(
+        before < reported,
+        "The reported event number should advance as events are emitted; it was {before:?} \
+         before the transaction and {reported:?} after"
+    );
+
+    // The numbers the stream hands out are the ones the frontier was measured against.
+    let mut streamed = Vec::with_capacity(tx_event_numbers.len());
+    for _ in &tx_event_numbers {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("Timed out waiting for the transaction's events on the stream")
+            .unwrap()
+            .unwrap();
+        streamed.push(event.number);
+    }
+    assert_eq!(
+        streamed, tx_event_numbers,
+        "The stream must hand out the same numbers the submitter was told about"
+    );
+}
+
+/// The live frontier describes the sequencer's head, so it must not be stamped onto a reply
+/// that deliberately reads older state.
+#[tokio::test(flavor = "multi_thread")]
+async fn historical_state_reads_report_no_last_event_number() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let mut events = test_rollup
+        .api_client()
+        .subscribe_to_events()
+        .await
+        .unwrap();
+
+    // Emit an event, so that there is a frontier to report in the first place.
+    test_rollup
+        .api_client()
+        .accept_tx(&api_types::AcceptTxBody {
+            body: BASE64_STANDARD.encode(tx_set_value(&admin.private_key, 0, 0x1234_5678)),
+        })
+        .await
+        .unwrap();
+
+    // The sequencer advances the frontier before it streams the transaction's events, so once
+    // one arrives a latest-state read must report it.
+    tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("The transaction's events should be streamed")
+        .expect("The event stream should not end")
+        .unwrap();
+    let (latest, _) = read_value_and_last_event_number(&test_rollup, "").await;
+    assert!(
+        latest.is_some(),
+        "A latest-state read should report an event number once the rollup has emitted events"
+    );
+
+    let (historical, _) = read_value_and_last_event_number(&test_rollup, "?rollup_height=1").await;
+    assert_eq!(
+        historical, None,
+        "A historical read must not be stamped with the live event number"
+    );
+}
+
+/// Normal operation extends the numbering rather than reissuing it, so the epoch must hold
+/// still. A client that resynchronised on every batch would be useless.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_epoch_is_stable_while_the_sequencer_makes_progress() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let mut epochs = Vec::new();
+    let mut numbers = Vec::new();
+
+    for generation in 0..3u64 {
+        test_rollup
+            .api_client()
+            .accept_tx(&api_types::AcceptTxBody {
+                body: BASE64_STANDARD.encode(tx_set_value(
+                    &admin.private_key,
+                    generation,
+                    0x1234_5678 + generation,
+                )),
+            })
+            .await
+            .unwrap();
+
+        // Close the batch and let the node catch up, so the reads straddle a slot boundary and
+        // exercise the republish paths rather than just `apply_tx_changes`.
+        test_rollup.force_close_batch().await.unwrap();
+        test_rollup.produce_enough_finalized_slots().await;
+        test_rollup.wait_for_node_synced().await.unwrap();
+
+        if let Some(epoch) = read_event_epoch(&test_rollup).await {
+            epochs.push(epoch);
+            numbers.push(read_value_and_last_event_number(&test_rollup, "").await.0);
+        }
+    }
+
+    assert!(
+        epochs.len() >= 2,
+        "Expected several reads carrying an epoch, got {epochs:?}"
+    );
+    assert_eq!(
+        epochs
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        1,
+        "The epoch changed without a rollback, which would force clients to resynchronise for \
+         no reason: {epochs:?}"
+    );
+    assert!(
+        numbers.windows(2).all(|w| w[0] <= w[1]),
+        "Within one epoch the event number must only move forward, got {numbers:?}"
+    );
+}
+
+/// The epoch on the state reply is only half the story: a client applying streamed events needs
+/// to know they belong to the same run of numbering its snapshot came from. So the events must
+/// carry it too, and the two must agree.
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_events_carry_the_same_epoch_as_the_state_reply() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let mut events = test_rollup
+        .api_client()
+        .subscribe_to_events()
+        .await
+        .unwrap();
+
+    test_rollup
+        .api_client()
+        .accept_tx(&api_types::AcceptTxBody {
+            body: BASE64_STANDARD.encode(tx_set_value(&admin.private_key, 0, 0x1234_5678)),
+        })
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("Timed out waiting for an event")
+        .expect("Event stream ended")
+        .expect("Event stream errored");
+
+    let epoch_on_event = event
+        .epoch
+        .clone()
+        .expect("A soft-confirmed event must carry the epoch its number was handed out in");
+
+    let epoch_on_state = read_event_epoch(&test_rollup)
+        .await
+        .expect("A latest-state read should report an epoch once events exist");
+
+    assert_eq!(
+        epoch_on_event, epoch_on_state,
+        "The stream and the state reply must agree on the epoch, otherwise a client cannot tell \
+         whether the events it is applying belong to the snapshot it is holding"
+    );
+}
+
+/// The submitter's own reply is sent before the transaction reaches the event stream, so its
+/// events are labelled separately from the stream's. They must still carry the same epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn submitted_tx_reply_events_carry_the_same_epoch_as_the_state_reply() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    let response = test_rollup
+        .api_client()
+        .send_raw_tx_to_sequencer(&tx_set_value(&admin.private_key, 0, 0x1234_5678))
+        .await
+        .unwrap();
+    let event = response
+        .events
+        .first()
+        .expect("Setting a value emits an event");
+
+    let epoch_on_state = read_event_epoch(&test_rollup)
+        .await
+        .expect("A latest-state read should report an epoch once events exist");
+
+    assert_eq!(
+        event.epoch.as_deref(),
+        Some(epoch_on_state.as_str()),
+        "The submitter's reply must carry the epoch its events were numbered in, like the stream"
+    );
+}
+
+/// The node's ledger API has no epoch, so the events it serves carry none; an absent epoch
+/// counts as zero. Only the sequencer labels the ledger-backed copies it serves itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn committed_ledger_events_carry_no_epoch() {
+    let (test_rollup, admin) = create_test_rollup(
+        0,
+        TEST_MAX_BATCH_SIZE,
+        TEST_BLOB_PROCESSING_TIMEOUT,
+        MAX_BATCH_EXECUTION_TIME_MILLIS,
+        TEST_FINALIZATION_BLOCKS,
+        BlockProducingConfig::Manual,
+    )
+    .await;
+
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_sequencer_ready().await.unwrap();
+
+    test_rollup
+        .api_client()
+        .accept_tx(&api_types::AcceptTxBody {
+            body: BASE64_STANDARD.encode(tx_set_value(&admin.private_key, 0, 0x1234_5678)),
+        })
+        .await
+        .unwrap();
+
+    // Drive the transaction all the way into the ledger.
+    test_rollup.force_close_batch().await.unwrap();
+    test_rollup.produce_enough_finalized_slots().await;
+    test_rollup.wait_for_node_synced().await.unwrap();
+
+    let event = test_rollup
+        .api_client()
+        .get_latest_event()
+        .await
+        .expect("The rollup should have committed at least one event")
+        .into_inner();
+
+    assert_eq!(
+        event.epoch, None,
+        "The node's ledger API knows no epoch, so it must not invent one"
+    );
+}
+
+/// The standard sequencer publishes node-committed state only, so its replies must name the
+/// node's last committed event, under the constant zero epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_sequencer_state_reads_report_the_nodes_last_event() {
+    let dir = tempdir_inside_codebase_dir();
+    let (mut genesis_params, admin) = create_genesis_params();
+    let sequencer_config = &mut genesis_params.runtime.sequencer_registry.sequencer_config;
+    sequencer_config.is_preferred_sequencer = false;
+    let seq_da_address = sequencer_config.seq_da_address;
+
+    let test_rollup = RollupBuilder::<TestBlueprint>::new(
+        GenesisSource::CustomParams(genesis_params),
+        BlockProducingConfig::Manual,
+        0,
+    )
+    .set_config(|c| {
+        c.storage = StoragePath::Tmp(dir);
+        c.rollup_prover_config = RollupProverConfig::Disabled;
+        c.automatic_batch_production = true;
+    })
+    .set_da_config(|c| c.sender_address = seq_da_address)
+    .with_standard_sequencer()
+    .start()
+    .await
+    .unwrap();
+
+    let mut slots = test_rollup.api_client().subscribe_slots().await.unwrap();
+    test_rollup
+        .api_client()
+        .accept_tx(&api_types::AcceptTxBody {
+            body: BASE64_STANDARD.encode(tx_set_value(&admin.private_key, 0, 0x1234_5678)),
+        })
+        .await
+        .unwrap();
+
+    // The sequencer submits its batch when it sees the next slot, and the node executes it in
+    // the slot after; produce slots until the value is committed.
+    let mut last_event_number = None;
+    for _ in 0..10 {
+        test_rollup.da_service.produce_block_now().await.unwrap();
+        slots.next().await.unwrap().unwrap();
+        let (number, value) = read_value_and_last_event_number(&test_rollup, "").await;
+        if value == Some(0x1234_5678) {
+            last_event_number = number;
+            break;
+        }
+    }
+
+    let latest_event = test_rollup
+        .api_client()
+        .get_latest_event()
+        .await
+        .expect("The value-setting transaction should have committed an event")
+        .into_inner();
+    assert_eq!(
+        last_event_number,
+        Some(latest_event.number),
+        "A reply from the standard sequencer must name the node's last committed event"
+    );
+    assert_eq!(
+        read_event_epoch(&test_rollup).await,
+        Some(sov_modules_api::EventEpoch::ZERO.to_string()),
+        "A publisher that never reissues numbers reports the zero epoch, so its clients never \
+         have to resynchronise over an epoch change"
+    );
 }

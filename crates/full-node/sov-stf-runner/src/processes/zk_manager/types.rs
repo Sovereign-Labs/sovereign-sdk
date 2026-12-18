@@ -132,18 +132,17 @@ impl<Ps: ProverService> AggregateProofMetadata<Ps> {
     pub async fn prove(
         mut self,
         prover_service: &Ps,
-        genesis_state_root: &Ps::StateRoot,
     ) -> Result<SerializedAggregatedProof, (Self, anyhow::Error)> {
         self.prove_any_unproven_blocks(prover_service).await;
         let agg_proof_hashes: Vec<_> = self
             .block_proof_info
             .iter()
-            .map(|info| info.hash.clone())
+            .map(|info| info.header.clone())
             .collect();
 
         loop {
             let status = prover_service
-                .create_aggregated_proof(agg_proof_hashes.as_slice(), genesis_state_root)
+                .create_aggregated_proof(agg_proof_hashes.as_slice())
                 .await;
 
             match status {
@@ -165,7 +164,7 @@ pub(crate) struct BlockProofInfo<Ps: ProverService> {
     /// The current status of the proof for this block
     pub status: BlockProofStatus<ProverStateTransitionInfo<Ps>>,
     /// The hash of this block
-    pub hash: <<Ps::DaService as DaService>::Spec as DaSpec>::SlotHash,
+    pub header: <<Ps::DaService as DaService>::Spec as DaSpec>::BlockHeader,
 
     /// The size of any public data needed to verify a proof of this block, in bytes
     pub public_data_size: u64,

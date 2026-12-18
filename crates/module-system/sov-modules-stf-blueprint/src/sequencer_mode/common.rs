@@ -1,6 +1,8 @@
-use borsh::BorshDeserialize;
+use sov_modules_api::capabilities::ChainState as _;
 use sov_modules_api::capabilities::{AuthenticationError, AuthenticationOutput, FatalError};
-use sov_modules_api::capabilities::{HasCapabilities, SequencingDataHandler};
+use sov_modules_api::capabilities::{
+    TimelockCapability, TimelockProposalData, TimelockProposalOutcome,
+};
 use sov_modules_api::transaction::AuthenticatedTransactionData;
 use sov_modules_api::{
     BatchSequencerReceipt, Context, DispatchCall, Error, IgnoredTransactionReceipt, Spec,
@@ -8,7 +10,7 @@ use sov_modules_api::{
 };
 use sov_rollup_interface::Bytes;
 use sov_rollup_interface::TxHash;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::registered::IncrementalBatchReceipt;
 use crate::stf_blueprint::convert_to_runtime_events;
@@ -54,6 +56,8 @@ where
             ApplyTxResult::<S> {
                 transaction_consumption,
                 receipt,
+                #[cfg(feature = "native")]
+                sequencing_scratchpad: ctx.take_sequencing_scratchpad(),
             },
             tx_scratchpad,
         );
@@ -114,6 +118,8 @@ where
         ApplyTxResult::<S> {
             transaction_consumption,
             receipt,
+            #[cfg(feature = "native")]
+            sequencing_scratchpad: ctx.take_sequencing_scratchpad(),
         },
         tx_scratchpad,
     )
@@ -126,17 +132,37 @@ fn attempt_tx<S: Spec, RT: Runtime<S>, I: StateProvider<S>>(
     runtime: &mut RT,
     state: &mut WorkingSet<S, I>,
 ) -> Result<(), Error> {
-    if let Some(sequencing_data) = ctx.sequencing_data().as_ref() {
-        let mut handler = runtime.sequencing_data_handler();
-        match <RT as HasCapabilities<S>>::SequencingData::try_from_slice(sequencing_data) {
-            Ok(decoded) => handler.handle_sequencing_data(decoded, ctx, state)?,
-            Err(error) => warn!(%error, "Invalid sequencing metadata; ignoring"),
-        }
+    // The context only carries sequencing data for preferred-sequencer transactions
+    // (enforced at `Context` construction), so both the oracle update and the runtime hook
+    // exclusively observe trusted data. The timestamp channel is SDK-managed and never
+    // pruned, so replaying nodes observe the same oracle update.
+    if let Some(timestamp) = ctx.sequencing_timestamp() {
+        runtime.chain_state().update_oracle_time(timestamp, state)?;
+    }
+    if ctx.has_sequencing_data() {
+        let view = ctx.sequencing_data_view::<RT::SequencingData>();
+        runtime.handle_sequencing_data(&view, ctx, state)?;
     }
 
     runtime.pre_dispatch_tx_hook(tx, state)?;
 
-    runtime.dispatch_call(message, state, ctx)?;
+    if let Some(policy) = runtime.timelock_for_callmessage(&message) {
+        let outcome = {
+            let mut timelock = runtime.timelock();
+            timelock.register_or_try_unlock_proposal(
+                ctx.sender(),
+                TimelockProposalData::call_message(RT::encode(&message)),
+                policy,
+                state,
+            )?
+        };
+        match outcome {
+            TimelockProposalOutcome::Registered => {}
+            TimelockProposalOutcome::Unlocked => runtime.dispatch_call(message, state, ctx)?,
+        }
+    } else {
+        runtime.dispatch_call(message, state, ctx)?;
+    }
 
     runtime.post_dispatch_tx_hook(tx, ctx, state)?;
 

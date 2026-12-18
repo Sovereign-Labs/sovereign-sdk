@@ -42,5 +42,13 @@ runtime_call.json
 zk_vm.csv
 constants_output.csv
 
+.codex
+
+.envrc
+
+*.log
+
 # Temporary test data files
 examples/demo-rollup/tests/resync/data/.tmp*
+
+.mcp.json

@@ -18,18 +18,18 @@ impl<S: Spec> Uniqueness<S> {
         credential_id: &CredentialId,
         transaction_uniqueness: UniquenessData,
         transaction_hash: TxHash,
-        execution_context: &ExecutionContext,
+        _execution_context: &ExecutionContext,
         state: &mut impl StateReader<User>,
     ) -> anyhow::Result<()> {
         match transaction_uniqueness {
-            UniquenessData::Nonce(nonce) => match execution_context {
-                ExecutionContext::SequencerWarmUp => {
-                    self.check_nonce_uniqueness_allow_nonconsecutive(credential_id, nonce, state)
-                }
-                _ => self.check_nonce_uniqueness(credential_id, nonce, state),
-            },
+            UniquenessData::Nonce(nonce) => {
+                self.check_nonce_uniqueness(credential_id, nonce, state)
+            }
             UniquenessData::Generation(generation) => {
                 self.check_generation_uniqueness(credential_id, generation, transaction_hash, state)
+            }
+            UniquenessData::Window(nonce) => {
+                self.check_window_uniqueness(credential_id, nonce, state)
             }
         }
     }
@@ -53,6 +53,9 @@ impl<S: Spec> Uniqueness<S> {
                 transaction_hash,
                 state,
             ),
+            UniquenessData::Window(nonce) => {
+                self.mark_window_tx_attempted(credential_id, nonce, state)
+            }
         }
     }
 }

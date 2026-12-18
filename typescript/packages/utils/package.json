@@ -1,6 +1,6 @@
 {
   "name": "@sovereign-sdk/utils",
-  "version": "0.0.4",
+  "version": "0.1.0",
   "description": "Utility package providing common util functions used across sovereign packages",
   "scripts": {
     "build": "tsup",
@@ -9,7 +9,10 @@
     "lint": "biome lint",
     "test": "vitest run"
   },
-  "repository": "github:Sovereign-Labs/sovereign-sdk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sovereign-Labs/sovereign-sdk.git"
+  },
   "files": ["dist", "README.md", "package.json"],
   "exports": {
     ".": {

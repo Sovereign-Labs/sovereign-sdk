@@ -3,7 +3,9 @@
 PROVER_DIRS := examples/demo-rollup/provers/risc0/guest-mock \
                examples/demo-rollup/provers/risc0/guest-celestia \
                examples/demo-rollup/provers/sp1/guest-mock \
-               examples/demo-rollup/provers/sp1/guest-celestia \
+               examples/demo-rollup/provers/sp1/guest-aggregation-mock \
+               crates/bench/sp1-microbenches/guest-sha256 \
+               crates/bench/sp1-microbenches/guest-ed25519
 
 # Absolutely all dirs
 ALL_DIRS := $(PROVER_DIRS) \
@@ -45,7 +47,12 @@ check-provers:   ## cargo check in non attached crates
 	@set -e; for dir in $(PROVER_DIRS); do \
 		echo "$$(date) Running cargo fmt + check in $$dir"; \
 		cargo fmt --all --check --quiet --manifest-path "$$dir/Cargo.toml"; \
-		cargo check --all-targets --all-features --manifest-path "$$dir/Cargo.toml"; \
+		case "$$dir" in \
+			*/provers/sp1/*) \
+				(cd "$$dir" && cargo prove build --features bench) ;; \
+			*/provers/risc0/*) \
+				echo "Skipping risc0 prover build in $$dir" ;; \
+		esac; \
 	done
 
 total-clean: clean
@@ -61,7 +68,7 @@ total-clean:
 	rm -rf typescript/.turbo
 	rm -rf typescript/.cache
 	rm -rf typescript/packages/universal-wallet-wasm/target
-	cargo clean --manifest-path crates/full-node/sov-aggregated-proof/Cargo.toml
+	cargo clean --manifest-path examples/demo-rollup/tests/prover/sov-aggregated-proof/Cargo.toml
 	cargo clean --manifest-path python/py_sovereign_web3/rust/Cargo.toml
 	@for dir in $(DATA_DIRS); do \
 		rm -rf "$$dir"; \
@@ -88,7 +95,7 @@ install-dev-tools: install-cargo-tools install-risc0-toolchain install-sp1-toolc
 	cp .vscode/settings.default.json .vscode/settings.json
 	cargo install cargo-llvm-cov
 	cargo install cargo-hack
-	cargo install cargo-udeps
+	cargo install cargo-machete
 	cargo install cargo-deny
 	cargo install flaky-finder
 	cargo install cargo-insta
@@ -100,7 +107,7 @@ install-dev-tools: install-cargo-tools install-risc0-toolchain install-sp1-toolc
 install-cargo-tools:  ## Installs all necessary cargo helpers
 	cargo install cargo-llvm-cov
 	cargo install cargo-hack
-	cargo install cargo-udeps
+	cargo install cargo-machete
 	cargo install cargo-deny
 	cargo install flaky-finder
 	cargo install cargo-insta
@@ -109,15 +116,16 @@ install-cargo-tools:  ## Installs all necessary cargo helpers
 
 install-risc0-toolchain:  ## install risc0 toolchain
 	curl -L https://risczero.com/install | bash
-	~/.risc0/bin/rzup install cargo-risczero 2.0.2
-	~/.risc0/bin/rzup install rust 1.88.0
+	~/.risc0/bin/rzup install cargo-risczero 3.0.5
+	~/.risc0/bin/rzup install r0vm 3.0.5
+	~/.risc0/bin/rzup install rust 1.91.1
 	~/.risc0/bin/rzup install cpp 2024.1.5
 	@echo "Risc0 toolchain version:"
 	cargo +risc0 --version
 
 install-sp1-toolchain:  ## install SP1 toolchain
 	curl -L https://sp1up.succinct.xyz | bash
-	~/.sp1/bin/sp1up --version 6.0.2 $${GITHUB_TOKEN:+--token "$$GITHUB_TOKEN"}
+	~/.sp1/bin/sp1up $${GITHUB_TOKEN:+--token "$$GITHUB_TOKEN"} --version 6.2.2
 	~/.sp1/bin/cargo-prove prove --version
 	~/.sp1/bin/cargo-prove prove install-toolchain
 	@echo "SP1 toolchain version:"
@@ -131,6 +139,7 @@ lint:  ## cargo fmt, check and clippy.
 	zepter
 	zepter
 	zepter
+	cargo machete
 	if which cargo-dylint > /dev/null; then \
 		cargo dylint --all; \
 	else \
@@ -158,11 +167,41 @@ lint-fix:  ## cargo fmt, fix and clippy. Skip clippy on guest code since it's no
 	cargo fix --allow-dirty
 	SKIP_GUEST_BUILD=1 cargo clippy --fix --allow-dirty -- -A clippy::too_many_arguments
 
+# Crates excluded from the feature-powerset check: examples, binaries, benchmarks,
+# fuzz/test harnesses, and other non-published leaf crates (absent from
+# packages_to_publish.yml). They are already compiled by `check`
+# (cargo check --all-targets --all-features) and by the test jobs; no downstream user
+# enables partial feature combinations on them, so powerset coverage adds nothing here
+# while dominating the run time. Listed explicitly (not derived) to avoid coupling to
+# publish-manifest name matching.
+HACK_EXCLUDE := \
+	--exclude demo-simple-stf \
+	--exclude integration-tests \
+	--exclude module-template \
+	--exclude native-gas-microbenches \
+	--exclude py_sovereign_web3 \
+	--exclude sov-benchmarks \
+	--exclude sov-demo-rollup-rest-api-load-testing \
+	--exclude sov-evm-soak-testing \
+	--exclude sov-soak-testing \
+	--exclude sov-soak-testing-lib \
+	--exclude workspace-hack
+
 check-features: ## Checks that project compiles with all combinations of features.
-	cargo hack check --feature-powerset --exclude-features default --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M) --all-targets
+	cargo hack check --feature-powerset --exclude-features default,gas-constant-estimation $(HACK_EXCLUDE) --exclude sov-demo-rollup --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M) --all-targets
+	@# demo-rollup is excluded from the powerset above; its constrained check is partition-independent,
+	@# so run it only on partition 1 instead of redundantly in every partition.
+	@if [ "$(CARGO_HACK_PARTITION_N)" = "1" ]; then $(MAKE) check-demo-rollup-features; fi
 
 check-features-default-targets:
-	cargo hack check --feature-powerset --exclude-features default --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M)
+	cargo hack check --feature-powerset --exclude-features default,gas-constant-estimation $(HACK_EXCLUDE) --exclude sov-demo-rollup --partition $(CARGO_HACK_PARTITION_N)/$(CARGO_HACK_PARTITION_M)
+	@if [ "$(CARGO_HACK_PARTITION_N)" = "1" ]; then $(MAKE) check-demo-rollup-features; fi
+
+# demo-rollup is split by DA layer (mock_da / celestia_da); its feature-powerset must keep
+# at least one DA feature (a no-DA combo hits a compile_error). It is excluded from the
+# workspace powerset above and checked here with that constraint. Guest builds are skipped.
+check-demo-rollup-features: ## Constrained feature-powerset for demo-rollup (needs a DA feature).
+	SKIP_GUEST_BUILD=1 cargo hack check -p sov-demo-rollup --feature-powerset --at-least-one-of mock_da,celestia_da --exclude-features default --all-targets
 
 check-constant-overriding-is-disabled-in-release-mode:
 	# Passes in release mode...

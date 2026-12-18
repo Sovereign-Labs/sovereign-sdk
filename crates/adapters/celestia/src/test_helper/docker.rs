@@ -4,16 +4,17 @@ use std::time::Duration;
 
 use crate::config::{
     default_api_request_timeout_secs, default_background_stat_polling_interval_secs,
-    default_factor, default_max_delay_ms, default_max_times, default_min_delay_ms,
-    default_request_timeout_seconds, default_safe_lead_time_ms, default_tx_priority,
-    default_tx_status_polling_millis,
+    default_compression_chunk_size, default_factor, default_max_delay_ms, default_max_times,
+    default_min_delay_ms, default_request_timeout_seconds, default_safe_lead_time_ms,
+    default_tx_priority, default_tx_status_polling_millis, CompressOnSubmit,
 };
 use crate::verifier::address::CelestiaAddress;
-use crate::{CelestiaConfig, CelestiaService};
+use crate::{CelestiaConfig, CelestiaService, VerifyOnFetchMode};
 use anyhow::{anyhow, Context};
 use sov_rollup_interface::da::BlockHeaderTrait;
 use sov_rollup_interface::node::da::DaService;
-use sov_test_utils::docker::pull_image_with_retries;
+use sov_shutdown::SecondaryShutdownController;
+use sov_test_utils::docker::prepull_image_best_effort;
 use testcontainers::core::{ExecCommand, Host, Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, Image, ImageExt};
@@ -21,13 +22,13 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 const VALIDATOR_IMAGE: &str = "ghcr.io/sovereign-labs/celestia-validator-devnet";
-const VALIDATOR_TAG: &str = "v7.0.2-mocha";
+const VALIDATOR_TAG: &str = "v8.0.1-mocha";
 const BRIDGE_IMAGE: &str = "ghcr.io/sovereign-labs/celestia-bridge-devnet";
-const BRIDGE_TAG: &str = "v0.29.1-mocha";
+const BRIDGE_TAG: &str = "v0.30.1-mocha";
 const VALIDATOR_GRPC_PORT: u16 = 9090;
 const BRIDGE_RPC_PORT: u16 = 26658;
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
 pub struct CelestiaValidator;
@@ -91,12 +92,8 @@ impl CelestiaDevNode {
     pub async fn start() -> anyhow::Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let start = std::time::Instant::now();
-        pull_image_with_retries(CelestiaValidator)
-            .await
-            .context("failed to pull celestia validator image")?;
-        pull_image_with_retries(CelestiaBridge)
-            .await
-            .context("failed to pull celestia bridge image")?;
+        prepull_image_best_effort(CelestiaValidator).await;
+        prepull_image_best_effort(CelestiaBridge).await;
         let suffix = Uuid::new_v4().to_string();
 
         let network = format!("celestia-test-{suffix}");
@@ -229,7 +226,7 @@ impl CelestiaDevNode {
         Ok(stdout_trimmed)
     }
 
-    /// By default, celestia validator will pre-fund 10 keys. Index starts from 0.
+    /// By default, celestia validator will pre-fund 7 keys. Index starts from 0.
     pub async fn export_signer_key(&self, key_index: u8) -> anyhow::Result<String> {
         let key_name = format!("bridge-{key_index}");
         let command = vec![
@@ -287,19 +284,26 @@ impl CelestiaDevNode {
         Ok(CelestiaConfig {
             rpc_url,
             rpc_auth_token: None,
+            rpc_fallback_endpoints: Vec::new(),
+            rpc_health_check_interval_secs: None,
+            rpc_max_head_age_secs: None,
             grpc_url: Some(grpc_url),
             grpc_auth_token: None,
+            grpc_fallback_endpoints: Vec::new(),
             signer_private_key: Some(key_0),
             request_timeout_secs: default_request_timeout_seconds(),
             api_request_timeout_secs: default_api_request_timeout_secs(),
             tx_status_polling_millis: default_tx_status_polling_millis(),
             background_stat_polling_interval_secs: default_background_stat_polling_interval_secs(),
+            verify_on_fetch_mode: VerifyOnFetchMode::ReturnError,
             safe_lead_time_ms: default_safe_lead_time_ms(),
             tx_priority: default_tx_priority(),
             backoff_min_delay_ms: default_min_delay_ms(),
             backoff_max_delay_ms: default_max_delay_ms(),
             backoff_max_times: default_max_times(),
             backoff_factor: default_factor(),
+            compression: CompressOnSubmit::Off,
+            compression_chunk_size: default_compression_chunk_size(),
         })
     }
 }
@@ -313,9 +317,13 @@ async fn test_service_starts() -> anyhow::Result<()> {
 
     let config = dev_node.get_config().await?;
     tracing::info!("CONFIG: {:?}", config);
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
-    let da_service =
-        CelestiaService::new(config, crate::test_helper::ROLLUP_PARAMS_DEV, shutdown_rx).await;
+    let secondary_shutdown_controller = SecondaryShutdownController::new();
+    let da_service = CelestiaService::new(
+        config,
+        crate::test_helper::ROLLUP_PARAMS_DEV,
+        &secondary_shutdown_controller,
+    )
+    .await;
     let signer = da_service.get_signer().await;
     assert_eq!(signer, Some(dev_node.get_signer_address(0).await?));
     let header_1 = da_service.get_head_block_header().await?;

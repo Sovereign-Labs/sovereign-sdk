@@ -1,5 +1,6 @@
 - sov-rollup-interface
 - nearly-linear
+- sov-shutdown
 - sov-universal-wallet
 - sov-universal-wallet-macros
 - sov-universal-wallet-macro-helpers
@@ -7,8 +8,10 @@
 - sov-mock-zkvm
 - sov-rest-utils
 - sov-db
+- sov-rollup-full-node-interface
 - sov-blob-sender
 - sov-state
+- sov-chain-config
 - sov-modules-macros # Requires --no-verify because it writes outside of OUT_DIR.
 - sov-modules-api
 # Release modules here:
@@ -27,6 +30,7 @@
 - sov-zkvm-utils
 - sov-build
 - full-node-configs
+- sov-migrations
 - sovereign-web3
 - sov-ethereum #TODO: Find correct spot in order
 - sov-eip-712 #TODO: Find correct spot in order
@@ -44,6 +48,7 @@
 - sov-blob-storage
 - sov-solana-offchain-auth
 - sov-uniqueness
+- sov-timelock
 - sov-evm
 - sov-paymaster
 - sov-operator-incentives
@@ -54,6 +59,7 @@
 # Adapters
 - sov-risc0-adapter
 - sov-sp1-adapter
+- sov-chain-config-patcher
 - sov-celestia-adapter
 - sov-mock-da
 - sov-mock-zkvm

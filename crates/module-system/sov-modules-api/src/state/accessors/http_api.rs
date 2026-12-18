@@ -1,14 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::FinalizedSlotPolicy;
-use crate::state::traits::PinnedCacheAccessor;
+use crate::state::accessors::EventFrontier;
 use crate::ConcurrentStateCheckpoint;
 use crate::GasMeteringError;
 use concread::hashmap::HashMapReadTxn;
 use sov_metrics::{StateAccessMetric, StateMetrics};
 use sov_rollup_interface::common::{SlotNumber, VisibleSlotNumber};
-use sov_state::pinned_cache::PinnedCache;
 use sov_state::sequencer_state::MaybePresentValue;
 use sov_state::StateGetter;
 use sov_state::{
@@ -214,13 +213,21 @@ struct CheckpointAndReadTxn<S: Spec> {
     // IMPORTANT: Do not re-order the checkpoint before the read_txn - otherwise the read_txn will potentially  be invalidated for a split second on drop.
     // This is undefined behavior
     state_checkpoint: Arc<ConcurrentStateCheckpoint<S>>,
+    /// The event frontier paired with `read_txn`, captured atomically with it. `None` when the
+    /// checkpoint's producer does not track event numbers.
+    event_frontier: Option<EventFrontier>,
 }
 
+// Exempt from the crate-wide `unsafe_code` denial: see the soundness argument on
+// `lengthen_lifetime`.
+#[allow(unsafe_code)]
 impl<S: Spec> CheckpointAndReadTxn<S> {
     pub fn new(state_checkpoint: Arc<ConcurrentStateCheckpoint<S>>) -> Self {
+        let (event_frontier, read_txn) = state_checkpoint.event_frontier_with_read_txn();
         Self {
-            read_txn: Arc::new(unsafe { Self::lengthen_lifetime(state_checkpoint.writes.read()) }),
+            read_txn: Arc::new(unsafe { Self::lengthen_lifetime(read_txn) }),
             state_checkpoint,
+            event_frontier,
         }
     }
 
@@ -269,6 +276,10 @@ pub struct ApiStateAccessor<S: Spec> {
     // will cause any state *before* 4 to be visible. (Assume that the state checkpoint the accessor is based on contains all the state *of* 4 in memory)
     safe_true_slot_number_to_use: Option<SlotNumber>,
     encountered_pruning_error: Option<anyhow::Error>,
+    // Set only by `ApiStateAccessor::new`, i.e. for reads of the rollup's *latest* state. The
+    // frontier describes the live checkpoint, so it says nothing about an archival or
+    // slot-pinned read; those report `None`.
+    event_frontier: Option<EventFrontier>,
     pub(crate) metrics: StateMetrics,
 }
 
@@ -298,12 +309,192 @@ impl<S: Spec> PerBlockCache for ApiStateAccessor<S> {
     }
 }
 
-impl<S: Spec> PinnedCacheAccessor<S> for ApiStateAccessor<S> {
-    fn pinned_cache_mut(&mut self) -> Option<&mut PinnedCache> {
-        None
-    }
-    fn storage(&self) -> &S::Storage {
+impl<S: Spec> ApiStateAccessor<S> {
+    /// Returns a reference to the storage backing this accessor.
+    pub fn storage(&self) -> &S::Storage {
         self.checkpoint_and_read_txn.state_checkpoint.storage()
+    }
+}
+
+#[cfg(feature = "native")]
+impl<S: Spec> ApiStateAccessor<S>
+where
+    S::Storage: NativeStorage,
+{
+    /// Collect the current visible values with the given prefix in the specified
+    /// namespace.
+    ///
+    /// Values are merged using the same precedence as point reads:
+    /// local writes, checkpoint writes, uncommitted changes, then storage.
+    ///
+    /// Returns `None` if the underlying storage does not support prefix
+    /// iteration, because in that case the full key set is not discoverable.
+    pub fn current_values_with_prefix(
+        &self,
+        namespace: Namespace,
+        prefix: &SlotKey,
+        cursor_key: Option<SlotKey>,
+        limit: usize,
+    ) -> anyhow::Result<Option<BTreeMap<SlotKey, SlotValue>>> {
+        use std::collections::BTreeSet;
+
+        let storage = self.checkpoint_and_read_txn.state_checkpoint.storage();
+        let maybe_storage_iter: Option<Box<dyn Iterator<Item = (SlotKey, SlotValue)> + '_>> =
+            match namespace {
+                Namespace::User => storage
+                    .maybe_iter_user_values_with_prefix(prefix.clone(), cursor_key.clone())?
+                    .map(|it| Box::new(it) as Box<dyn Iterator<Item = _>>),
+                Namespace::Kernel => storage
+                    .maybe_iter_kernel_values_with_prefix(prefix.clone(), cursor_key.clone())?
+                    .map(|it| Box::new(it) as Box<dyn Iterator<Item = _>>),
+                Namespace::Accessory => return Ok(None),
+            };
+        let Some(storage_iter) = maybe_storage_iter else {
+            return Ok(None);
+        };
+
+        let mut values = BTreeMap::<SlotKey, SlotValue>::new();
+        let mut tombstones: BTreeSet<SlotKey> = BTreeSet::new();
+        let matches_prefix = |key: &SlotKey| key.as_ref().starts_with(prefix.as_ref());
+
+        match namespace {
+            Namespace::User => {
+                // Iterate over the local writes, getting all keys that match the prefix and are less than or equal to the cursor key.
+                // This is a hashmap, so the keys are unordered; that means we can't stop iterating early even if we've found enough keys to populate the entire response.
+                for (key, value) in &self.local_user_writes {
+                    if matches_prefix(key)
+                        && (cursor_key.is_none()
+                            || cursor_key.as_ref().is_some_and(|cursor| key > cursor))
+                    {
+                        match value {
+                            Some(value) => {
+                                // Since local writes are a hashmap, we know there can't be a tombstone matching the key - insert unconditionally.
+                                values.insert(key.clone(), value.clone());
+                                if values.len() > (limit + 1) {
+                                    values.pop_last();
+                                }
+                            }
+                            None => {
+                                tombstones.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Namespace::Kernel => {
+                for (key, value) in &self.local_kernel_writes {
+                    if matches_prefix(key)
+                        && (cursor_key.is_none()
+                            || cursor_key.as_ref().is_some_and(|cursor| key > cursor))
+                    {
+                        match value {
+                            Some(value) => {
+                                // Since local writes are a hashmap, we know there can't be a tombstone matching the key - insert unconditionally.
+                                values.insert(key.clone(), value.clone());
+                                if values.len() > (limit + 1) {
+                                    values.pop_last();
+                                }
+                            }
+                            None => {
+                                tombstones.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Namespace::Accessory => {
+                for (key, value) in &self.local_accessory_writes {
+                    if matches_prefix(key)
+                        && (cursor_key.is_none()
+                            || cursor_key.as_ref().is_some_and(|cursor| key > cursor))
+                    {
+                        match value.value.as_ref() {
+                            Some(value) => {
+                                // Since local writes are a hashmap, we know there can't be a tombstone matching the key - insert unconditionally.
+                                values.insert(key.clone(), value.clone());
+                                if values.len() > (limit + 1) {
+                                    values.pop_last();
+                                }
+                            }
+                            None => {
+                                tombstones.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Next, iterate over the writes on the checkpoint. These are also unordered, so we iterate over all of them.
+        for ((key, entry_namespace), value) in self.checkpoint_and_read_txn.read_txn.iter() {
+            if *entry_namespace == namespace
+                && matches_prefix(key)
+                && (cursor_key.is_none() || cursor_key.as_ref().is_some_and(|cursor| key > cursor))
+            {
+                match value {
+                    Some(value) => {
+                        // Only consider the key if it wasn't delted by a local write
+                        if !tombstones.contains(key) {
+                            values.entry(key.clone()).or_insert_with(|| value.clone());
+                            if values.len() > (limit + 1) {
+                                values.pop_last();
+                            }
+                        }
+                    }
+                    None => {
+                        tombstones.insert(key.clone());
+                    }
+                }
+            }
+        }
+
+        // Iterate over the uncommitted changes, getting all keys that match the prefix and are less than or equal to the cursor key.
+        // This could be a pretty large number of entries, but (like the previous entries) they're unordered so we have to iterate over all of them.
+        if let Some(changes) = self.uncommitted_changes.as_ref() {
+            if let Some(iter) =
+                changes.maybe_iter_prefix_exclusive(namespace, prefix, cursor_key.clone())
+            {
+                for (key, value) in iter {
+                    match value {
+                        Some(value) => {
+                            if !tombstones.contains(&key) {
+                                values.entry(key.clone()).or_insert_with(|| value.clone());
+                                if values.len() > (limit + 1) {
+                                    values.pop_last();
+                                }
+                            }
+                        }
+                        None => {
+                            tombstones.insert(key.clone());
+                        }
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+
+        // Finally, we reach storage. These values are ordered, so we can return early once we have enough keys to populate the response (plus one extra key to decide if the user has exhausted)
+        // the iteration.
+        for (key, value) in storage_iter {
+            if cursor_key.as_ref().is_some_and(|k| &key == k) {
+                continue;
+            }
+            if values.len() >= (limit + 1)
+                && values
+                    .last_key_value()
+                    .is_some_and(|(largest_key_to_return, _)| &key > largest_key_to_return)
+            {
+                break;
+            }
+            if !tombstones.contains(&key) {
+                values.entry(key.clone()).or_insert_with(|| value.clone());
+                if values.len() > (limit + 1) {
+                    values.pop_last();
+                }
+            }
+        }
+        Ok(Some(values))
     }
 }
 
@@ -321,29 +512,14 @@ const _: () = {
     {
         type Proof = <<S as Spec>::Storage as Storage>::Proof;
 
-        fn get_with_proof(&mut self, key: SlotKey) -> Option<StorageProof<Self::Proof>> {
-            // In this case, we need to use an exact slot number rather than an approximate one - otherwise
-            // the returned merkle proof will be useless.
-
-            // Temporarily give access to all visible slot numbers for the purpose of retrieving the mapping between true and visible slots.
-            // We'll set the value back to more scoped permissions at the end of this function
-            let safe_true_slot_number_to_use = self.safe_true_slot_number_to_use;
-            self.safe_true_slot_number_to_use = None;
-            let slot_num = match self.state_to_access {
-                StateToAccess::RollupHeight(rollup_height) => self
-                    .kernel
-                    .clone()
-                    .true_slot_number_at_historical_height(rollup_height, self),
-                StateToAccess::TrueSlotNumber(slot_number, _) => Some(slot_number),
-            };
-            // We set the permissions back to the original value here
-            self.safe_true_slot_number_to_use = safe_true_slot_number_to_use;
-            let slot_num = slot_num?;
-
-            match self.storage().get_with_proof::<N>(key, Some(slot_num)) {
-                Ok(storage_proof) => Some(storage_proof),
+        fn get_global_latest_with_proof(
+            &mut self,
+            key: SlotKey,
+        ) -> Option<StorageProof<Self::Proof>> {
+            match self.storage().get_with_proof::<N>(key) {
+                Ok(storage_proof) => Some(storage_proof.0),
                 Err(err) => {
-                    tracing::debug!(error = ?err, "Error requesting storage proof");
+                    tracing::error!(error = ?err, "Error requesting storage proof");
                     None
                 }
             }
@@ -557,13 +733,34 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
         kernel: Arc<dyn KernelWithSlotMapping<S>>,
     ) -> Self {
         let rollup_height = state_checkpoint.rollup_height_to_access();
-        Self::new_with_price_and_state_to_access(
+        let mut accessor = Self::new_with_price_and_state_to_access(
             state_checkpoint,
             kernel,
             StateToAccess::RollupHeight(rollup_height),
             <S::Gas as Gas>::Price::ZEROED,
         )
-        .expect("Creating an ApiStateCheckpoint without specifying a height is infallible")
+        .expect("Creating an ApiStateCheckpoint without specifying a height is infallible");
+        // The frontier was captured atomically with the read transaction, so it is exact for
+        // the state this accessor reads.
+        accessor.event_frontier = accessor.checkpoint_and_read_txn.event_frontier;
+        accessor
+    }
+
+    /// How far event numbering has progressed in the state this accessor reads.
+    ///
+    /// Every event below [`EventFrontier::next_event_number`] is reflected in that state and
+    /// every event at or above it is not — the frontier is captured atomically with the
+    /// accessor's state snapshot, so the pairing is exact.
+    ///
+    /// The [`EventFrontier::epoch`] matters as much as the number: event numbers are reissued when the
+    /// sequencer rewinds, so a number is only meaningful against the epoch it was handed out
+    /// in. Callers comparing a number against a previously observed one must check that the
+    /// epochs match first.
+    ///
+    /// Returns `None` when the accessor does not read the rollup's latest state (archival and
+    /// slot-pinned reads), or when the checkpoint's producer does not track event numbers.
+    pub fn event_frontier(&self) -> Option<EventFrontier> {
+        self.event_frontier
     }
 
     /// Creates a new [`ApiStateAccessor`] which queries all state at the provided slot number.
@@ -695,6 +892,7 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
             state_to_access,
             visible_slot_number: None,
             safe_true_slot_number_to_use: None,
+            event_frontier: None,
             encountered_pruning_error: None,
             metrics: StateMetrics::default(),
         };
@@ -754,6 +952,9 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
             // permissions vs state confusion in our current design of VersionReader - see the comment inline in get_cached for more details.
             visible_slot_number: Some(VisibleSlotNumber::MAX),
             encountered_pruning_error: None,
+            // Only `ApiStateAccessor::new` reads the rollup's latest state, so only it reports
+            // a frontier; every accessor built from here is archival or slot-pinned.
+            event_frontier: None,
             metrics: StateMetrics::default(),
         }
     }
@@ -900,6 +1101,8 @@ impl<S: Spec + 'static> ApiStateAccessor<S> {
             visible_slot_number: self.visible_slot_number,
             safe_true_slot_number_to_use: self.safe_true_slot_number_to_use,
             encountered_pruning_error: None,
+            // The clone shares `checkpoint_and_read_txn`, so it reads the same snapshot.
+            event_frontier: self.event_frontier,
             metrics: StateMetrics::default(),
         }
     }

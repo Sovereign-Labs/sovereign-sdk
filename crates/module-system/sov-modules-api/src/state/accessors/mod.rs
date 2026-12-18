@@ -37,7 +37,9 @@ mod temp_cache;
 pub use checkpoints::native::AccessoryStateCheckpoint;
 pub use checkpoints::{ChangeSet, StateCheckpoint};
 #[cfg(feature = "native")]
-pub use concurrent_state_checkpoint::{ConcurrentStateCheckpoint, FinalizedSlotPolicy};
+pub use concurrent_state_checkpoint::{
+    ConcurrentStateCheckpoint, EventFrontier, FinalizedSlotPolicy,
+};
 pub use genesis::GenesisStateAccessor;
 pub use internals::AccessoryDelta;
 pub use kernel::{BootstrapWorkingSet, KernelStateAccessor};
@@ -47,7 +49,6 @@ pub use temp_cache::BorshSerializedSize;
 use self::seal::UniversalStateAccessor;
 use super::traits::PerBlockCache;
 use super::{StateReaderAndWriter, VersionReader};
-use crate::state::traits::PinnedCacheAccessor;
 use crate::Spec;
 
 pub(super) mod seal {
@@ -90,7 +91,6 @@ pub trait StateProvider<S: Spec>:
     + VersionReader
     + PerBlockCache
     + StateMetricsProvider
-    + PinnedCacheAccessor<S>
 {
     /// Transforms this [`StateProvider`] into a [`TxScratchpad`].
     fn to_tx_scratchpad(self) -> TxScratchpad<S, Self>;

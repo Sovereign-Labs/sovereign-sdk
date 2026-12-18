@@ -1,4 +1,4 @@
-mod pinned_cache;
+mod preferred_and_standard;
 mod preferred_blob_sender;
 mod preferred_end_to_end;
 mod preferred_tx_nonce_queue;
@@ -8,6 +8,7 @@ mod rate_limits;
 mod sequencing_metadata;
 mod setup_mode;
 mod standard_sequencer;
+mod state_map_iteration;
 mod thin_sequencer;
 mod uniqueness;
 mod upgradability;

@@ -3,7 +3,6 @@
 mod async_batch;
 mod batch_size_tracker;
 mod block_executor;
-mod cache_warm_up_executor;
 mod db;
 mod executor_events;
 mod initialization;
@@ -19,10 +18,11 @@ mod transaction_subscriptions;
 mod update_state;
 
 use crate::preferred::block_executor::RollupBlockExecutorConfig;
-use crate::preferred::cache_warm_up_executor::CacheWarmUpExecutor;
 use crate::preferred::rate_limiter::IpAndCredentialId;
 use crate::preferred::replica::replica_sync_task::ReplicaSyncTask;
-use crate::preferred::rpc_errors::{cant_fit_tx, rate_limit, replica_mode, shut_down};
+use crate::preferred::rpc_errors::{
+    cant_fit_tx, rate_limit, replica_mode, shut_down, tx_with_sequencing_data_too_big,
+};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use batch_size_tracker::BatchSizeTracker;
@@ -47,18 +47,21 @@ use sov_modules_api::capabilities::{
 };
 use sov_modules_api::macros::config_value;
 use sov_modules_api::rest::utils::ErrorObject;
-use sov_modules_api::rest::{ApiState, StateUpdateReceiver};
+use sov_modules_api::rest::ApiState;
 use sov_modules_api::{
-    RuntimeEventResponse, Spec, StateCheckpoint, StateUpdateInfo, VersionReader, VisibleSlotNumber,
-    *,
+    RuntimeEventResponse, Spec, StateCheckpoint, VersionReader, VisibleSlotNumber, *,
 };
 use sov_modules_stf_blueprint::PreExecError;
 use sov_rest_utils::errors::internal_server_error_500;
 use sov_rest_utils::errors::{database_error_500, sequencer_overloaded_503};
 use sov_rest_utils::json_obj;
+use sov_rollup_full_node_interface::StateUpdateInfo;
+use sov_rollup_full_node_interface::StateUpdateReceiver;
 use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::node::da::DaService;
+use sov_rollup_interface::stf::BlobSenderStatus;
 use sov_rollup_interface::TxHash;
+use sov_shutdown::{BackgroundHandle, PrimaryShutdownController};
 use state_root_compute::StateRootTask;
 use std::boxed::Box;
 use std::marker::PhantomData;
@@ -70,8 +73,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use sync_sequencer_state::*;
-use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::broadcast;
 use tokio::time::sleep;
 use tracing::{error, info, trace};
 use transaction_subscriptions::TransactionCache;
@@ -94,6 +96,23 @@ use crate::{
 };
 
 type VisibleSlotNumberIncrease = NonZero<u8>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid event range {start}..{end}: range start must not be greater than range end")]
+pub(crate) struct InvalidEventRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+fn event_range_len(event_numbers: &std::ops::Range<u64>) -> Result<u64, InvalidEventRange> {
+    event_numbers
+        .end
+        .checked_sub(event_numbers.start)
+        .ok_or(InvalidEventRange {
+            start: event_numbers.start,
+            end: event_numbers.end,
+        })
+}
 
 // Big info dump for the user that would make the code hard to read if it were inline.
 const RECOVERY_ERROR_MESSAGE_ON_NONE_STRATEGY: &str = "The preferred sequencer is too far behind, and the visible slot number has lagged more than the allowed deferred slots count. This means some non-preferred batches may have been included by the node, if there were any. If this happened, already provided soft confirmations may now no longer be valid. Because the recovery_strategy config was set to None, we are not attempting recovery at this point. You should either: a) delete everything from the preferred_sequencer database (thus annulling all currently pending soft confirmations), which will allow you to restart the sequencer fresh; or b) set the recovery_strategy config value to TryToSave, in which case all pending batches will be flushed to be executed on a best-effort basis. The latter may save some soft-confirmations if they have not been invalidated yet. However, IF a non-preferred batch has been included, AND some soft-confirmations have been invalidated by it, this will cause the sequencer to be penalised for every invalid batch; ensure your sequencer bond is sufficient to cover any penalties to be able to continue operating uninterrupted.";
@@ -123,9 +142,8 @@ where
     pub(crate) config: SequencerConfig<S::Address, PreferredSequencerConfig<S::Address>>,
     /// Used for intelligently buffering nonce-based TXs if they arrive out of order.
     nonce_buffer_input: NonceBufferInputSender<SequencerTxExecutionBackend<S, Rt>, S, Rt>,
-    shutdown_receiver: watch::Receiver<()>,
+    primary_shutdown: PrimaryShutdownController,
     transaction_cache: TransactionCache<S, Rt>,
-    shutdown_sender: watch::Sender<()>,
     // Used to track which txs need to be ignored after the sequencer had downtime (in the sense of giving out 503s)
     tx_queue_id: Arc<AtomicU64>,
     stop_at_rollup_height: Option<RollupHeight>,
@@ -152,19 +170,20 @@ where
         state_update_receiver: StateUpdateReceiver<S::Storage>,
         storage_path: &Path,
         config: SequencerConfig<S::Address, PreferredSequencerConfig<S::Address>>,
+        max_concurrent_proof_blobs: usize,
         ledger_db: LedgerDb,
         api_ledger_db: LedgerDb,
-        shutdown_sender: watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
         stop_at_rollup_height: Option<RollupHeight>,
         bind_addr: SocketAddr,
-    ) -> anyhow::Result<(Self, Vec<JoinHandle<()>>)> {
-        Builder::new(da, config)
+    ) -> anyhow::Result<(Self, Vec<BackgroundHandle<()>>)> {
+        Builder::new(da, config, max_concurrent_proof_blobs)
             .build(
                 state_update_receiver,
                 storage_path,
                 ledger_db,
                 api_ledger_db,
-                shutdown_sender,
+                primary_shutdown,
                 stop_at_rollup_height,
                 bind_addr,
             )
@@ -207,7 +226,7 @@ where
     async fn recover_and_catch_up(
         &self,
         state_update_receiver: &mut StateUpdateReceiver<S::Storage>,
-        shutdown_receiver: &watch::Receiver<()>,
+        primary_shutdown: &PrimaryShutdownController,
         mut info: StateUpdateInfo<S::Storage>,
     ) -> anyhow::Result<()> {
         let mut rt = Rt::default();
@@ -237,7 +256,7 @@ where
                     }
                     info = poll_state_update::<S>(
                         state_update_receiver,
-                        shutdown_receiver,
+                        primary_shutdown,
                         "update_state_task",
                     )
                     .await?;
@@ -278,7 +297,7 @@ where
 
                 info = poll_state_update::<S>(
                     state_update_receiver,
-                    shutdown_receiver,
+                    primary_shutdown,
                     "update_state_task",
                 )
                 .await?;
@@ -321,7 +340,7 @@ where
     async fn wait_for_node_resync(
         &self,
         state_update_receiver: &mut StateUpdateReceiver<S::Storage>,
-        shutdown_receiver: &watch::Receiver<()>,
+        primary_shutdown: &PrimaryShutdownController,
         distance_to_tip: u64,
         current_info: StateUpdateInfo<S::Storage>,
     ) -> anyhow::Result<()> {
@@ -343,7 +362,7 @@ where
             // Else, poll a state update for the next iteration
             info = poll_state_update::<S>(
                 state_update_receiver,
-                shutdown_receiver,
+                primary_shutdown,
                 "update_state_task",
             )
             .await?;
@@ -354,12 +373,12 @@ where
     async fn wait_for_node_resync_with_allowed_slack(
         &self,
         state_update_receiver: &mut StateUpdateReceiver<S::Storage>,
-        shutdown_receiver: &watch::Receiver<()>,
+        primary_shutdown: &PrimaryShutdownController,
         current_info: StateUpdateInfo<S::Storage>,
     ) -> anyhow::Result<()> {
         self.wait_for_node_resync(
             state_update_receiver,
-            shutdown_receiver,
+            primary_shutdown,
             // Catch up a bit extra to avoid immediately triggering another resync
             self.config.max_allowed_node_distance_behind.div_ceil(2),
             current_info,
@@ -370,10 +389,10 @@ where
     async fn wait_for_node_resync_to_tip(
         &self,
         state_update_receiver: &mut StateUpdateReceiver<S::Storage>,
-        shutdown_receiver: &watch::Receiver<()>,
+        primary_shutdown: &PrimaryShutdownController,
         current_info: StateUpdateInfo<S::Storage>,
     ) -> anyhow::Result<()> {
-        self.wait_for_node_resync(state_update_receiver, shutdown_receiver, 1, current_info)
+        self.wait_for_node_resync(state_update_receiver, primary_shutdown, 1, current_info)
             .await
     }
 
@@ -383,7 +402,7 @@ where
         baked_tx: FullyBakedTx,
         ip_addr: IpAddr,
     ) -> Result<AcceptedTx<<Self as Sequencer>::Confirmation>, ErrorObject> {
-        if self.shutdown_receiver.has_changed().unwrap_or(true) {
+        if self.primary_shutdown.is_triggered() {
             tracing::info!("The sequencer is shutting down. Cannot accept transactions");
             return Err(shut_down());
         }
@@ -428,7 +447,7 @@ where
         }
 
         let (outer_res, nonce_to_mark_persisted) = match uniqueness {
-            UniquenessData::Generation(_) => (
+            UniquenessData::Generation(_) | UniquenessData::Window(_) => (
                 self.synchronized_state_updator
                     .accept_tx_msg(
                         &baked_tx,
@@ -478,15 +497,15 @@ where
                 Ok(result)
             }
             Err(e) => match e {
-                AcceptTxError::SequencerOverloaded503 => {
-                    return Err(sequencer_overloaded_503("Other"));
+                AcceptTxError::SequencerOverloaded503(reason) => {
+                    return Err(sequencer_overloaded_503(reason));
                 }
                 AcceptTxError::NotFullySynced(details) => {
                     return Err(error_not_fully_synced(details))
                 }
                 AcceptTxError::BatchError {
                     batch_creation_error,
-                    nb_of_concurrent_blob_submissions,
+                    nb_of_batch_blobs_in_flight,
                 } => match batch_creation_error {
                     BatchCreationError::NoFinalizedSlotAvailable => {
                         return Err(sequencer_overloaded_503("No finalized slots available"));
@@ -494,8 +513,8 @@ where
                     BatchCreationError::BlobSenderBusy => {
                         return Err(error_not_fully_synced(
                             SequencerNotReadyDetails::WaitingOnBlobSender {
-                                max_concurrent_blobs: self.config.max_concurrent_blobs,
-                                nb_of_blobs_in_flight: nb_of_concurrent_blob_submissions,
+                                max_concurrent_batch_blobs: self.config.max_concurrent_batch_blobs,
+                                nb_of_batch_blobs_in_flight,
                             },
                         ));
                     }
@@ -520,6 +539,15 @@ where
                         max_batch_size,
                         tx_len,
                     } => return Err(cant_fit_tx(current_batch_size, max_batch_size, tx_len)),
+                    DoNewTxError::TxWithSequencingDataTooBig {
+                        total_payload_len,
+                        max_payload_len,
+                    } => {
+                        return Err(tx_with_sequencing_data_too_big(
+                            total_payload_len,
+                            max_payload_len,
+                        ))
+                    }
                     DoNewTxError::ExecutorError(err) => {
                         return Err(RollupBlockExecutorError::into_http_error(err));
                     }
@@ -568,7 +596,7 @@ fn raw_max_deferred_slots_delay(max_allowed_node_distance_behind: u64) -> u64 {
 async fn update_state_task<S, Rt, Da>(
     seq: PreferredSequencer<S, Rt, Da>,
     mut state_update_receiver: StateUpdateReceiver<S::Storage>,
-    shutdown_receiver: watch::Receiver<()>,
+    primary_shutdown: PrimaryShutdownController,
 ) where
     S: Spec,
     Rt: Runtime<S>,
@@ -576,7 +604,7 @@ async fn update_state_task<S, Rt, Da>(
 {
     loop {
         if let Err(e) =
-            update_state_task_inner(seq.clone(), &mut state_update_receiver, &shutdown_receiver)
+            update_state_task_inner(seq.clone(), &mut state_update_receiver, &primary_shutdown)
                 .await
         {
             // Thrown when polling for state updates is aborted due to a shutdown signal. Don't
@@ -591,7 +619,7 @@ async fn update_state_task<S, Rt, Da>(
                 error = ?e,
                 "Error in preferred sequencer update state task. Shutting down rollup."
             );
-            exit_rollup(&seq.shutdown_sender).await;
+            exit_rollup(&seq.primary_shutdown).await;
         }
     }
 }
@@ -600,7 +628,7 @@ fn current_visible_slot_number_according_to_node<S: Spec, Rt: Runtime<S>>(
     info: &StateUpdateInfo<S::Storage>,
 ) -> SlotNumber {
     let mut runtime = Rt::default();
-    let node_checkpoint = StateCheckpoint::new(info.storage.clone(), &runtime.kernel(), None);
+    let node_checkpoint = StateCheckpoint::new(info.storage.clone(), &runtime.kernel());
     node_checkpoint.current_visible_slot_number().as_true()
 }
 
@@ -642,7 +670,7 @@ fn should_skip_update_state(postgres_config: Option<&PostgresConfig>) -> bool {
 async fn update_state_task_inner<S, Rt, Da>(
     seq: PreferredSequencer<S, Rt, Da>,
     state_update_receiver: &mut StateUpdateReceiver<S::Storage>,
-    shutdown_receiver: &watch::Receiver<()>,
+    primary_shutdown: &PrimaryShutdownController,
 ) -> anyhow::Result<()>
 where
     S: Spec,
@@ -650,7 +678,7 @@ where
     Da: DaService<Spec = S::Da>,
 {
     let info =
-        poll_state_update::<S>(state_update_receiver, shutdown_receiver, "update_state").await?;
+        poll_state_update::<S>(state_update_receiver, primary_shutdown, "update_state").await?;
 
     if cfg!(debug_assertions)
         && should_skip_update_state(seq.config.sequencer_kind_config.postgres_config.as_ref())
@@ -714,20 +742,20 @@ where
         }
 
         PreferredSeqOperation::WaitForNodeResyncToTip => {
-            seq.wait_for_node_resync_to_tip(state_update_receiver, shutdown_receiver, info)
+            seq.wait_for_node_resync_to_tip(state_update_receiver, primary_shutdown, info)
                 .await?;
         }
 
         PreferredSeqOperation::WaitForNodeResyncWithAllowedSlack => {
             seq.wait_for_node_resync_with_allowed_slack(
                 state_update_receiver,
-                shutdown_receiver,
+                primary_shutdown,
                 info,
             )
             .await?;
         }
         PreferredSeqOperation::RecoverAndCatchUp => {
-            seq.recover_and_catch_up(state_update_receiver, shutdown_receiver, info)
+            seq.recover_and_catch_up(state_update_receiver, primary_shutdown, info)
                 .await?;
         }
 
@@ -771,7 +799,7 @@ where
         Vec<RuntimeEventResponse<<Self::Rt as RuntimeEventProcessor>::RuntimeEvent>>,
         anyhow::Error,
     > {
-        let num_events = event_nums.end - event_nums.start;
+        let num_events = event_range_len(&event_nums)?;
         trace!(events_len = num_events, "listing events");
 
         let events = self.transaction_cache.list_events(event_nums).await?;
@@ -786,7 +814,7 @@ where
         // same logic.
         self.synchronized_state_updator
             .check_readiness_msg(
-                self.config.max_concurrent_blobs,
+                self.config.max_concurrent_batch_blobs,
                 self.stop_at_rollup_height,
                 "check_readiness",
             )
@@ -986,6 +1014,13 @@ where
 
         Ok(())
     }
+
+    async fn proof_blob_sender_status(&self) -> anyhow::Result<BlobSenderStatus> {
+        self.synchronized_state_updator
+            .proof_blob_sender_status_msg("proof_blob_sender_status")
+            .await
+            .map_err(|e| e.into_state_update_error())
+    }
 }
 
 /// Transaction confirmation data of [`PreferredSequencer`].
@@ -1028,8 +1063,7 @@ where
     S: Spec,
     Rt: Runtime<S>,
 {
-    let mut checkpoint =
-        StateCheckpoint::new(latest_state_info.storage.clone(), &runtime.kernel(), None);
+    let mut checkpoint = StateCheckpoint::new(latest_state_info.storage.clone(), &runtime.kernel());
     let mut state = KernelStateAccessor::from_checkpoint(&runtime.kernel(), &mut checkpoint);
 
     runtime.kernel().next_sequence_number(&mut state)
@@ -1110,22 +1144,20 @@ fn accepts_preferred_batches<B: BlobSelector>(_blob_selector: B) -> bool {
 
 #[track_caller]
 pub(crate) fn exit_rollup(
-    shutdown_sender: &watch::Sender<()>,
+    primary_shutdown: &PrimaryShutdownController,
 ) -> impl std::future::Future<Output = ()> {
     let location = std::panic::Location::caller();
-    exit_rollup_inner(shutdown_sender.clone(), location)
+    exit_rollup_inner(primary_shutdown.clone(), location)
 }
 
 async fn exit_rollup_inner(
-    shutdown_sender: watch::Sender<()>,
+    primary_shutdown: PrimaryShutdownController,
     location: &'static std::panic::Location<'static>,
 ) {
     // In the Kubernetes environment, logs are sometimes lost during shutdown.
     // This delay ensures logs have time to be flushed before the application exits.
     tracing::info!("Shutting down the rollup");
-    if shutdown_sender.send(()).is_err() {
-        tracing::error!(%location, "Failed to send shutdown signal");
-    }
+    primary_shutdown.shutdown_with_location(location);
     let sleep_time = Duration::from_secs(5);
     tracing::error!(%location, after = ?sleep_time, "Calling std::process::exit(1)");
     println!("Calling std::process::exit(1): {location}");

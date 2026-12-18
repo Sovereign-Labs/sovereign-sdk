@@ -14,14 +14,12 @@ use revm::context::result::{ExecutionResult, ResultAndState};
 use revm_database_interface::TryDatabaseCommit;
 use sov_address::{EthereumAddress, FromVmAddress};
 use sov_modules_api::capabilities::ChainState;
-use sov_modules_api::capabilities::SequencingDataHandler;
 use sov_modules_api::capabilities::TransactionAuthenticator;
-use sov_modules_api::macros::config_value;
 use sov_modules_api::prelude::UnwrapInfallible;
 use sov_modules_api::transaction::AuthenticatedTransactionAndRawHash;
 use sov_modules_api::{
     ApiStateAccessor, DispatchCall, GasMeter, GasSpec, GetGasPrice, InfallibleStateReaderAndWriter,
-    Runtime, SequencerType, Spec, StateAccessor, StateProvider,
+    Runtime, SequencerType, Spec, StateAccessor, StateProvider, CHAIN_ID,
 };
 use sov_rollup_interface::stf::RawTx;
 use sov_rollup_interface::TxHash;
@@ -29,9 +27,10 @@ use sov_rpc_eth_types::{RevertError, RpcInvalidTransactionError};
 use sov_state::User;
 use tracing::trace;
 
-impl<S: Spec> Evm<S>
+impl<S: Spec, P> Evm<S, P>
 where
     S::Address: FromVmAddress<EthereumAddress>,
+    P: crate::precompiles::EvmPrecompileSet<S>,
 {
     /// Runs a quick EVM simulation and returns `Err` with a proper revert
     /// error (including raw output bytes) if the transaction would revert.
@@ -240,11 +239,7 @@ where
 
         let mut runtime = R::default();
         let sequencing_data = if sequencer_type == SequencerType::Preferred {
-            Some(
-                borsh::to_vec(&runtime.sequencing_data_handler().create_sequencing_data())
-                    .map(sov_rollup_interface::Bytes::from)
-                    .map_err(|err| format!("sequencing data serialization failed: {err}"))?,
-            )
+            Some(sov_modules_api::capabilities::new_tx_sequencing_data::<S, R>())
         } else {
             None
         };
@@ -330,7 +325,7 @@ where
         }
 
         if request.chain_id.is_none() {
-            request.chain_id = Some(config_value!("CHAIN_ID"));
+            request.chain_id = Some(*CHAIN_ID);
         }
     }
 
@@ -379,7 +374,7 @@ where
         let input = request.input.clone().into_input().unwrap_or_default();
         Ok(EthereumTxEnvelope::Eip1559(Signed::new_unchecked(
             TxEip1559 {
-                chain_id: request.chain_id.unwrap_or(config_value!("CHAIN_ID")),
+                chain_id: request.chain_id.unwrap_or(*CHAIN_ID),
                 nonce,
                 gas_limit,
                 max_fee_per_gas,

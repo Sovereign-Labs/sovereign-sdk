@@ -10,7 +10,7 @@ finalization_blocks = 0 # Defines how many blocks progress to finalization. Set 
 # failure_behavior = "none" # Configures failure injection for testing. Options: "none", or structured variants for testing
 
 [da.block_producing.periodic]
-block_time_ms = 1_000
+block_time_ms = 1000
 
 # Alternative block producing modes:
 # [da.block_producing.manual] # Manual block production mode
@@ -28,23 +28,37 @@ block_time_ms = 1_000
 [storage]
 # The path to the rollup's data directory. Paths that do not begin with `/` are interpreted as relative paths.
 path = "demo_data"
-# ledger_db_path = "demo_data/ledger-db" # A path override for the ledger db; by default, it is stored at {storage_path}/ledger-db
-state_cache_size = 4294967296 # 4 GiB. Default is 1 GiB.
+# Optional exact database directories; relative paths use the process working directory.
+# live_db_path = "/mnt/fast/live" # Default: demo_data/state-db
+# ledger_db_path = "/mnt/ledger/ledger-db" # Default: demo_data/ledger
+# user_nomt_db_path = "/mnt/nomt/user" # Default: demo_data/user_nomt_db
+state_cache_size = 4294967296 # In bytes (4 GiB). Default is 1 GiB.
 user_commit_concurrency = 4 # Number of concurrent commit workers for user state
-user_hashtable_buckets = 15_000_000 # Expected state size, cannot be changed after creation
+user_hashtable_buckets = 15_000_000 # Sized for expected state; can be raised later (grown at startup), never lowered
 user_preallocate_ht = false # Whether to preallocate hashtable file for user db
-# user_page_cache_size = 1073741824 # Page cache size for user state in bytes
-# user_leaf_cache_size = 536870912 # Leaf cache size for user state in bytes
+# user_page_cache_size = 1024 # Page cache size for user state in MiB. Default is 256 MiB.
+# user_leaf_cache_size = 512 # Leaf cache size for user state in MiB. Default is 256 MiB.
 # user_page_cache_upper_levels = 2 # Page cache upper levels for user state (higher values can improve performance on high-RAM machines)
 kernel_commit_concurrency = 2 # Number of concurrent commit workers for kernel state
 # kernel_hashtable_buckets = 256000 # Hashtable buckets for kernel db
 # kernel_preallocate_ht = false # Whether to preallocate hashtable file for kernel db
-# kernel_page_cache_size = 268435456 # Page cache size for kernel state in bytes
-# kernel_leaf_cache_size = 134217728 # Leaf cache size for kernel state in bytes
+# kernel_page_cache_size = 256 # Page cache size for kernel state in MiB. Default is 256 MiB.
+# kernel_leaf_cache_size = 128 # Leaf cache size for kernel state in MiB. Default is 256 MiB.
 # kernel_page_cache_upper_levels = 2 # Page cache upper levels for kernel state (higher values can improve performance on high-RAM machines)
-pruner_block_interval = 100 # How often to run pruner measured by DA blocks
-pruner_versions_to_keep = 20 # Number of versions available for historical querying
-# pruner_max_batch_size = 300000 # The maximum number of key/value pairs to prune in a single batch. Each key is about 70 bytes, so your pruner memory requirements will be about 21MB by default.
+# nomt_metrics_enabled = true # NOMT page-cache and fetch-time metrics for user and kernel state. Hashtable occupancy is reported either way.
+# State-version pruning policy. Omit this whole section to disable pruning (the default).
+# Modes: `periodic` (below), `once_at_startup`, or an explicit `off`.
+[storage.pruner.periodic]
+block_interval = 100 # How often to run the pruner, measured in DA blocks
+versions_to_keep = 20 # Number of versions available for historical querying
+# max_batch_size = 300000 # Max key/value pairs pruned per batch. Each key is about 70 bytes, so the default uses about 21MB.
+# Note: within each pass user state is pruned before kernel state, so a small value can leave kernel historical state on disk until user pruning catches up.
+#
+# Alternatively, prune once synchronously at startup and never during steady-state operation:
+# [storage.pruner.once_at_startup]
+# versions_to_keep = 20
+# max_batch_size = 300000
+# compact_after = false # If true, compact the pruned column families afterward to reclaim disk (heavy)
 
 # We define the rollup's genesis to occur at block number `genesis_height`. The rollup will ignore
 # any blocks before this height, and any blobs at this height will not be processed
@@ -61,6 +75,7 @@ bind_port = 12346
 # The fully qualified public name of the server, in case the rollup is running behind a proxy
 # public_address = "http://rollup.sovereign.xyz"
 # cors = "permissive" # CORS configuration: "permissive" or "restrictive"
+# max_rpc_response_body_size = 10485760 # Max size of a single JSON-RPC response in bytes (default: 10 MiB)
 
 [monitoring]
 telegraf_address = "udp://127.0.0.1:8094"
@@ -76,17 +91,26 @@ tokio_runtime_metrics_interval_millis = 500
 # This is a number of metrics, not serialized bytes.
 # The total number of bytes to be held in memory might vary per metric + `max_datagram_size`
 # max_pending_metrics = 1000
+# In-process aggregation of JSON-RPC call statistics. Omit the section to use defaults.
+# [monitoring.rpc_aggregation]
+# flush_interval_secs = 10 # How often aggregated RPC statistics are flushed to the metrics server, in seconds
+# slow_call_threshold_ms = 500 # Calls at least this slow emit an individual metric point and a debug-level log line with the request parameters
+# max_slow_call_points_per_window = 10 # Maximum number of individual slow-call points emitted per flush window
 
 [proof_manager]
 aggregated_proof_block_jump = 1
 prover_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
-max_number_of_transitions_in_db = 100
-max_number_of_transitions_in_memory = 30
+max_number_of_transitions_in_db = 1000
+max_number_of_transitions_in_memory = 100
+# eager_proof_submission = true # When true, proofs are submitted as each block arrives; when false, submission is deferred until the batch is full, then submitted concurrently
+# prover_thread_count_override = 5 # Override for the number of prover threads. When unset, defaults to 2 * aggregated_proof_block_jump + 1
+max_number_of_aggregated_proofs_in_memory = 5
+max_concurrent_proof_blobs = 1024
 
 [sequencer]
 blob_processing_timeout_secs = 3000
 max_batch_size_bytes = 1048576
-max_concurrent_blobs = 128
+max_concurrent_batch_blobs = 128
 max_allowed_node_distance_behind = 10
 rollup_address = "sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf"
 # automatic_batch_production = true # Whether to automatically produce batches
@@ -101,32 +125,36 @@ disable_state_root_consistency_checks = true
 # "TryToSave" - Attempt to recover by flushing batches and catching up with the chain
 recovery_strategy = "TryToSave"
 batch_execution_time_limit_millis = 2000 # Do no more than 2000ms of work per batch, even if the DA layer isn't producing blocks regularly
-# The sequencer optimistically pre-executes transactions across multiple worker threads.
-# This warms up caches so the main transaction executor can run with ready-to-use data.
-# This variable determines the number of worker threads.
-num_cache_warmup_workers = 0
 # minimum_profit_per_tx = 0 # Minimum fee the preferred sequencer accepts per tx, in rollup tokens
 # events_channel_size = 10000 # Size of Tokio channel for streaming events. Larger values increase memory usage
 ideal_lag_behind_finalized_slot = 3 # Ideal buffer of finalized slots to maintain. Larger values mean forced transactions take longer to be included, but allow more buffering when the DA layer is unstable
 # db_event_channel_size = 10000 # Event buffer size while update_state is running
 # maximum_future_nonce_delta = 100 # Max nonce gap the sequencer will accept and queue for out-of-order txs
 # future_nonce_transaction_timeout_millis = 2000 # Timeout for queued future-nonce transactions
+# use_pi_rate_limiter = false # Enable the experimental PI controller for rate limiting; smooths the tx acceptance rate over time instead of suddenly rejecting all txs when the batch is full
 
 #[sequencer.preferred.postgres_config]
 #postgres_connection_string = "postgresql://user:pass@host/db" # HIGHLY RECOMMENDED: Use Postgres instead of RocksDB for soft confirmed transactions
 #node_id = "node_1"
 #node_role = "Leader" # Other options are "Replica", "ReplicaNoLeaderSync", or "DbElected"
 #[sequencer.preferred.postgres_config.leader_election] # Configuration for leader election timing
-#leader_timeout_millis = 500 # Maximum time in milliseconds without a heartbeat before a leader is considered inactive
+#leader_timeout_millis = 1000 # Maximum time in milliseconds without a heartbeat before a leader is considered inactive
 #grace_period_millis = 10000 # Minimum time in milliseconds after leader acquisition before another node can take over
 #heartbeat_interval_millis = 100 # Interval in milliseconds between heartbeat updates
 
 
 # [sequencer.preferred.rate_limiter] # Setting related to rate limiter.
-# max_nb_of_concurrent_users_in_rate_limiter = 100000 # Limit on how many concurrent users the rate limiter can handle.
+# max_nb_of_concurrent_users_in_rate_limiter = 100000 # The cache size for the rate limiter.
 # max_requests_per_second = 10000 # Limit on requests per second.
-# address_custom_limits = [] 
-# ip_custom_limits = []
+# Per-address overrides; each entry is [rollup_address, limits].
+# address_custom_limits = [["sov1lzkjgdaz08su3yevqu6ceywufl35se9f33kztu5cu2spja5hyyf", { resources_per_bucket = 50, refill_rate = 10 }]]
+# Per-network rate limits; each entry is [network, limits]. Accepts CIDR ("10.0.0.0/8") or a bare IP ("192.168.1.5", treated as a host network).
+# ip_custom_limits = [
+#     ["10.0.0.0/8", { resources_per_bucket = 10, refill_rate = 2 }],
+#     ["192.168.1.5", { resources_per_bucket = 8, refill_rate = 2 }],
+# ]
+# Rate limiting on gas is currently disabled, so this param has no impact on runtime behavior. Defaults to the maximum rollup height.
+# height_for_gas_limit_computation = 1000000
 # [sequencer.preferred.rate_limiter.default_limits]
 # resources_per_bucket = 20 # The resources allocated per user per rate-limiting bucket, defined in units of 1/1000th of a full batch. E.g. resources_per_bucket = 10 would mean each bucket allows the user to use 1% of a full batch capacity.
 # refill_rate = 5 # The refill rate of buckets. E.g. if refill_rate = 5, the user's rate limiting bucket will be refilled up to five times every batch.

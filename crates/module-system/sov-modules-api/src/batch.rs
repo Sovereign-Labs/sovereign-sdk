@@ -190,6 +190,9 @@ pub struct ProvisionalSequencerOutcome<S: Spec> {
     pub penalty: Amount,
     /// Whether the sequencer has run out of funds
     pub execution_status: MaybeExecuted<S>,
+    /// Native scratchpad recorded while executing with the transaction's sequencing data.
+    #[cfg(feature = "native")]
+    pub sequencing_scratchpad: crate::SequencingScratchpadContents,
 }
 
 /// The reason a transaction was rejected by the sequencer due to insufficient funds.
@@ -238,6 +241,8 @@ impl<S: Spec> ProvisionalSequencerOutcome<S> {
             reward: Amount::ZERO,
             penalty,
             execution_status: MaybeExecuted::SequencerOutOfFunds(reason),
+            #[cfg(feature = "native")]
+            sequencing_scratchpad: Default::default(),
         }
     }
 
@@ -247,6 +252,8 @@ impl<S: Spec> ProvisionalSequencerOutcome<S> {
             reward: Amount::ZERO,
             penalty,
             execution_status: MaybeExecuted::Executed(receipt),
+            #[cfg(feature = "native")]
+            sequencing_scratchpad: Default::default(),
         }
     }
     /// A convenient constructor for provisionally rewarding the sequencer
@@ -255,6 +262,8 @@ impl<S: Spec> ProvisionalSequencerOutcome<S> {
             reward: amount,
             penalty: Amount::ZERO,
             execution_status: MaybeExecuted::Executed(receipt),
+            #[cfg(feature = "native")]
+            sequencing_scratchpad: Default::default(),
         }
     }
 }
@@ -263,12 +272,11 @@ impl<S: Spec> ProvisionalSequencerOutcome<S> {
 /// lifecycle. This is used by the sequencer to unwind failing transactions and to inspect
 /// the set of state changes made by a transaction before committing.
 pub trait InjectedControlFlow<S: Spec> {
-    /// Attempts to warm up the cache. This method only affects transactions executed on the main
-    /// sequencer executor and only if a warm up worker task finishes executing the given transaction
-    /// before the main executor.
-    fn try_warm_up_cache(&mut self, scratchpad: &mut TxScratchpad<S, StateCheckpoint<S>>);
-
-    /// Runs after authentication but before the transaction executes
+    /// Runs after authentication but before the transaction executes.
+    ///
+    /// Returning [`TxControlFlow::IgnoreTx`] drops the transaction as if it had never been
+    /// submitted: no receipt is created and [`Self::post_tx`] is *not* called for it. This is
+    /// only allowed in the sequencer, since it would make execution non-deterministic elsewhere.
     fn pre_flight<RT: Runtime<S>>(
         &self,
         runtime: &RT,
@@ -305,8 +313,6 @@ pub trait IncrementalBatch<S: Spec>: Iterator<Item = (FullyBakedTx, Self::Contro
 }
 
 impl<S: Spec> InjectedControlFlow<S> for NoOpControlFlow {
-    fn try_warm_up_cache(&mut self, _scratchpad: &mut TxScratchpad<S, StateCheckpoint<S>>) {}
-
     fn pre_flight<RT: Runtime<S>>(
         &self,
         _runtime: &RT,

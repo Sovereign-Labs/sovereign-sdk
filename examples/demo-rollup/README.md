@@ -53,16 +53,17 @@ If you don't need ZK guest to be compiled,
 for faster compilation time you can export `export SKIP_GUEST_BUILD=1`environment variable in each terminal you run.
 There are multiple options available:
 - `export SKIP_GUEST_BUILD=1` or `export SKIP_GUEST_BUILD=true`: both guest VMs builds are skipped
-* `export SKIP_GUEST_BUILD=risc0`: only risc0 VM build is skipped, sp1 guest is built.
-* `export SKIP_GUEST_BUILD=sp1`: only sp1 VM build is skipped, risc0 is built.
+* `export SKIP_GUEST_BUILD=sp1`: only sp1 VM build is skipped, risc0 guest is built.
+* `export SKIP_GUEST_BUILD=risc0`: only risc0 VM build is skipped, sp1 is built.
 * `export SKIP_GUEST_BUILD=0`, `export SKIP_GUEST_BUILD=false` or any other string: both guests are built.
 
-By default, demo-rollup disables proving. If you want to enable proving, several options are available:
+The default `MockDemoRollup` blueprint uses MockZkvm as the inner zkVM. Selecting `--zk-vm sp1` switches to SP1, which requires the SP1 guest ELF when proving is enabled.
 
-- `export SOV_PROVER_MODE=skip` Skips verification logic.
+By default, demo-rollup disables proving. To enable proving:
+
 - `export SOV_PROVER_MODE=prove` Run the rollup verifier and create a SNARK of execution.
 
-(!) Please note, that if guest binary building is skipped (`SKIP_GUEST_BUILD`), only `SOV_PROVER_MODE=skip` will work, otherwise error about missing binary occurs.
+(!) Please note, that if guest binary building is skipped (`SKIP_GUEST_BUILD`) for a zkVM that requires a guest ELF, proving will fail with a missing binary error. Leave `SOV_PROVER_MODE` unset to disable proving.
 
 ### Run a local DA layer instance
 
@@ -74,8 +75,8 @@ This setup works with an in-memory DA that is easy to set up for testing purpose
 
 ```shell,test-ci
 $ cd examples/demo-rollup/
-$ export RISC0_DEV_MODE=true
 $ export SOV_PROVER_MODE=prove
+$ export SP1_PROVER=mock
 $ make build
 ```
 
@@ -89,7 +90,7 @@ $ make clean
 3. Now run the demo-rollup full node, as shown below.
 
 ```sh,test-ci,bashtestmd:long-running,bashtestmd:wait-until=rest_address
-$ RISC0_DEV_MODE=true ../../target/debug/sov-demo-rollup
+$ SP1_PROVER=mock ../../target/debug/sov-demo-rollup --zk-vm sp1
 ```
 
 Leave it running while you proceed with the rest of the demo.
@@ -108,9 +109,9 @@ Once a batch is submitted, the output should also contain the transaction hashes
 
 ```text
 2025-10-24T12:40:48.335845Z  INFO sov_cli::workflows::node: Executing node workflow
-2025-10-24T12:40:48.348358Z  INFO sov_cli::workflows::node: Submitting tx index=0 tx_hash=0x3989ba9503b672e91eb2b93fbbd5ae83bd2bee21faf30048b5bbe501b62d4803
+2025-10-24T12:40:48.348358Z  INFO sov_cli::workflows::node: Submitting tx index=0 tx_hash=0x20950b76b653622fb25ca0e38f0dece5619a858714d30c7af282726effdd47cd
 2025-10-24T12:40:48.348379Z  INFO sov_node_client: Calling `publish_batch` sequencer endpoint txs_included=1
-2025-10-24T12:40:48.358028Z  INFO sov_node_client: Submitted tx hash="0x3989ba9503b672e91eb2b93fbbd5ae83bd2bee21faf30048b5bbe501b62d4803"
+2025-10-24T12:40:48.358028Z  INFO sov_node_client: Submitted tx hash="0x20950b76b653622fb25ca0e38f0dece5619a858714d30c7af282726effdd47cd"
 2025-10-24T12:40:48.358060Z  INFO sov_node_client: Going to wait for batch to be processed max_waiting_time=300s
 2025-10-24T12:40:50.477229Z  INFO sov_node_client: Rollup has processed the submitted batch!
 ```
@@ -120,7 +121,7 @@ this case have the TokenCreated Event
 
 ```sh,test-ci,bashtestmd:compare-output
 $ sleep 5
-$ curl -sS http://127.0.0.1:12346/ledger/txs/0x3989ba9503b672e91eb2b93fbbd5ae83bd2bee21faf30048b5bbe501b62d4803/events | jq
+$ curl -sS http://127.0.0.1:12346/ledger/txs/0x20950b76b653622fb25ca0e38f0dece5619a858714d30c7af282726effdd47cd/events | jq
 [
   {
     "type": "event",
@@ -154,7 +155,7 @@ $ curl -sS http://127.0.0.1:12346/ledger/txs/0x3989ba9503b672e91eb2b93fbbd5ae83b
       "type": "moduleRef",
       "name": "Bank"
     },
-    "tx_hash": "0x3989ba9503b672e91eb2b93fbbd5ae83bd2bee21faf30048b5bbe501b62d4803"
+    "tx_hash": "0x20950b76b653622fb25ca0e38f0dece5619a858714d30c7af282726effdd47cd"
   }
 ]
 ```
@@ -333,12 +334,12 @@ Adding the following transaction to batch:
       }
     }
   },
-  "chain_hash": "0x6ac7496d0e70518f8368d4771e5cd3cf056e9653987ce89e5c47e01d415fbcd3",
+  "chain_hash": "0xf90c71c495f59c4fb44bd827d85d9f0273a3dda3def75222d738db6851fbad71",
   "details": {
     "max_priority_fee_bips": 0,
     "max_fee": "100000000",
     "gas_limit": null,
-    "chain_id": 4321
+    "chain_hash_fragment": "5736730048957844729"
   }
 }
 ```

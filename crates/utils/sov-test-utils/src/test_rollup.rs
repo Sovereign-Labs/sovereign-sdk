@@ -13,38 +13,43 @@ use crate::postgres::CreatePostgresError;
 use crate::{Transaction, TEST_MOCK_DA_POLLING_INTERVAL};
 use crate::{
     TEST_DEFAULT_PROVER_ADDRESS, TEST_DEFAULT_SEQUENCER_ADDRESS, TEST_MAX_BATCH_SIZE,
-    TEST_MAX_CONCURRENT_BLOBS,
+    TEST_MAX_CONCURRENT_BATCH_BLOBS, TEST_MAX_CONCURRENT_PROOF_BLOBS,
 };
 use anyhow::Context;
-use derivative::Derivative;
+use borsh::BorshDeserialize;
 use serde::Deserialize;
+use sov_api_spec::types;
 use sov_api_spec::types::TxInfoWithConfirmation;
 use sov_api_spec::WsSubscription;
 use sov_blob_sender::BlobExecutionStatus;
+use sov_blob_storage::PreferredBatchData;
 use sov_cli::wallet_state::PrivateKeyAndAddress;
 use sov_cli::NodeClient;
-use sov_db::config::RollupDbConfig;
+use sov_db::config::{PrunerConfig, RollupDbConfig};
 use sov_db::ledger_db::LedgerDb;
 use sov_mock_da::storable::rpc::MockDaClientConfig;
 use sov_mock_da::storable::rpc::StorableMockDaClient;
 use sov_mock_da::storable::StorableMockDaService;
 use sov_mock_da::{BlockProducingConfig, MockAddress, MockDaConfig, MockDaSpec};
 use sov_modules_api::capabilities::RollupHeight;
+use sov_modules_api::capabilities::TransactionAuthenticator;
 use sov_modules_api::execution_mode::Native;
 use sov_modules_api::prelude::axum;
 use sov_modules_api::prelude::axum::extract::Request;
 use sov_modules_api::prelude::axum::ServiceExt;
 use sov_modules_api::ModuleExecutionConfig;
-use sov_modules_api::{Spec, Zkvm};
+use sov_modules_api::Spec;
+use sov_modules_api::{BlobReaderTrait, FullyBakedTx};
 pub use sov_modules_rollup_blueprint::FullNodeBlueprint;
 use sov_modules_rollup_blueprint::RollupBlueprint;
-use sov_modules_stf_blueprint::{GenesisParams, Runtime};
+use sov_modules_stf_blueprint::Runtime;
+use sov_rollup_full_node_interface::DaSyncState;
+use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::node::da::DaService;
-use sov_rollup_interface::node::{DaSyncState, SyncStatus};
+use sov_rollup_interface::node::SyncStatus;
 use sov_rollup_interface::storage::HierarchicalStorageManager;
-use sov_rollup_interface::zk::ZkvmHost;
-use sov_rollup_interface::StateUpdateInfo;
+use sov_rollup_interface::TxHash;
 use sov_sequencer::preferred::{ConfiguredNodeRole, PostgresConfig, PreferredSequencerConfig};
 use sov_sequencer::test_stateless::TestStatelessSequencer;
 use sov_sequencer::SeqConfigExtension;
@@ -52,6 +57,7 @@ use sov_sequencer::{
     ForcedTxBatchNotification, SequencerApis, SequencerConfig, SequencerKindConfig, SequencerRole,
     SovRateLimiterConfig, StateUpdateNotification,
 };
+use sov_shutdown::{BackgroundHandle, PrimaryShutdownController};
 pub use sov_stf_runner::processes::RollupProverConfig;
 use sov_stf_runner::{
     HttpServerConfig, MonitoringConfig, ProofManagerConfig, RollupConfig, RunnerConfig,
@@ -64,21 +70,7 @@ use tokio::time::timeout;
 use tokio::time::Duration;
 use tokio_stream::StreamExt;
 
-/// Specifies how to source the genesis data for a rollup.
-#[derive(Derivative)]
-#[derivative(Clone(bound = ""))]
-pub enum GenesisSource<S: Spec, R: Runtime<S>> {
-    /// Genesis data will be parsed from files found at the given paths.
-    ///
-    /// See [`FullNodeBlueprint::create_genesis_config`].
-    Paths(R::GenesisInput),
-    /// Genesis data provided explicitly using [`GenesisParams`].
-    ///
-    /// This is most useful when you're automatically generating genesis data
-    /// rather than parsing it. See e.g.
-    /// [`crate::runtime::genesis::optimistic::HighLevelOptimisticGenesisConfig::generate`].
-    CustomParams(GenesisParams<R::GenesisConfig>),
-}
+pub use sov_modules_rollup_blueprint::GenesisSource;
 
 #[derive(Clone)]
 pub enum StoragePath {
@@ -107,16 +99,21 @@ pub struct RollupBuilderConfig<S: Spec> {
     pub max_infos_in_db: u64,
     pub max_channel_size: u64,
     pub telegraf_address: sov_stf_runner::TelegrafSocketConfig,
-    pub rollup_prover_config: Option<RollupProverConfig<S::InnerZkvm>>,
+    pub rollup_prover_config: RollupProverConfig,
     pub storage: StoragePath,
     pub axum_host: String,
     pub axum_port: u16,
     pub max_batch_size_bytes: usize,
-    pub max_concurrent_blobs: usize,
+    pub max_concurrent_batch_blobs: usize,
+    pub max_concurrent_proof_blobs: usize,
     pub blob_processing_timeout_secs: u64,
     pub start_at_rollup_height: Option<RollupHeight>,
     pub stop_at_rollup_height: Option<RollupHeight>,
     pub extension: Option<SeqConfigExtension>,
+    pub start_fresh_outer_proof_on_resync: bool,
+    /// State-version pruning policy applied to the node's DB config. Defaults to
+    /// `PrunerConfig::Off`, matching production defaults for fresh test nodes.
+    pub pruner: PrunerConfig,
 }
 
 /// A one-stop shop for building entire rollups and starting them in the
@@ -192,16 +189,18 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
         self
     }
 
-    /// See [`RollupBuilderConfig::rollup_prover_config`].
-    pub fn with_zkvm_host_args(
-        mut self,
-        zkvm_host_args: Arc<<<<R::Spec as Spec>::InnerZkvm as Zkvm>::Host as ZkvmHost>::HostArgs>,
-    ) -> Self {
-        self.config.rollup_prover_config = Some(get_appropriate_rollup_prover_config::<R::Spec>(
-            zkvm_host_args,
-        ));
+    /// Enables the prover for this rollup. Equivalent to setting
+    /// [`RollupBuilderConfig::rollup_prover_config`] to [`RollupProverConfig::Prove`].
+    pub fn enable_prover(mut self) -> Self {
+        self.config.rollup_prover_config = RollupProverConfig::Prove;
 
         self.disable_state_root_consistency_checks()
+    }
+
+    /// Sets [`RollupBuilderConfig::start_fresh_outer_proof_on_resync`].
+    pub fn set_start_fresh_outer_proof_on_resync(mut self, start_fresh: bool) -> Self {
+        self.config.start_fresh_outer_proof_on_resync = start_fresh;
+        self
     }
 
     /// Disable the state root consistency checks.
@@ -251,7 +250,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
 
         let mut node_id = None;
         if let SequencerKindConfig::Preferred(sequencer_conf) = &self.config.sequencer_config {
-            if self.config.rollup_prover_config.is_some()
+            if self.config.rollup_prover_config.is_enabled()
                 && !sequencer_conf.disable_state_root_consistency_checks
             {
                 tracing::warn!("Prover process is enabled, but state root consistency checks are not disabled. This will cause crashes in the sequencer since proofs are created but not yet handled by the sequencer. Consider disabling one of the two options.");
@@ -271,34 +270,19 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
         })?;
 
         let rollup_config = self.rollup_config();
-        let rollup = match &self.genesis {
-            GenesisSource::Paths(genesis_paths) => {
-                blueprint
-                    .create_new_rollup(
-                        genesis_paths,
-                        rollup_config.clone(),
-                        self.config.rollup_prover_config.clone(),
-                        self.config.start_at_rollup_height,
-                        self.config.stop_at_rollup_height,
-                        self.exec_config.clone(),
-                    )
-                    .await?
-            }
-            GenesisSource::CustomParams(genesis_params) => {
-                blueprint
-                    .create_new_rollup_with_genesis_params(
-                        genesis_params.clone(),
-                        rollup_config.clone(),
-                        self.config.rollup_prover_config.clone(),
-                        self.config.start_at_rollup_height,
-                        self.config.stop_at_rollup_height,
-                        self.exec_config.clone(),
-                    )
-                    .await?
-            }
-        };
+        let rollup = blueprint
+            .create_new_rollup_with_genesis_source(
+                self.genesis.clone(),
+                rollup_config.clone(),
+                self.config.rollup_prover_config,
+                self.config.start_at_rollup_height,
+                self.config.stop_at_rollup_height,
+                self.exec_config.clone(),
+                self.config.start_fresh_outer_proof_on_resync,
+            )
+            .await?;
 
-        let shutdown_sender = rollup.shutdown_sender.clone();
+        let primary_shutdown = rollup.primary_shutdown.clone();
 
         let mut other_handles = Vec::new();
         let da_service = rollup.runner.da_service();
@@ -341,7 +325,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
             node_id,
             client,
             da_service,
-            shutdown_sender,
+            primary_shutdown,
             secondary_test_sequencer_client: None,
             _secondary_sequencer_state_sender: None,
             other_handles,
@@ -349,8 +333,10 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
     }
 
     pub fn rollup_config(&self) -> RollupConfig<<R::Spec as Spec>::Address, R::DaService> {
-        let rollup_db_config =
+        let mut rollup_db_config =
             RollupDbConfig::default_in_path(self.config.storage.path().to_path_buf());
+        // Apply the configured pruning policy (default test config leaves pruning disabled).
+        rollup_db_config.pruner = self.config.pruner;
 
         RollupConfig {
             storage: rollup_db_config,
@@ -365,7 +351,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
                 save_tx_bodies: false,
             },
             da: self.da_config.clone(),
-            proof_manager: ProofManagerConfig {
+            proof_manager: Some(ProofManagerConfig {
                 aggregated_proof_block_jump: NonZero::new(self.config.aggregated_proof_block_jump)
                     .unwrap(),
                 prover_address: FromStr::from_str(&self.config.prover_address)
@@ -374,7 +360,10 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
                 max_number_of_transitions_in_memory: NonZero::new(self.config.max_channel_size)
                     .unwrap(),
                 eager_proof_submission: true,
-            },
+                prover_thread_count_override: None,
+                max_number_of_aggregated_proofs_in_memory: NonZero::new(5).unwrap(),
+                max_concurrent_proof_blobs: self.config.max_concurrent_proof_blobs,
+            }),
             sequencer: SequencerConfig {
                 automatic_batch_production: self.config.automatic_batch_production,
                 max_allowed_node_distance_behind: self.config.max_allowed_node_distance_behind,
@@ -385,7 +374,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
                 admin_addresses: vec![],
                 sequencer_kind_config: self.config.sequencer_config.clone(),
                 max_batch_size_bytes: self.config.max_batch_size_bytes,
-                max_concurrent_blobs: self.config.max_concurrent_blobs,
+                max_concurrent_batch_blobs: self.config.max_concurrent_batch_blobs,
                 blob_processing_timeout_secs: self.config.blob_processing_timeout_secs,
                 extension: self.config.extension,
             },
@@ -395,6 +384,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
                 max_datagram_size: None,
                 max_pending_metrics: None,
                 tokio_runtime_metrics_interval_millis: 500,
+                rpc_aggregation: sov_stf_runner::RpcAggregationConfig::standard(),
             },
         }
     }
@@ -407,7 +397,8 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
         RollupBuilderConfig {
             max_allowed_node_distance_behind: 10,
             max_batch_size_bytes: TEST_MAX_BATCH_SIZE,
-            max_concurrent_blobs: TEST_MAX_CONCURRENT_BLOBS,
+            max_concurrent_batch_blobs: TEST_MAX_CONCURRENT_BATCH_BLOBS,
+            max_concurrent_proof_blobs: TEST_MAX_CONCURRENT_PROOF_BLOBS,
             max_channel_size: 60,
             max_infos_in_db: 250 + finalization_blocks as u64,
             automatic_batch_production: true,
@@ -418,7 +409,7 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
             prover_address: TEST_DEFAULT_PROVER_ADDRESS.to_string(),
             sequencer_address: TEST_DEFAULT_SEQUENCER_ADDRESS.to_string(),
             aggregated_proof_block_jump: 1,
-            rollup_prover_config: None,
+            rollup_prover_config: RollupProverConfig::Disabled,
             storage: storage_path,
             telegraf_address: MonitoringConfig::standard().telegraf_address,
             axum_host: "127.0.0.1".to_string(),
@@ -430,6 +421,8 @@ impl<R: FullNodeBlueprint<Native> + Default + 'static> RollupBuilder<R> {
                 max_log_limit: 20000,
                 response_size_limit: (1024 * 1024) - (1024 * 30), // Limit our response size to 1MB, leaving 30kb for headers, overhead, and misestimation.
             }),
+            start_fresh_outer_proof_on_resync: false,
+            pruner: PrunerConfig::Off,
         }
     }
 }
@@ -577,7 +570,7 @@ where
         let da_service = test_rollup.da_service.clone();
 
         let rollup_config = test_rollup.rollup_config.clone();
-        let shutdown_sender = test_rollup.shutdown_sender.clone();
+        let primary_shutdown = test_rollup.primary_shutdown.clone();
         let (secondary_test_sequencer_client, secondary_sequencer_state_sender) =
             match with_secondary_sequencer {
                 Some(addr) => {
@@ -591,7 +584,7 @@ where
                     let (client, sender) = Self::start_secondary_sequencer(
                         da_service.another_on_the_same_layer(addr).await,
                         rollup_config.clone(),
-                        shutdown_sender.clone(),
+                        primary_shutdown.clone(),
                     )
                     .await?;
                     (Some(client), Some(sender))
@@ -608,12 +601,11 @@ where
     async fn start_secondary_sequencer(
         secondary_da_service: StorableMockDaService,
         rollup_config: RollupConfig<<R::Spec as Spec>::Address, R::DaService>,
-        shutdown_sender: tokio::sync::watch::Sender<()>,
+        primary_shutdown: PrimaryShutdownController,
     ) -> anyhow::Result<(
         sov_api_spec::client::Client,
         watch::Sender<StateUpdateInfo<<R::Spec as Spec>::Storage>>,
     )> {
-        let mut shutdown_receiver = shutdown_sender.subscribe();
         let blueprint: R = Default::default();
 
         let mut storage_manager = blueprint.create_storage_manager(&rollup_config, false)?;
@@ -650,11 +642,11 @@ where
                 &rollup_config.storage.path,
                 &rollup_config.sequencer.with_seq_config(()),
                 ledger_db,
-                shutdown_sender,
+                primary_shutdown.clone(),
             )
             .await?;
 
-        let router = SequencerApis::rest_api_server(sequencer.clone(), shutdown_receiver.clone());
+        let router = SequencerApis::rest_api_server(sequencer.clone(), primary_shutdown.clone());
 
         let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -667,7 +659,7 @@ where
                 ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(router),
             )
             .with_graceful_shutdown(async move {
-                shutdown_receiver.changed().await.ok();
+                let _ = primary_shutdown.wait_for_shutdown().await;
             })
             .await
         });
@@ -710,11 +702,11 @@ pub struct TestRollup<R: FullNodeBlueprint<Native>> {
         Arc<<R as FullNodeBlueprint<sov_modules_api::execution_mode::Native>>::DaService>,
     /// Allows programmatically initialize shutdown of the test-rollup.
     /// Used for checking graceful shutdown and restart.
-    pub shutdown_sender: watch::Sender<()>,
+    pub primary_shutdown: PrimaryShutdownController,
     /// Used for cleanup/shutdown logic.
     pub rollup_task: JoinHandle<anyhow::Result<()>>,
     /// For optional handles to background tasks.
-    pub other_handles: Vec<JoinHandle<()>>,
+    pub other_handles: Vec<BackgroundHandle<()>>,
     /// In case the rollup was started with a secondary sequencer, this is the
     /// client that can be used to submit transactions.
     pub secondary_test_sequencer_client: Option<sov_api_spec::client::Client>,
@@ -739,12 +731,14 @@ where
     }
 
     /// Waits for the rollup to shutdown.
-    pub async fn wait_for_rollup_to_shutdown(self, t: tokio::time::Duration) {
+    pub async fn wait_for_rollup_to_shutdown(self, t: tokio::time::Duration) -> RollupBuilder<R> {
         timeout(t, self.rollup_task)
             .await
             .expect("Failed to join rollup task before timeout.")
             .expect("Rollup task panicked.")
             .expect("Rollup execution returned an error.");
+
+        self.builder
     }
 
     /// Waits for the rollup to shutdown without panicking on timeout.
@@ -791,7 +785,7 @@ where
     /// # Arguments
     /// * `t` - Timeout duration
     /// * `expected_panic_substring` - String that must appear in the panic message
-    ///   (e.g., `CrashLocation` variant name)
+    ///   (e.g., `CommitFaultInjectionLocation` variant name)
     ///
     /// # Errors
     /// - If the task doesn't crash within the timeout
@@ -839,9 +833,7 @@ where
 
     /// Shuts down the rollup and waits for all background tasks to finish.
     pub async fn shutdown(self) -> anyhow::Result<RollupBuilder<R>> {
-        if let Err(error) = self.shutdown_sender.send(()) {
-            tracing::info!(%error, "shutdown triggered elsewhere, this is probably OK");
-        }
+        self.primary_shutdown.shutdown();
         self.rollup_task.await.expect("Can't join rollup task")?;
 
         for handle in self.other_handles {
@@ -951,9 +943,30 @@ where
         .await
     }
 
+    /// Checks if the sequencer is not ready specifically because it is syncing, i.e. its node has
+    /// fallen behind the DA head (see `SequencerNotReadyDetails::Syncing`).
+    pub async fn is_sequencer_syncing(&self) -> bool {
+        match self.client.client.is_ready().await {
+            Err(err) => err.to_string().contains("fell out of sync"),
+            Ok(_) => false,
+        }
+    }
+
+    /// Polls the sequencer until it reports the syncing (node-behind) not-ready reason.
+    ///
+    /// Times out after TestRollup::POLLING_TIMEOUT seconds. Fails fast if the rollup crashes (see
+    /// [`TestRollup::wait_for_condition`]).
+    pub async fn wait_for_sequencer_syncing(&self) -> anyhow::Result<()> {
+        self.wait_for_condition(
+            || async { Ok(self.is_sequencer_syncing().await) },
+            "sequencer to enter syncing",
+        )
+        .await
+    }
+
     /// Generic helper for waiting on a condition with timeout and polling.
     ///  * condition_string: inserted into "Timeout waiting for {condition_string}", format accordingly
-    async fn wait_for_condition<F, Fut>(
+    pub async fn wait_for_condition<F, Fut>(
         &self,
         mut condition_check: F,
         condition_string: &str,
@@ -964,6 +977,13 @@ where
     {
         let wait_loop = async {
             loop {
+                // Fail fast if the rollup crashed instead of reaching the awaited condition, so a
+                // regression surfaces as a clear crash error rather than waiting out the timeout.
+                anyhow::ensure!(
+                    !self.is_rollup_crashed(),
+                    "rollup crashed while waiting for {}",
+                    condition_string
+                );
                 match condition_check().await {
                     Ok(true) => return Ok(()),
                     Ok(false) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -1128,6 +1148,14 @@ where
         let resp = self.client.client.send_tx_to_sequencer(&tx).await?;
         Ok(resp.into_inner())
     }
+
+    pub async fn subscribe_finalized_slots(&self) -> WsSubscription<types::Slot> {
+        self.client.client.subscribe_finalized_slots().await
+    }
+
+    pub async fn subscribe_aggregated_proof(&self) -> WsSubscription<types::AggregatedProof> {
+        self.client.client.subscribe_aggregated_proof().await
+    }
 }
 
 impl<R> TestRollup<R>
@@ -1191,6 +1219,51 @@ where
         }
     }
 
+    /// Produces DA blocks and scans new batch blobs until every hash in `tx_hashes` has been
+    /// published in a preferred-sequencer batch, returning the published txs keyed by hash.
+    ///
+    /// Hashes are computed with the blueprint runtime's transaction authenticator.
+    /// Scanning starts after `last_checked_height`. Panics if `timeout` elapses first, or if a
+    /// requested tx is published more than once within the scanned blocks.
+    pub async fn wait_for_txs_on_da(
+        &self,
+        tx_hashes: &std::collections::BTreeSet<TxHash>,
+        mut last_checked_height: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<std::collections::BTreeMap<TxHash, FullyBakedTx>> {
+        tokio::time::timeout(timeout, async {
+            let mut found = std::collections::BTreeMap::new();
+            loop {
+                self.da_service.produce_block_now().await?;
+                let head_height = self.da_service.get_head_block_header().await?.height;
+                for height in last_checked_height + 1..=head_height {
+                    let mut block = self.da_service.get_block_at(height).await?;
+                    for blob in block.batch_blobs.iter_mut() {
+                        let batch = PreferredBatchData::try_from_slice(blob.full_data())?;
+                        for tx in batch.data.iter() {
+                            let tx_hash = <<R::Runtime as sov_modules_api::Runtime<R::Spec>>::Auth
+                                as TransactionAuthenticator<R::Spec>>::compute_tx_hash(tx)?;
+                            if tx_hashes.contains(&tx_hash) {
+                                let previous = found.insert(tx_hash, tx.clone());
+                                assert!(
+                                    previous.is_none(),
+                                    "tx {tx_hash} was published more than once on the DA layer"
+                                );
+                            }
+                        }
+                    }
+                }
+                if found.len() == tx_hashes.len() {
+                    return Ok(found);
+                }
+                last_checked_height = head_height;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for the submitted txs to be published on the DA layer")
+    }
+
     /// Produce DA blocks, but wait enough time in between, that finalized header poller sees each of them.
     pub async fn tenderly_produce_blocks(&self, n: usize) -> anyhow::Result<()> {
         let da_polling_interval =
@@ -1224,18 +1297,6 @@ pub fn read_private_key<S: Spec>(suffix: &str) -> PrivateKeyAndAddress<S> {
     );
 
     key_and_address
-}
-
-/// Parses [`RollupProverConfig`] from its env. variable.
-pub fn get_appropriate_rollup_prover_config<S: Spec>(
-    host_args: Arc<<<S::InnerZkvm as Zkvm>::Host as ZkvmHost>::HostArgs>,
-) -> RollupProverConfig<S::InnerZkvm> {
-    let skip_guest_build = std::env::var("SKIP_GUEST_BUILD").unwrap_or_else(|_| "0".to_string());
-    if skip_guest_build == "1" {
-        RollupProverConfig::Skip
-    } else {
-        RollupProverConfig::Prove(host_args)
-    }
 }
 
 /// Get rollup height

@@ -14,7 +14,6 @@ workspace = true
 
 [dependencies]
 tracing = { workspace = true, optional = true }
-strum = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "net", "macros", "rt", "io-util"], default-features = false, optional = true }
 serde = { workspace = true }
 bincode = { workspace = true, optional = true }
@@ -25,15 +24,17 @@ derive_more = { workspace = true, features = ["deref_mut", "deref"], optional = 
 derive-new = { workspace = true }
 tokio-metrics = { workspace = true, optional = true }
 hex = { workspace = true }
+sov-shutdown = { workspace = true, optional = true }
 
 anyhow = { workspace = true }
 risc0-zkvm = { workspace = true, default-features = false, features = [
     "std",
 ], optional = true }
 risc0-zkvm-platform = { workspace = true, features = ["export-syscalls"], optional = true }
-sp1-lib = { version = "6.0.2", default-features = false, optional = true }
+sp1-lib = { workspace = true, default-features = false, optional = true }
 
 chrono = { workspace = true, optional = true }
+prometheus = { workspace = true, optional = true }
 
 [dev-dependencies]
 sov-metrics = { path = ".", features = ["native"] }
@@ -53,15 +54,16 @@ risc0 = [
 ]
 sp1 = ["dep:sp1-lib", "dep:bincode"]
 native = [
-    "dep:tokio",
-    "dep:schemars",
-    "dep:tracing",
-    "dep:strum",
-    "dep:bincode",
-    "dep:http",
-    "dep:derivative",
-    "dep:schemars",
-    "dep:derive_more",
-    "dep:tokio-metrics",
-    "sov-metrics/native"
+	"dep:tokio",
+	"dep:schemars",
+	"dep:tracing",
+	"dep:bincode",
+	"dep:http",
+	"dep:derivative",
+	"dep:schemars",
+	"dep:derive_more",
+	"dep:tokio-metrics",
+	"dep:sov-shutdown",
+	"dep:prometheus",
+	"sov-metrics/native",
 ]

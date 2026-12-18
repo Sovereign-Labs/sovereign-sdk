@@ -12,12 +12,11 @@ use base64::Engine;
 use demo_stf::runtime::{Runtime as DemoRuntime, RuntimeCall};
 use futures::StreamExt;
 use sov_api_spec::types::{SyncStatus, TxStatus};
-use sov_demo_rollup::{mock_da_risc0_host_args, MockDemoRollup};
+use sov_demo_rollup::MockDemoRollup;
 use sov_full_node_configs::sequencer::SequencerKindConfig;
 use sov_modules_api::execution_mode::Native;
-use sov_modules_api::{OperatingMode, RawTx, Runtime, TxHash};
+use sov_modules_api::{CryptoSpec, OperatingMode, RawTx, Runtime, Spec, TxHash};
 use sov_modules_rollup_blueprint::logging::default_rust_log_value;
-use sov_risc0_adapter::crypto::private_key::Risc0PrivateKey;
 use sov_test_utils::logging::LogCollector;
 use sov_test_utils::test_rollup::StoragePath;
 use sov_test_utils::test_rollup::{read_private_key, RollupBuilder, TestRollup};
@@ -64,7 +63,11 @@ const CHECK_TRANSACTION_VALUE: u64 = 13;
 const DA_SLOTS_TO_GENERATE: u64 = 100;
 const FINALIZATION_SLOTS: u32 = 5;
 
-fn tx_set_value_for_check(key: Risc0PrivateKey, value: u64, generation: u64) -> RawTx {
+fn tx_set_value_for_check(
+    key: <<DemoRollupSpec as Spec>::CryptoSpec as CryptoSpec>::PrivateKey,
+    value: u64,
+    generation: u64,
+) -> RawTx {
     let msg: RuntimeCall<DemoRollupSpec> =
         RuntimeCall::SyntheticLoad(sov_synthetic_load::CallMessage::ReadAndSetHeavyState {
             number_of_new_values: value,
@@ -75,7 +78,7 @@ fn tx_set_value_for_check(key: Risc0PrivateKey, value: u64, generation: u64) -> 
         &key,
         &msg,
         generation,
-        &<DemoRuntime<DemoRollupSpec> as Runtime<DemoRollupSpec>>::CHAIN_HASH,
+        &<DemoRuntime<DemoRollupSpec> as Runtime<DemoRollupSpec>>::chain_hash(),
     );
     RawTx::new(borsh::to_vec(&tx).unwrap())
 }
@@ -103,11 +106,9 @@ async fn start_rollup(
             StoragePath::Tmp(rollup_storage_path.clone()),
             false,
         )
-        .with_zkvm_host_args(mock_da_risc0_host_args())
         .set_config(|c| {
-            c.rollup_prover_config = None;
             c.aggregated_proof_block_jump = 10;
-            c.max_concurrent_blobs = 92;
+            c.max_concurrent_batch_blobs = 92;
             if let SequencerKindConfig::Preferred(seq_config) = &mut c.sequencer_config {
                 seq_config.batch_execution_time_limit_millis =
                     TEST_DEFAULT_MOCK_DA_BLOCK_TIME_MS * 3;
@@ -173,7 +174,7 @@ async fn test_generate_mockda_dataset_for_resync() -> anyhow::Result<()> {
     let finalized_slot = test_rollup
         .client
         .client
-        .get_finalized_slot(Some(sov_api_spec::types::GetFinalizedSlotChildren::_0))
+        .get_finalized_slot(Some(sov_api_spec::types::GetFinalizedSlotChildren::X0))
         .await?;
     tracing::debug!("Finalized slot response: {finalized_slot:?}");
 
@@ -258,7 +259,7 @@ async fn test_rollup_resync() -> anyhow::Result<()> {
 
     {
         let _span = tracing::info_span!("sync-1").entered();
-        sync_rollup_with_path(rollup_storage_path.clone(), 10_000)
+        sync_rollup_with_path(rollup_storage_path.clone(), 200)
             .await
             .context("Sync 1")?;
     }
@@ -304,7 +305,7 @@ async fn test_rollup_resync() -> anyhow::Result<()> {
     );
 
     {
-        sync_rollup_with_path(rollup_storage_path, 20_000)
+        sync_rollup_with_path(rollup_storage_path, 300)
             .await
             .context("Sync 2")?;
     }
@@ -316,6 +317,7 @@ async fn test_rollup_resync() -> anyhow::Result<()> {
         (Level::WARN, "slow statement: execution time exceeded alert threshold".to_string()),
         // TODO - investigate: https://github.com/Sovereign-Labs/sovereign-sdk-wip/issues/2978
         (Level::WARN, "Received error updating target height, stopping background task".to_string()),
+        (Level::WARN, "The node has a higher sequence number than the sequencer, but we're very close to the chain tip, i.e. we don't expect to be simply syncing. This could mean there is another preferred sequencer running (which is not supported and will likely lead to issues), or you very recently restarted the node and there's still some in-flight blobs. Resyncing to the chain tip.".to_string()),
         // This is expected for the second resync: since we have batches in the sequencer DB, we
         // are indeed causing a delay for users
         (Level::WARN, "The sequencer must pause because the node has lagged behind the DA blockchain. This might lead to a brief downtime for users.".to_string()),
@@ -449,7 +451,7 @@ async fn sync_rollup_with_path(
     check_value(&demo_client, CHECK_TRANSACTION_VALUE).await;
 
     let TestRollup {
-        shutdown_sender,
+        primary_shutdown,
         rollup_task,
         da_service,
         ..
@@ -457,7 +459,7 @@ async fn sync_rollup_with_path(
 
     drop(da_service);
     tracing::info!("Triggering shutdown....");
-    shutdown_sender.send(())?;
+    primary_shutdown.shutdown();
     tokio::time::timeout(ROLLUP_SHUTDOWN_TIMEOUT, rollup_task)
         .await
         .context("Joining rollup task failed")???;

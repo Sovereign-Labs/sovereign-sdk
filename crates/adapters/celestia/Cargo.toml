@@ -20,8 +20,8 @@ bech32 = { workspace = true }
 prost = "0.13"
 
 # Upgrade with care. The new version might be incompatible and require a run of soak tests
-celestia-types = { version = "0.20.0", default-features = false }
-celestia-client = { version = "0.5.0", optional = true }
+celestia-types = { version = "1.3.1", default-features = false }
+celestia-client = { version = "1.3.1", optional = true }
 tendermint = { version = "0.40.4", default-features = false }
 tendermint-proto = { version = "0.40.4" }
 nmt-rs = { workspace = true, features = ["serde", "borsh"] }
@@ -34,6 +34,13 @@ backon = { workspace = true, optional = true }
 derive_more = { workspace = true, default-features = false, features = ["std"] }
 futures = { workspace = true, default-features = false, optional = true }
 hex = { workspace = true, features = ["serde"] }
+# Bare `default-features = false` selects lz4_flex's *unsafe* codec; the guest decodes
+# adversarial bytes, so keep the bounds-checked safe encode/decode paths. Dropping the
+# default `frame` feature also keeps the dependency `std`-free for the guest build.
+lz4_flex = { workspace = true, default-features = false, features = [
+    "safe-encode",
+    "safe-decode",
+] }
 proptest = { workspace = true, features = ["alloc", "std"], optional = true }
 schemars = { workspace = true, features = ["derive"] }
 serde = { workspace = true, default-features = false, features = [
@@ -44,14 +51,15 @@ serde_json = { workspace = true, features = ["alloc"] }
 
 thiserror = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["sync"] }
-tower = { workspace = true, optional = true }
 tracing = { workspace = true }
 # Used by the checker.
 rand = { workspace = true, optional = true }
 
 sov-metrics = { workspace = true, optional = true }
-sov-modules-macros = { workspace = true, optional = true }
+sov-modules-macros = { workspace = true }
 sov-rollup-interface = { workspace = true }
+sov-shutdown = { workspace = true, optional = true }
+sov-universal-wallet = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
 sov-celestia-adapter = { path = ".", features = ["native", "arbitrary"] }
@@ -71,7 +79,7 @@ risc0-zkvm-platform = { workspace = true }
 bincode = { workspace = true }
 rand = { workspace = true, features = ["small_rng"] }
 testcontainers = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "arbitrary"] }
 
 [features]
 default = []
@@ -83,10 +91,10 @@ native = [
     "dep:tokio",
     "sov-celestia-adapter/native",
     "sov-rollup-interface/native",
+    "dep:sov-shutdown",
     "dep:sov-metrics",
     "sov-metrics/native",
-    "dep:tower",
-    "sov-modules-macros?/native",
+    "sov-modules-macros/native",
     "dep:rand",
 ]
 bench = [
@@ -100,6 +108,6 @@ arbitrary = [
     "sov-celestia-adapter/arbitrary",
     "sov-rollup-interface/arbitrary",
     "sov-test-utils/arbitrary",
-    "sov-modules-macros?/arbitrary",
+    "sov-modules-macros/arbitrary",
     "uuid/arbitrary"
 ]

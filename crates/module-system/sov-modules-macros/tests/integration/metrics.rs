@@ -1,8 +1,8 @@
 use sov_metrics::{init_metrics_tracker, MonitoringConfig, TelegrafSocketConfig};
 use sov_modules_api::{Gas, GasMeter};
 use sov_modules_macros::track_gas_constants_usage;
+use sov_shutdown::SecondaryShutdownController;
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
 use tokio::time::timeout;
 
 type S = sov_test_utils::TestSpec;
@@ -38,8 +38,7 @@ async fn test_metrics_macro() {
         .await
         .expect("Impossible to bind to port");
 
-    let (_shutdown_sender, mut shutdown_receiver) = watch::channel(());
-    shutdown_receiver.mark_unchanged();
+    let secondary_shutdown_controller = SecondaryShutdownController::new();
 
     init_metrics_tracker(
         &MonitoringConfig {
@@ -47,8 +46,9 @@ async fn test_metrics_macro() {
             max_datagram_size: Some(1),
             max_pending_metrics: None,
             tokio_runtime_metrics_interval_millis: 500,
+            rpc_aggregation: sov_metrics::RpcAggregationConfig::standard(),
         },
-        shutdown_receiver,
+        &secondary_shutdown_controller,
     );
 
     let input = &mut 10;
@@ -57,7 +57,7 @@ async fn test_metrics_macro() {
 
     // We have one invocation of the metric here.
     let mut buf = [0; 1024];
-    timeout(
+    let (bytes_received, _) = timeout(
         std::time::Duration::from_secs(10),
         channel.recv_from(&mut buf),
     )
@@ -65,12 +65,15 @@ async fn test_metrics_macro() {
     .expect("Timeout while waiting for the UDP channel to receive data")
     .unwrap();
 
-    let mut parsed_buf = std::str::from_utf8(&buf[..]).unwrap().split(" ");
+    let received_metric = std::str::from_utf8(&buf[..bytes_received]).unwrap();
+    let mut parsed_buf = received_metric.split(' ');
     assert_eq!(
         parsed_buf.next().unwrap(),
-        "sov_rollup_gas_constant,name=test_metrics,constant=test,input=10"
+        "sov_rollup_gas_constant,name=test_metrics,constant=test"
     );
-    assert_eq!(parsed_buf.next().unwrap(), "num_invocations=1");
+    let fields = parsed_buf.next().unwrap();
+    assert!(fields.split(',').any(|field| field == "num_invocations=1"));
+    assert!(fields.split(',').any(|field| field == "input=\"10\""));
 }
 
 #[track_gas_constants_usage]
@@ -101,8 +104,7 @@ async fn test_metrics_macro_without_input() {
         .await
         .expect("Impossible to bind to port");
 
-    let (_shutdown_sender, mut shutdown_receiver) = watch::channel(());
-    shutdown_receiver.mark_unchanged();
+    let secondary_shutdown_controller = SecondaryShutdownController::new();
 
     init_metrics_tracker(
         &MonitoringConfig {
@@ -110,15 +112,16 @@ async fn test_metrics_macro_without_input() {
             max_datagram_size: Some(1),
             max_pending_metrics: None,
             tokio_runtime_metrics_interval_millis: 500,
+            rpc_aggregation: sov_metrics::RpcAggregationConfig::standard(),
         },
-        shutdown_receiver,
+        &secondary_shutdown_controller,
     );
 
     test_metrics_without_input();
 
     // We have one invocation of the metric here.
     let mut buf = [0; 1024];
-    timeout(
+    let (bytes_received, _) = timeout(
         std::time::Duration::from_secs(10),
         channel.recv_from(&mut buf),
     )
@@ -126,10 +129,12 @@ async fn test_metrics_macro_without_input() {
     .expect("Timeout while waiting for the UDP channel to receive data")
     .unwrap();
 
-    let mut parsed_buf = std::str::from_utf8(&buf[..]).unwrap().split(" ");
+    let received_metric = std::str::from_utf8(&buf[..bytes_received]).unwrap();
+    let mut parsed_buf = received_metric.split(' ');
     assert_eq!(
         parsed_buf.next().unwrap(),
         "sov_rollup_gas_constant,name=test_metrics_without_input,constant=test"
     );
-    assert_eq!(parsed_buf.next().unwrap(), "num_invocations=1");
+    let fields = parsed_buf.next().unwrap();
+    assert!(fields.split(',').any(|field| field == "num_invocations=1"));
 }

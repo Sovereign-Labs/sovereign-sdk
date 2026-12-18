@@ -4,11 +4,8 @@ use sov_modules_api::rest::ApiState;
 use sov_modules_api::{
     FullyBakedTx, Gas, Runtime, SkippedTxContents, Spec, TransactionReceipt, TxProcessingError,
 };
-use sov_rollup_interface::{
-    crypto::CredentialId,
-    node::{future_or_shutdown, FutureOrShutdownOutput},
-    TxHash,
-};
+use sov_rollup_interface::{crypto::CredentialId, TxHash};
+use sov_shutdown::{BackgroundHandle, FutureOrShutdownOutput, PrimaryShutdownController};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::btree_map;
 use std::collections::hash_map;
@@ -18,8 +15,7 @@ use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::common::{AcceptedTx, ForcedTxBatchNotification};
 use crate::metrics::{
@@ -269,13 +265,17 @@ struct TimeoutQueueTask<S: Spec, Rt: Runtime<S>> {
     /// The timeout duration for all transactions.
     timeout_duration: Duration,
     /// Shutdown notification.
-    shutdown_receiver: watch::Receiver<()>,
+    primary_shutdown: PrimaryShutdownController,
 }
 
 impl<S: Spec, Rt: Runtime<S>> TimeoutQueueTask<S, Rt> {
     async fn run(mut self) {
         loop {
-            let req = match future_or_shutdown(self.input.recv(), &self.shutdown_receiver).await {
+            let req = match self
+                .primary_shutdown
+                .future_or_shutdown(self.input.recv())
+                .await
+            {
                 FutureOrShutdownOutput::Shutdown | FutureOrShutdownOutput::Output(None) => return,
                 FutureOrShutdownOutput::Output(Some(req)) => req,
             };
@@ -284,7 +284,9 @@ impl<S: Spec, Rt: Runtime<S>> TimeoutQueueTask<S, Rt> {
 
             // Sleep until timeout is due
             if !remaining.is_zero() {
-                match future_or_shutdown(tokio::time::sleep(remaining), &self.shutdown_receiver)
+                match self
+                    .primary_shutdown
+                    .future_or_shutdown(tokio::time::sleep(remaining))
                     .await
                 {
                     FutureOrShutdownOutput::Shutdown => return,
@@ -384,7 +386,7 @@ impl<S: Spec, Rt: Runtime<S>> TxExecutionBackend<S, Rt> for SequencerTxExecution
 pub struct NonceBufferInputSender<E: TxExecutionBackend<S, Rt>, S: Spec, Rt: Runtime<S>> {
     buffer_sender_channel: mpsc::Sender<NonceBufferInput<S, Rt>>,
     execution_backend: E,
-    shutdown_receiver: watch::Receiver<()>,
+    primary_shutdown: PrimaryShutdownController,
 }
 
 pub struct NonceBufferTask<E: TxExecutionBackend<S, Rt>, S: Spec, Rt: Runtime<S>> {
@@ -464,7 +466,10 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
         }
     }
 
-    fn drain_and_reject_all_txs(&mut self, reject_error: fn() -> TransactionReceiverResult<S, Rt>) {
+    fn drain_and_reject_all_txs(
+        &mut self,
+        reject_error: impl Fn() -> TransactionReceiverResult<S, Rt>,
+    ) {
         while let Ok(input) = self.buffer_input.try_recv() {
             match input {
                 NonceBufferInput::NewTx { result_sender, .. } => {
@@ -535,7 +540,7 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
         }
     }
 
-    async fn run(&mut self, shutdown_receiver: &mut watch::Receiver<()>) {
+    async fn run(&mut self, primary_shutdown: &PrimaryShutdownController) {
         let mut input_closed = false;
         let mut wipe_closed = false;
         loop {
@@ -546,7 +551,7 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                 // If shutdown and another branch are both ready, prioritize shutdown so queued
                 // messages are drained with shutdown semantics deterministically.
                 biased;
-                _ = shutdown_receiver.changed() => {
+                _ = primary_shutdown.wait_for_shutdown() => {
                     tracing::info!("Nonce buffer task shutting down. Rejecting queued transactions.");
                     self.drain_and_reject_all_txs(shutdown_reject_error::<S, Rt>);
                     return;
@@ -640,8 +645,9 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                             if self.execution_backend.get_current_executor_tx_queue_id()
                                                 > original_tx_queue_id
                                             {
-                                                let _ = result_sender.send(wipe_reject_error());
-                                                self.drain_and_reject_all_txs(wipe_reject_error::<S, Rt>);
+                                                let reason = "Executor queue advanced after downtime";
+                                                let _ = result_sender.send(wipe_reject_error(reason));
+                                                self.drain_and_reject_all_txs(|| wipe_reject_error::<S, Rt>(reason));
                                                 continue;
                                             }
                                             queue.non_persisted.mark_inflight(tx_nonce);
@@ -705,7 +711,11 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                                     // sequencer anyway so we wipe everything.
                                     if is_notready_error(&tx_result) {
                                         let _ = result_sender.send(tx_result);
-                                        self.drain_and_reject_all_txs(wipe_reject_error::<S, Rt>);
+                                        self.drain_and_reject_all_txs(|| {
+                                            wipe_reject_error::<S, Rt>(
+                                                "Sequencer not ready; nonce buffer wiped",
+                                            )
+                                        });
                                         continue;
                                     }
 
@@ -796,11 +806,15 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
                     match forced_tx_batch {
                         Ok(notification) => {
                             tracing::info!(?notification, "Wiping nonce buffer after forced batch execution");
-                            self.drain_and_reject_all_txs(wipe_reject_error::<S, Rt>);
+                            self.drain_and_reject_all_txs(|| {
+                                wipe_reject_error::<S, Rt>("Nonce buffer wiped after forced batch")
+                            });
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "Forced batch notifications lagged; wiping nonce buffer");
-                            self.drain_and_reject_all_txs(wipe_reject_error::<S, Rt>);
+                            self.drain_and_reject_all_txs(|| {
+                                wipe_reject_error::<S, Rt>("Forced batch notifications lagged")
+                            });
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             wipe_closed = true;
@@ -816,8 +830,8 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
         maximum_future_nonce_delta: u64,
         future_nonce_transaction_timeout_millis: u64,
         forced_tx_batch_receiver: broadcast::Receiver<ForcedTxBatchNotification>,
-        mut shutdown_receiver: watch::Receiver<()>,
-    ) -> (JoinHandle<()>, NonceBufferInputSender<E, S, Rt>) {
+        primary_shutdown: PrimaryShutdownController,
+    ) -> (BackgroundHandle<()>, NonceBufferInputSender<E, S, Rt>) {
         let (buffer_sender_channel, buffer_input) = mpsc::channel(MAX_BUFFER_INPUT_QUEUE);
         let (timeout_sender, timeout_receiver) = mpsc::channel(MAX_BUFFERED_TXS);
 
@@ -825,13 +839,13 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
             input: timeout_receiver,
             output: buffer_sender_channel.clone(),
             timeout_duration: Duration::from_millis(future_nonce_transaction_timeout_millis),
-            shutdown_receiver: shutdown_receiver.clone(),
+            primary_shutdown: primary_shutdown.clone(),
         };
 
         let input_sender = NonceBufferInputSender {
             buffer_sender_channel,
             execution_backend: execution_backend.clone(),
-            shutdown_receiver: shutdown_receiver.clone(),
+            primary_shutdown: primary_shutdown.clone(),
         };
 
         let mut main_task = NonceBufferTask {
@@ -846,9 +860,9 @@ impl<E: TxExecutionBackend<S, Rt> + Clone + Send + Sync + 'static, S: Spec, Rt: 
             main_queue_depth_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
         };
 
-        let handle = tokio::spawn(async move {
+        let handle = BackgroundHandle::spawn("nonce-buffer", async move {
             tokio::select! {
-                _ = main_task.run(&mut shutdown_receiver) => {}
+                _ = main_task.run(&primary_shutdown) => {}
                 _ = timeout_task.run() => {}
             }
         });
@@ -860,7 +874,7 @@ impl<E: TxExecutionBackend<S, Rt> + Send + 'static, S: Spec, Rt: Runtime<S>>
     NonceBufferInputSender<E, S, Rt>
 {
     fn is_shutting_down(&self) -> bool {
-        self.shutdown_receiver.has_changed().unwrap_or(true)
+        self.primary_shutdown.is_triggered()
     }
 
     /// Send a message to the main input queue with metrics tracking.
@@ -1002,8 +1016,10 @@ fn err_invalid_nonce<S: Spec, Rt: Runtime<S>>(
     ))))
 }
 
-fn wipe_reject_error<S: Spec, Rt: Runtime<S>>() -> TransactionReceiverResult<S, Rt> {
-    Ok(Err(AcceptTxError::SequencerOverloaded503))
+fn wipe_reject_error<S: Spec, Rt: Runtime<S>>(
+    reason: &'static str,
+) -> TransactionReceiverResult<S, Rt> {
+    Ok(Err(AcceptTxError::SequencerOverloaded503(reason)))
 }
 
 fn shutdown_reject_error<S: Spec, Rt: Runtime<S>>() -> TransactionReceiverResult<S, Rt> {
@@ -1018,7 +1034,7 @@ fn is_notready_error<S: Spec, Rt: Runtime<S>>(result: &TransactionReceiverResult
             Err(accept_tx_error) => match accept_tx_error {
                 AcceptTxError::NotFullySynced(_) => true,
                 AcceptTxError::ReplicaMode
-                | AcceptTxError::SequencerOverloaded503
+                | AcceptTxError::SequencerOverloaded503(_)
                 | AcceptTxError::BatchError { .. }
                 | AcceptTxError::NewTxError(_)
                 | AcceptTxError::RateLimiter(_) => false,
@@ -1040,6 +1056,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
 
     type TestRuntime = TestOptimisticRuntime<TestSpec>;
 
@@ -1366,6 +1383,7 @@ mod tests {
                 let _ = tx.send(AcceptedTx::<Confirmation<TestSpec, TestRuntime>> {
                     tx: baked_tx_clone,
                     tx_hash,
+                    credential_id: None,
                     confirmation: Confirmation {
                         events: vec![],
                         receipt: sov_modules_api::ApiTxEffect::Skipped {
@@ -1392,46 +1410,45 @@ mod tests {
         timeout_override: Option<u64>,
     ) -> (
         NonceBufferInputSender<MockTxExecutionBackend, TestSpec, TestRuntime>,
-        watch::Sender<()>,
+        PrimaryShutdownController,
     ) {
-        let (shutdown_sender, shutdown_receiver) = watch::channel(());
+        let primary_shutdown = PrimaryShutdownController::new();
         let (_forced_tx_batch_notifier, forced_tx_batch_receiver) = broadcast::channel(1);
         let (_handle, sender) = NonceBufferTask::spawn(
             backend.clone(),
             DEFAULT_TEST_MAX_QUEUE_SIZE,
             timeout_override.unwrap_or(DEFAULT_TEST_QUEUE_TIMEOUT_MS),
             forced_tx_batch_receiver,
-            shutdown_receiver,
+            primary_shutdown.clone(),
         );
-        (sender, shutdown_sender)
+        (sender, primary_shutdown)
     }
 
     fn default_test_buffer_task() -> (
         MockTxExecutionBackend,
         NonceBufferInputSender<MockTxExecutionBackend, TestSpec, TestRuntime>,
-        watch::Sender<()>,
+        PrimaryShutdownController,
     ) {
         let backend = MockTxExecutionBackend::new();
-        let (sender, shutdown_sender) = test_buffer_task(&backend, None);
-        (backend, sender, shutdown_sender)
+        let (sender, primary_shutdown) = test_buffer_task(&backend, None);
+        (backend, sender, primary_shutdown)
     }
 
     type DrainTaskParts = (
         NonceBufferTask<MockTxExecutionBackend, TestSpec, TestRuntime>,
         mpsc::Sender<NonceBufferInput<TestSpec, TestRuntime>>,
-        watch::Sender<()>,
-        watch::Receiver<()>,
+        PrimaryShutdownController,
     );
 
     fn build_task_with_channels(backend: MockTxExecutionBackend) -> DrainTaskParts {
         let (buffer_sender_channel, buffer_input) = mpsc::channel(MAX_BUFFER_INPUT_QUEUE);
         let (timeout_sender, _timeout_receiver) = mpsc::channel(MAX_BUFFERED_TXS);
-        let (shutdown_sender, shutdown_receiver) = watch::channel(());
+        let primary_shutdown = PrimaryShutdownController::new();
         let (_forced_tx_batch_notifier, forced_tx_batch_receiver) = broadcast::channel(1);
         let input_sender = NonceBufferInputSender {
             buffer_sender_channel: buffer_sender_channel.clone(),
             execution_backend: backend.clone(),
-            shutdown_receiver: shutdown_sender.subscribe(),
+            primary_shutdown: primary_shutdown.clone(),
         };
         let task = NonceBufferTask {
             buffers: Default::default(),
@@ -1444,12 +1461,7 @@ mod tests {
             timeout_metrics_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
             main_queue_depth_batcher: MetricBatcher::new(METRICS_BATCH_SIZE),
         };
-        (
-            task,
-            buffer_sender_channel,
-            shutdown_sender,
-            shutdown_receiver,
-        )
+        (task, buffer_sender_channel, primary_shutdown)
     }
 
     async fn push_new_tx_input(
@@ -1667,7 +1679,7 @@ mod tests {
                     let err = inner.expect_err(&format!("Expected tx {i} to fail with rejection"));
 
                     assert!(
-                        matches!(err, AcceptTxError::SequencerOverloaded503),
+                        matches!(err, AcceptTxError::SequencerOverloaded503(_)),
                         "Tx {i}: Expected SequencerOverloaded503 rejection, got: {err:?}"
                     );
                 }
@@ -2109,11 +2121,11 @@ mod tests {
     async fn test_shutdown_invalidates_buffer() {
         let backend =
             MockTxExecutionBackend::new().with_execution_delay(Duration::from_millis(200));
-        let (sender, shutdown_sender) = test_buffer_task(&backend, Some(2000)); // Long timeout
+        let (sender, primary_shutdown) = test_buffer_task(&backend, Some(2000)); // Long timeout
 
         let handles = submit_transactions(sender.clone(), (0..5).collect()).await;
         tokio::time::sleep(Duration::from_millis(450)).await;
-        let _ = shutdown_sender.send(());
+        primary_shutdown.shutdown();
         let results = collect_results(handles).await;
         let executed = backend.get_executed_nonces().len();
         assert!(
@@ -2131,8 +2143,7 @@ mod tests {
     #[tokio::test]
     async fn test_shutdown_drains_pending_messages() {
         let backend = MockTxExecutionBackend::new();
-        let (mut task, input_sender, shutdown_sender, mut shutdown_receiver) =
-            build_task_with_channels(backend);
+        let (mut task, input_sender, primary_shutdown) = build_task_with_channels(backend);
 
         let new_tx_receiver = push_new_tx_input(&input_sender, 1, [1; 32]).await;
         let (timed_out_receiver, credential_id, timed_out_hash) =
@@ -2162,10 +2173,10 @@ mod tests {
             .await
             .unwrap();
         drop(input_sender);
-        let _ = shutdown_sender.send(());
+        primary_shutdown.shutdown();
 
         let run_handle = tokio::spawn(async move {
-            task.run(&mut shutdown_receiver).await;
+            task.run(&primary_shutdown).await;
         });
         run_handle.await.unwrap();
 
@@ -2186,8 +2197,7 @@ mod tests {
     #[tokio::test]
     async fn test_wipe_drains_pending_messages() {
         let backend = MockTxExecutionBackend::new().with_tx_queue_id(1);
-        let (mut task, input_sender, shutdown_sender, mut shutdown_receiver) =
-            build_task_with_channels(backend);
+        let (mut task, input_sender, primary_shutdown) = build_task_with_channels(backend);
 
         let trigger_new_tx_receiver = push_new_tx_input(&input_sender, 0, [1; 32]).await;
         let queued_new_tx_receiver = push_new_tx_input(&input_sender, 1, [2; 32]).await;
@@ -2218,8 +2228,11 @@ mod tests {
             .await
             .unwrap();
 
-        let run_handle = tokio::spawn(async move {
-            task.run(&mut shutdown_receiver).await;
+        let run_handle = tokio::spawn({
+            let primary_shutdown = primary_shutdown.clone();
+            async move {
+                task.run(&primary_shutdown).await;
+            }
         });
 
         let trigger_result = tokio::time::timeout(Duration::from_secs(2), trigger_new_tx_receiver)
@@ -2255,7 +2268,7 @@ mod tests {
         )
         .await;
 
-        let _ = shutdown_sender.send(());
+        primary_shutdown.shutdown();
         run_handle.await.unwrap();
     }
 }

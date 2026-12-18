@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use sov_rollup_interface::common::SafeString;
-use sov_universal_wallet::schema::Schema;
+use sov_universal_wallet::schema::safe_string::SafeString;
+use sov_universal_wallet::schema::{ChainData, Schema};
 use sov_universal_wallet::UniversalWallet;
 
 #[derive(BorshSerialize, BorshDeserialize, UniversalWallet)]
@@ -43,6 +43,50 @@ enum TestCallMessage {
 }
 
 #[test]
+fn eip712_domain_rebinds_chain_data() {
+    let message = TestCallMessage::Transfer {
+        amount: 56,
+        to: Address([2u8; 32]),
+    };
+    let input = borsh::to_vec(&message).unwrap();
+    let schema = Schema::of_single_type::<TestCallMessage>()
+        .unwrap()
+        .with_chain_data(ChainData {
+            chain_id: 4321,
+            chain_name: "Original".to_owned(),
+        });
+
+    let original_hash = schema.chain_hash().unwrap();
+    let original_digest = schema.eip712_signing_digest(0, &input).unwrap();
+    let original_json: serde_json::Value =
+        serde_json::from_str(&schema.eip712_json(0, &input).unwrap()).unwrap();
+    assert_eq!(original_json["domain"]["name"], "Original");
+    assert_eq!(original_json["domain"]["chainId"], "0x10e1");
+    assert_eq!(
+        original_json["domain"]["salt"],
+        format!("0x{}", hex::encode(original_hash))
+    );
+
+    let schema = schema.with_chain_data(ChainData {
+        chain_id: 8765,
+        chain_name: "Rebound".to_owned(),
+    });
+    let rebound_hash = schema.chain_hash().unwrap();
+    let rebound_digest = schema.eip712_signing_digest(0, &input).unwrap();
+    let rebound_json: serde_json::Value =
+        serde_json::from_str(&schema.eip712_json(0, &input).unwrap()).unwrap();
+
+    assert_ne!(rebound_hash, original_hash);
+    assert_ne!(rebound_digest, original_digest);
+    assert_eq!(rebound_json["domain"]["name"], "Rebound");
+    assert_eq!(rebound_json["domain"]["chainId"], "0x223d");
+    assert_eq!(
+        rebound_json["domain"]["salt"],
+        format!("0x{}", hex::encode(rebound_hash))
+    );
+}
+
+#[test]
 fn test_call_message() {
     let message = TestCallMessage::Transfer {
         amount: 56,
@@ -56,7 +100,7 @@ fn test_call_message() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0x7eb69c66ea4b5b2240aade5bbb135fccc00e4bce2fc20862222309ae97c542cc"
+    "salt": "0xc9c98a75b8cbb740abaed76daf72a96b82146e25da8efec6e08b09d69da39e5e"
   },
   "message": {
     "Transfer": {
@@ -127,7 +171,7 @@ fn test_unit_enums() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0x07b104a215fcba925e78c1ced02d15c3577b1fbce2b58daa5c5406beb6f99fcd"
+    "salt": "0x524b24ada88077ce1c1cc7bca861085b4f9dec7853ae4c912b4a37556671b661"
   },
   "message": {
     "m": "one",
@@ -188,7 +232,7 @@ fn test_enums_2() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0x07b104a215fcba925e78c1ced02d15c3577b1fbce2b58daa5c5406beb6f99fcd"
+    "salt": "0x524b24ada88077ce1c1cc7bca861085b4f9dec7853ae4c912b4a37556671b661"
   },
   "message": {
     "m": "two",
@@ -273,7 +317,7 @@ fn test_nested_enums() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0x07170be56d0d940836231cdae295585cd451c2cf74284bb07bd41317246f9be8"
+    "salt": "0xa12c34ba29f499946adb920d37cb2d8a4975b2c2ca233a6c7bf8e82665ad5433"
   },
   "message": {
     "m": "one",
@@ -332,7 +376,7 @@ fn test_nested_enums_2() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0x07170be56d0d940836231cdae295585cd451c2cf74284bb07bd41317246f9be8"
+    "salt": "0xa12c34ba29f499946adb920d37cb2d8a4975b2c2ca233a6c7bf8e82665ad5433"
   },
   "message": {
     "m": "two",
@@ -419,7 +463,7 @@ fn test_multielement_enums_1() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0xa0a9f6d015a69364793d27147f6a3ccec18bd99eff57689706804dbb944c7192"
+    "salt": "0x4def34b4d1ee8165ef24daa39fdf2bcda52a3278f7297fec9dfaa244e69599ce"
   },
   "message": {
     "m": "one",
@@ -491,7 +535,7 @@ fn test_multielement_enums_2() {
   "domain": {
     "chainId": "0x0",
     "name": "",
-    "salt": "0xa0a9f6d015a69364793d27147f6a3ccec18bd99eff57689706804dbb944c7192"
+    "salt": "0x4def34b4d1ee8165ef24daa39fdf2bcda52a3278f7297fec9dfaa244e69599ce"
   },
   "message": {
     "m": "two",

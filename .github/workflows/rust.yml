@@ -65,7 +65,7 @@ concurrency:
 jobs:
   check-aggregate:
     # Follows the guide at <https://github.com/re-actors/alls-green>.
-    runs-on: nscloud-ubuntu-22.04-amd64-2x4
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
     timeout-minutes: 5
     if: always()
     needs:
@@ -78,7 +78,6 @@ jobs:
       - doctests
       - hack
       - hack_default_targets
-      - nextest
       - nextest_all_features
       - coverage
       - cargo-deny-check-licenses
@@ -91,6 +90,7 @@ jobs:
       - validate-packages-to-publish-yml
       - cargo-switcheroo-default
       - check-web3-js-sdk-integration
+      - check-demo-rollup-phantom-dapp-e2e
     steps:
       - name: Compute whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@release/v1
@@ -100,12 +100,13 @@ jobs:
 
   check:
     name: check
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-dev-300gb-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=check-1-93
     timeout-minutes: 60
     env:
       RUSTFLAGS: "-D warnings"
+      SKIP_GUEST_BUILD: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
@@ -135,15 +136,23 @@ jobs:
     name: bench_check
     needs: check
     # Privileged feature is needed for proper `io_uring` functionality needed by NOMT
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-bench-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=bench-1-93
     timeout-minutes: 120
     env:
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
+          # Nested zkVM guest target dirs live outside the main `target/` that
+          # `cache: rust` covers; cache them explicitly so the SP1 guests are
+          # served from cache instead of rebuilt on every run.
+          path: |
+            examples/demo-rollup/provers/sp1/guest-mock/target
+            examples/demo-rollup/provers/sp1/guest-aggregation-mock/target
+            crates/bench/sp1-microbenches/guest-sha256/target
+            crates/bench/sp1-microbenches/guest-ed25519/target
       # CI always operates on the entire workspace
       - run: cargo switcheroo disable
         shell: bash
@@ -157,13 +166,18 @@ jobs:
     name: rollup_tps_validation
     needs: check
     # Privileged feature is needed for proper `io_uring` functionality needed by NOMT
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-bench-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=bench-1-93
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
+          # Cache the nested SP1 guest target dirs (outside the main `target/`)
+          # so they aren't rebuilt on every run.
+          path: |
+            examples/demo-rollup/provers/sp1/guest-mock/target
+            examples/demo-rollup/provers/sp1/guest-aggregation-mock/target
       - name: rollup bench check
         env:
           SOV_BENCH_BLOCKS: 10
@@ -178,7 +192,7 @@ jobs:
     # building dependencies, only checking them, so we can share caches
     # effectively.
     needs: check
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-dev-300gb-1-93;overrides.cache-tag=hack-all-targets-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=hack-all-targets-1-93-p${{ matrix.partition }}
     strategy:
       matrix:
         partition: [1, 2, 3]
@@ -186,11 +200,10 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
       SKIP_GUEST_BUILD: "1"
-      SP1_SKIP_PROGRAM_BUILD: "true"
       CARGO_HACK_PARTITION_N: ${{ matrix.partition }}
       CARGO_HACK_PARTITION_M: 3
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
@@ -209,7 +222,7 @@ jobs:
     # building dependencies, only checking them, so we can share caches
     # effectively.
     needs: check
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-dev-300gb-1-93;overrides.cache-tag=hack-default-targets-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=hack-default-targets-1-93-p${{ matrix.partition }}
     strategy:
       matrix:
         partition: [1, 2, 3]
@@ -217,11 +230,10 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
       SKIP_GUEST_BUILD: "1"
-      SP1_SKIP_PROGRAM_BUILD: "true"
       CARGO_HACK_PARTITION_N: ${{ matrix.partition }}
       CARGO_HACK_PARTITION_M: 3
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
@@ -231,40 +243,30 @@ jobs:
       - name: cargo hack
         run: make check-features-default-targets
 
-  nextest:
-    name: nextest
-    # Privileged feature is needed for proper `io_uring` functionality needed by NOMT
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x64-test-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
-    timeout-minutes: 60
-    env:
-      RISC0_DEV_MODE: "true"
-      SP1_PROVER: "mock"
-      RUST_BACKTRACE: 1
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: namespacelabs/nscloud-cache-action@v1
-        with:
-          cache: rust
-      # CI always operates on the entire workspace
-      - run: cargo switcheroo disable
-        shell: bash
-      - run: make test-default-features
-
   nextest_all_features:
     name: nextest_all_features
     # Privileged feature is needed for proper `io_uring` functionality needed by NOMT
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x64-test-300gb-1-93;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=nextest_all_features-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=nextest_all_features-1-93
     timeout-minutes: 60
     env:
       RISC0_DEV_MODE: "true"
       SP1_PROVER: "mock"
       RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
+          # Nested zkVM guest target dirs live outside the main `target/` that
+          # `cache: rust` covers; cache them explicitly so the SP1 guests are
+          # served from cache instead of rebuilt on every run. (risc0 builds into
+          # `target/riscv-guest` under the main target; caching it is a follow-up
+          # pending CI validation.)
+          path: |
+            examples/demo-rollup/provers/sp1/guest-mock/target
+            examples/demo-rollup/provers/sp1/guest-aggregation-mock/target
+            crates/bench/sp1-microbenches/guest-sha256/target
+            crates/bench/sp1-microbenches/guest-ed25519/target
       # CI always operates on the entire workspace
       - run: cargo switcheroo disable
         shell: bash
@@ -274,14 +276,13 @@ jobs:
 
   doctests:
     name: doctests
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-test-300gb-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=test-1-93
     timeout-minutes: 60
     env:
       RUSTFLAGS: "-D warnings"
       SKIP_GUEST_BUILD: "1"
-      SP1_SKIP_PROGRAM_BUILD: "true"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
@@ -295,15 +296,14 @@ jobs:
   coverage:
     name: coverage
     # TODO:try coverage 32x64
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x64-coverage-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=coverage-1-93
     timeout-minutes: 90
     env:
       SKIP_GUEST_BUILD: "1"
-      SP1_SKIP_PROGRAM_BUILD: "true"
       RUST_BACKTRACE: 1
       CARGO_BUILD_JOBS: 4
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
@@ -316,16 +316,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload to codecov.io
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
         with:
+          token: ${{ secrets.CODECOV_TOKEN }}
           # When retry is implemented, we can enable it again: https://github.com/codecov/codecov-action/issues/926
           fail_ci_if_error: false
 
   cargo-deny-check-licenses:
-    runs-on: nscloud-ubuntu-22.04-amd64-2x4
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: taiki-e/install-action@cargo-deny
         with:
           tool: cargo-deny@0.18.4
@@ -337,7 +338,7 @@ jobs:
   # Temporarily disabled until AWS credentials can be re-issued
   # cargo-doc-artifact:
   #   runs-on:
-  #     - nscloud-ubuntu-22.04-amd64-8x32-with-cache
+  #     - nscloud-ubuntu-24.04-amd64-8x32-with-cache
   #     - nscloud-cache-tag-cache-dev
   #     - nscloud-cache-size-100gb
   #   timeout-minutes: 90
@@ -348,7 +349,7 @@ jobs:
   #     S3_BUCKET_NAME: "sovlabs-ci-rustdoc-artifacts"
   #     AWS_REGION: "us-east-1"
   #   steps:
-  #     - uses: actions/checkout@v5
+  #     - uses: actions/checkout@v6
   #     - uses: namespacelabs/nscloud-cache-action@v1
   #       with:
   #         cache: rust
@@ -395,7 +396,7 @@ jobs:
   #         echo "Docs are available at https://${S3_BUCKET_NAME}.${AWS_REGION}.amazonaws.com/${TARGET_DIR}/index.html";
 
   # deploy-github-pages:
-  #   runs-on: nscloud-ubuntu-22.04-amd64-2x4
+  #   runs-on: nscloud-ubuntu-24.04-amd64-2x4
   #   needs: cargo-doc-artifact
   #   timeout-minutes: 5
   #   if: github.ref == 'refs/heads/stable'
@@ -413,10 +414,10 @@ jobs:
   #       uses: actions/deploy-pages@v4
 
   check-demo-rollup-table-of-contents:
-    runs-on: nscloud-ubuntu-22.04-amd64-2x4
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v3
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
       - run: npm install -g doctoc
       - name: Update table of contents for mock-da
         run: doctoc README.md --github --notitle
@@ -431,47 +432,58 @@ jobs:
         run: git diff --exit-code
 
   check-demo-rollup-bash-commands:
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-demo-rollup-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=demo-rollup-1-93
     needs:
       - check
+    permissions:
+      contents: read
+      packages: read
     timeout-minutes: 60
     env:
-      SP1_SKIP_PROGRAM_BUILD: "true"
-      SKIP_GUEST_BUILD: "sp1"
-      RUST_LOG: "debug,sov_sequencer=trace,sov-celestia-adapter=trace,hyper=info,risc0_zkvm=warn,jmt=info,jsonrpsee-server=info,jsonrpsee-client=info,reqwest=info,sqlx=warn,tiny_http=warn,tower_http=info,tungstenite=info,risc0_circuit_rv32im=info,risc0_zkp::verify=info,h2=info,tower=info"
+      SKIP_GUEST_BUILD: "risc0"
+      RUST_LOG: "debug,sov_sequencer=trace,sov-celestia-adapter=trace,hyper=info,risc0_zkvm=warn,jsonrpsee-server=info,jsonrpsee-client=info,reqwest=info,sqlx=warn,tiny_http=warn,tower_http=info,tungstenite=info,risc0_circuit_rv32im=info,risc0_zkp::verify=info,h2=info,tower=info"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       # CI always operates on the entire workspace
       - run: cargo switcheroo disable
         shell: bash
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@v3
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
+          # Cache the nested SP1 guest target dirs (outside the main `target/`)
+          # so they aren't rebuilt on every run.
+          path: |
+            examples/demo-rollup/provers/sp1/guest-mock/target
+            examples/demo-rollup/provers/sp1/guest-aggregation-mock/target
       - name: Compile README.md to Bash
         run: bashtestmd --input examples/demo-rollup/README_CELESTIA.md --output demo-rollup-readme.sh --tag test-ci
       - run: cat demo-rollup-readme.sh
       - run: chmod +x demo-rollup-readme.sh && ./demo-rollup-readme.sh
 
   check-demo-rollup-bash-commands-mock-da:
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-demo-rollup-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=demo-rollup-1-93
     needs:
       - check
     timeout-minutes: 60
     env:
-      SP1_SKIP_PROGRAM_BUILD: "true"
-      SKIP_GUEST_BUILD: "sp1"
-      RUST_LOG: "debug,sov_stf_runner=trace,sov_sequencer=trace,hyper=info,risc0_zkvm=warn,jmt=info,jsonrpsee-server=info,jsonrpsee-client=info,reqwest=info,sqlx=warn,tiny_http=warn,tower_http=info,tungstenite=info,risc0_circuit_rv32im=info,risc0_zkp::verify=info,h2=info,tower=info"
+      SKIP_GUEST_BUILD: "risc0"
+      RUST_LOG: "debug,sov_stf_runner=trace,sov_sequencer=trace,hyper=info,risc0_zkvm=warn,jsonrpsee-server=info,jsonrpsee-client=info,reqwest=info,sqlx=warn,tiny_http=warn,tower_http=info,tungstenite=info,risc0_circuit_rv32im=info,risc0_zkp::verify=info,h2=info,tower=info"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
+          # Cache the nested SP1 guest target dirs (outside the main `target/`)
+          # so they aren't rebuilt on every run.
+          path: |
+            examples/demo-rollup/provers/sp1/guest-mock/target
+            examples/demo-rollup/provers/sp1/guest-aggregation-mock/target
       # CI always operates on the entire workspace
       - run: cargo switcheroo disable
         shell: bash
@@ -481,27 +493,27 @@ jobs:
       - run: chmod +x demo-rollup-readme.sh && ./demo-rollup-readme.sh
 
   check-constant-overriding-is-disabled-in-release-mode:
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-test-300gb-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=test-1-93
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
       - run: make check-constant-overriding-is-disabled-in-release-mode
 
   validate-packages-to-publish-yml:
-    runs-on: nscloud-ubuntu-22.04-amd64-2x4
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - run: ./scripts/validate_packages_to_publish_yml.sh
         shell: bash
         working-directory: .
 
   cargo-switcheroo-default:
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-dev-300gb-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=switcheroo-1-93
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
@@ -510,16 +522,15 @@ jobs:
       - run: git diff --exit-code
 
   check-web3-js-sdk-integration:
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-demo-rollup-300gb-1-93;container.privileged=true;container.host-pid-namespace=true
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=demo-rollup-1-93
     needs:
       - check
     timeout-minutes: 60
     env:
-      SP1_SKIP_PROGRAM_BUILD: "true"
       SKIP_GUEST_BUILD: "1"
       CARGO_NET_GIT_FETCH_WITH_CLI: true
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: |
@@ -527,12 +538,7 @@ jobs:
             pnpm
           path: |
             ./typescript/.turbo
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20.x
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: ./typescript/package.json
+      # Node.js 20 + pnpm 9 are baked into the base image; no setup needed.
       - name: Run web3-js SDK tests against demo-rollup
         # See the script for more details about what to do if job
         run: |
@@ -544,17 +550,22 @@ jobs:
   rollup_starter_lint:
     name: rollup_starter_lint
     if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-dev-300gb-1-93
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=rollup-starter-1-93
     timeout-minutes: 90
     env:
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: namespacelabs/nscloud-cache-action@v1
         with:
           cache: rust
       - name: Clone rollup-starter
-        run: git clone --depth 1 https://github.com/Sovereign-Labs/rollup-starter "${RUNNER_TEMP}/rollup-starter"
+        # SDK breaking changes are tracked on the starter's `sdk-upgrade` branch,
+        # which is merged to `main` with a delay. That branch is deleted after
+        # each merge and recreated for the next upgrade, so fall back to `main`.
+        run: |
+          git clone --depth 1 --branch sdk-upgrade https://github.com/Sovereign-Labs/rollup-starter "${RUNNER_TEMP}/rollup-starter" \
+            || git clone --depth 1 https://github.com/Sovereign-Labs/rollup-starter "${RUNNER_TEMP}/rollup-starter"
       - name: Update starter SDK revision
         working-directory: ${{ runner.temp }}/rollup-starter
         # For pull_request events, github.sha is a synthetic merge commit that
@@ -563,3 +574,97 @@ jobs:
       - name: Run starter lint
         working-directory: ${{ runner.temp }}/rollup-starter
         run: make lint
+
+  check-demo-rollup-phantom-dapp-e2e:
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-32x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=demo-rollup-1-93
+    needs:
+      - check
+    timeout-minutes: 60
+    env:
+      SKIP_GUEST_BUILD: "1"
+      CARGO_NET_GIT_FETCH_WITH_CLI: true
+    steps:
+      - uses: actions/checkout@v6
+      # Node.js 20 + pnpm 9 are baked into the base image; the pnpm store is
+      # cached via the Namespace volume below (no setup-node/pnpm steps needed).
+      - uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          cache: |
+            rust
+            pnpm
+      # CI always operates on the entire workspace
+      - run: cargo switcheroo disable
+        shell: bash
+      - name: Run Phantom dapp e2e against demo-rollup
+        run: bash ./scripts/ci_demo_rollup_phantom_dapp_e2e.sh
+      - name: Upload Phantom e2e artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: phantom-dapp-e2e-artifacts
+          path: |
+            typescript/examples/phantom/playwright-report/
+            typescript/examples/phantom/test-results/
+            examples/demo-rollup/demo_rollup_log.log
+          retention-days: 7
+
+  # Compilation timing monitors — informational only, NOT in check-aggregate.
+  # These jobs run the same compilation as their counterparts but with --timings
+  # to produce per-crate timing data. They share the same cache tags as their
+  # counterparts so they see a realistic incremental cache state (and to avoid
+  # paying for duplicate 300GB cache volumes).
+
+  timing_check:
+    name: timing_check
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x32-rust-1-93-v20260602;overrides.cache-tag=check-1-93
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings"
+      # Mirror the real `check` job, which skips guest builds. Without this the
+      # timing job builds the SP1/RISC0 guests and over-reports check's compile
+      # time (and pollutes the shared check-1-93 cache with guest artifacts).
+      SKIP_GUEST_BUILD: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          cache: rust
+      - run: cargo switcheroo disable
+        shell: bash
+      - name: Compile with timings
+        run: |
+          SECONDS=0
+          cargo check --all-targets --all-features --timings
+          echo "WALL_CLOCK_SECONDS=$SECONDS" >> "$GITHUB_ENV"
+      - name: Print timing summary
+        run: python3 scripts/print_compile_timings.py timing_check
+
+  timing_nextest_all_features:
+    name: timing_nextest_all_features
+    runs-on: namespace-profile-sov-ubuntu-24-04-amd64-16x64-rust-1-93-v20260602;container.privileged=true;container.host-pid-namespace=true;overrides.cache-tag=nextest_all_features-1-93
+    timeout-minutes: 60
+    env:
+      RISC0_DEV_MODE: "true"
+      SP1_PROVER: "mock"
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v6
+      - uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          cache: rust
+          # Mirror nextest_all_features' guest cache so this timing job measures
+          # the same incremental state (and validates guest caching).
+          path: |
+            examples/demo-rollup/provers/sp1/guest-mock/target
+            examples/demo-rollup/provers/sp1/guest-aggregation-mock/target
+            crates/bench/sp1-microbenches/guest-sha256/target
+            crates/bench/sp1-microbenches/guest-ed25519/target
+      - run: cargo switcheroo disable
+        shell: bash
+      - name: Build test binaries with timings (all features)
+        run: |
+          SECONDS=0
+          cargo build --tests --all-features --timings
+          echo "WALL_CLOCK_SECONDS=$SECONDS" >> "$GITHUB_ENV"
+      - name: Print timing summary
+        run: python3 scripts/print_compile_timings.py timing_nextest_all_features
