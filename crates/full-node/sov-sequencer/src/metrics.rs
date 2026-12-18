@@ -1,5 +1,11 @@
 use std::io::Write;
+use std::sync::LazyLock;
 
+use sov_metrics::prometheus::{
+    register_counter, register_histogram, register_histogram_vec, register_int_counter,
+    register_int_counter_vec, register_int_gauge, Counter, Histogram, HistogramVec, IntCounter,
+    IntCounterVec, IntGauge,
+};
 use sov_metrics::Metric;
 
 /// Gauge of the latest sequence number produced by the sequencer.
@@ -24,6 +30,17 @@ impl Metric for CurrentSequenceNumberMetric {
             self.sequence_number,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static SEQUENCE_NUMBER: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_current_sequence_number",
+                "Latest sequence number produced by the sequencer"
+            )
+            .unwrap()
+        });
+        SEQUENCE_NUMBER.set(self.sequence_number as i64);
+    }
 }
 
 /// Gauge of the transaction count in the currently-open batch.
@@ -47,6 +64,17 @@ impl Metric for InProgressBatchSizeMetric {
             self.measurement_name(),
             self.num_txs,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static NUM_TXS: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_in_progress_batch_size_num_txs",
+                "Transactions in the currently open batch"
+            )
+            .unwrap()
+        });
+        NUM_TXS.set(self.num_txs as i64);
     }
 }
 
@@ -80,6 +108,17 @@ impl Metric for SequenceNumberDeltaMetric {
 
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
         write!(buffer, "{} delta={}i", self.measurement_name(), self.delta,)
+    }
+
+    fn track_in_prometheus(&self) {
+        static DELTA: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_sequence_number_delta",
+                "Sequencer's next sequence number minus the node's"
+            )
+            .unwrap()
+        });
+        DELTA.set(self.delta);
     }
 }
 
@@ -117,6 +156,56 @@ impl Metric for PreferredSequencerUpdateStateMetrics {
             self.in_progress_batch
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static TIMES: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_preferred_sequencer_update_state_seconds",
+                "Time spent in each stage of a preferred sequencer state update",
+                &["stage"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        static COUNTS: LazyLock<[IntCounter; 2]> = LazyLock::new(|| {
+            [
+                (
+                    "batches",
+                    "Batches replayed by preferred sequencer state updates",
+                ),
+                (
+                    "transactions",
+                    "Transactions replayed by preferred sequencer state updates",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_counter!(
+                    format!("sov_rollup_preferred_sequencer_update_state_{field}_total"),
+                    help
+                )
+                .unwrap()
+            })
+        });
+        static IN_PROGRESS_BATCH: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_preferred_sequencer_update_state_in_progress_batch",
+                "1 if the last state update left a batch open, else 0"
+            )
+            .unwrap()
+        });
+        for (stage, time) in [
+            ("total", self.duration),
+            ("message_processing", self.total_message_processing_duration),
+            ("fetch_batches", self.time_spent_fetching_batches),
+        ] {
+            TIMES
+                .with_label_values(&[stage])
+                .observe(time.as_secs_f64());
+        }
+        COUNTS[0].inc_by(self.batches_count);
+        COUNTS[1].inc_by(self.transactions_count);
+        IN_PROGRESS_BATCH.set(self.in_progress_batch as i64);
+    }
 }
 
 #[derive(Debug)]
@@ -141,31 +230,32 @@ impl Metric for PreferredSequencerChannelMetrics {
             self.channel_size,
         )
     }
-}
 
-#[derive(Debug)]
-pub struct PreferredSequencerChannelMetricsBatch {
-    pub metrics: Vec<PreferredSequencerChannelMetrics>,
-}
-
-impl Metric for PreferredSequencerChannelMetricsBatch {
-    fn measurement_name(&self) -> &'static str {
-        "sov_rollup_preferred_sequencer_channel"
+    fn track_in_prometheus(&self) {
+        static DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_preferred_sequencer_channel_duration_seconds",
+                "Time spent handling a preferred sequencer channel message, by reason",
+                &["reason"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        static CHANNEL_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_preferred_sequencer_channel_size",
+                "Messages queued in the preferred sequencer channel"
+            )
+            .unwrap()
+        });
+        DURATION
+            .with_label_values(&[self.reason])
+            .observe(self.duration.as_secs_f64());
+        CHANNEL_SIZE.set(self.channel_size.into());
     }
-
-    fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
-        if self.metrics.is_empty() {
-            return Ok(());
-        }
-        for (i, metric) in self.metrics.iter().enumerate() {
-            metric.serialize_for_telegraf(buffer)?;
-            if i != (self.metrics.len() - 1) {
-                buffer.push(b'\n');
-            }
-        }
-        Ok(())
-    }
 }
+
+pub type PreferredSequencerChannelMetricsBatch = MetricBatch<PreferredSequencerChannelMetrics>;
 
 #[derive(Debug)]
 pub struct PreferredSequencerExecutorEventMetrics {
@@ -188,6 +278,32 @@ impl Metric for PreferredSequencerExecutorEventMetrics {
             self.duration.as_micros(),
             self.batch_size,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+            register_histogram_vec!(
+                "sov_rollup_preferred_sequencer_executor_event_duration_seconds",
+                "Time the side effects executor spent on an event, by event type",
+                &["event_type"],
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        static BATCH_SIZE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+            register_int_counter_vec!(
+                "sov_rollup_preferred_sequencer_executor_event_batch_size_total",
+                "Sum of the batch sizes of side effects executor events, by event type",
+                &["event_type"]
+            )
+            .unwrap()
+        });
+        DURATION
+            .with_label_values(&[self.event_type])
+            .observe(self.duration.as_secs_f64());
+        BATCH_SIZE
+            .with_label_values(&[self.event_type])
+            .inc_by(self.batch_size as u64);
     }
 }
 
@@ -212,6 +328,34 @@ impl Metric for PreferredSequencerFetchBatchesToReplayMetrics {
             self.num_batches,
             self.num_transactions,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+            register_histogram!(
+                "sov_rollup_preferred_sequencer_fetch_batches_to_replay_duration_seconds",
+                "Time to fetch completed batches to replay",
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        static COUNTERS: LazyLock<[IntCounter; 2]> = LazyLock::new(|| {
+            [
+                ("batches", "Batches fetched to replay"),
+                ("transactions", "Transactions fetched to replay"),
+            ]
+            .map(|(field, help)| {
+                register_int_counter!(
+                    format!("sov_rollup_preferred_sequencer_fetch_batches_to_replay_{field}_total"),
+                    help
+                )
+                .unwrap()
+            })
+        });
+        let [batches, transactions] = &*COUNTERS;
+        DURATION.observe(self.duration.as_secs_f64());
+        batches.inc_by(self.num_batches);
+        transactions.inc_by(self.num_transactions as u64);
     }
 }
 
@@ -239,6 +383,29 @@ impl Metric for PreferredSequencerSlotNumberMetrics {
             self.seq_visible_slot_number,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static GAUGES: LazyLock<[IntGauge; 4]> = LazyLock::new(|| {
+            [
+                ("true_slot", "Current true slot number"),
+                ("last_finalized_slot", "Last finalized slot number"),
+                ("node_visible_slot", "Visible slot number of the node"),
+                ("seq_visible_slot", "Visible slot number of the sequencer"),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge!(
+                    format!("sov_rollup_preferred_sequencer_slot_numbers_{field}"),
+                    help
+                )
+                .unwrap()
+            })
+        });
+        let [true_slot, last_finalized_slot, node_visible_slot, seq_visible_slot] = &*GAUGES;
+        true_slot.set(self.true_slot_number as i64);
+        last_finalized_slot.set(self.latest_finalized_slot_number as i64);
+        node_visible_slot.set(self.node_visible_slot_number as i64);
+        seq_visible_slot.set(self.seq_visible_slot_number as i64);
+    }
 }
 
 #[derive(Debug)]
@@ -258,6 +425,18 @@ impl Metric for PreferredSequencerPruneMetrics {
             self.measurement_name(),
             self.duration_ms,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+            register_histogram!(
+                "sov_rollup_preferred_sequencer_prune_duration_seconds",
+                "Time to prune the preferred sequencer's database",
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        DURATION.observe(std::time::Duration::from_millis(self.duration_ms).as_secs_f64());
     }
 }
 
@@ -280,6 +459,25 @@ impl Metric for PreferredSequencerExecutorEventSendingMetrics {
             self.blocked_for_us,
             self.queue_depth,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static BLOCKED: LazyLock<Counter> = LazyLock::new(|| {
+            register_counter!(
+                "sov_rollup_preferred_sequencer_executor_event_sending_blocked_seconds_total",
+                "Time spent blocked sending events to the side effects executor"
+            )
+            .unwrap()
+        });
+        static QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_preferred_sequencer_executor_event_sending_queue_depth",
+                "Events queued for the side effects executor"
+            )
+            .unwrap()
+        });
+        BLOCKED.inc_by(std::time::Duration::from_micros(self.blocked_for_us).as_secs_f64());
+        QUEUE_DEPTH.set(self.queue_depth as i64);
     }
 }
 
@@ -304,6 +502,18 @@ impl Metric for NonceBufferMainQueueBlockedMetric {
             self.blocked_for_us,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static BLOCKED: LazyLock<Histogram> = LazyLock::new(|| {
+            register_histogram!(
+                "sov_rollup_nonce_buffer_main_queue_blocked_seconds",
+                "Time a send to the nonce buffer main queue was blocked, for blocked sends only",
+                sov_metrics::duration_buckets()
+            )
+            .unwrap()
+        });
+        BLOCKED.observe(std::time::Duration::from_micros(self.blocked_for_us).as_secs_f64());
+    }
 }
 
 /// Metric for main queue depth, meant to be used batched.
@@ -325,6 +535,17 @@ impl Metric for NonceBufferMainQueueDepthMetric {
             self.measurement_name(),
             self.queue_depth,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_nonce_buffer_main_queue_depth",
+                "Items in the nonce buffer main queue"
+            )
+            .unwrap()
+        });
+        QUEUE_DEPTH.set(self.queue_depth as i64);
     }
 }
 
@@ -351,6 +572,25 @@ impl Metric for NonceBufferTimeoutQueueMetric {
             self.queue_depth,
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static BLOCKED: LazyLock<Counter> = LazyLock::new(|| {
+            register_counter!(
+                "sov_rollup_nonce_buffer_timeout_queue_blocked_seconds_total",
+                "Time spent blocked sending to the nonce buffer timeout queue"
+            )
+            .unwrap()
+        });
+        static QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
+            register_int_gauge!(
+                "sov_rollup_nonce_buffer_timeout_queue_depth",
+                "Items in the nonce buffer timeout queue"
+            )
+            .unwrap()
+        });
+        BLOCKED.inc_by(std::time::Duration::from_micros(self.blocked_for_us).as_secs_f64());
+        QUEUE_DEPTH.set(self.queue_depth as i64);
+    }
 }
 
 /// Generic batch wrapper for any metric type.
@@ -362,10 +602,13 @@ pub struct MetricBatch<M: Metric> {
 
 impl<M: Metric> Metric for MetricBatch<M> {
     fn measurement_name(&self) -> &'static str {
-        // Return empty string since each metric has its own name
-        // TODO: in practice measurement names are usually static, if this is always the case then
-        // we could refactor it to not take `&self` and use `M::measurement_name()` here. #2264
-        ""
+        self.metrics.first().map_or("", Metric::measurement_name)
+    }
+
+    fn track_in_prometheus(&self) {
+        for metric in &self.metrics {
+            metric.track_in_prometheus();
+        }
     }
 
     fn serialize_for_telegraf(&self, buffer: &mut Vec<u8>) -> std::io::Result<()> {
@@ -414,5 +657,53 @@ impl<M: Metric + 'static> MetricBatcher<M> {
                 t.submit(MetricBatch { metrics });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sov_metrics::Metric;
+
+    #[test]
+    fn channel_batch_uses_the_first_measurement_name() {
+        let mut batch = super::PreferredSequencerChannelMetricsBatch { metrics: vec![] };
+        assert_eq!(batch.measurement_name(), "");
+        batch.metrics.push(super::PreferredSequencerChannelMetrics {
+            reason: "test",
+            duration: std::time::Duration::ZERO,
+            channel_size: 1,
+        });
+        assert_eq!(
+            batch.measurement_name(),
+            "sov_rollup_preferred_sequencer_channel"
+        );
+    }
+
+    #[test]
+    fn slot_numbers_are_tracked_in_matching_gauges() {
+        super::PreferredSequencerSlotNumberMetrics {
+            true_slot_number: 0x1234,
+            latest_finalized_slot_number: 0x1235,
+            node_visible_slot_number: 0x1236,
+            seq_visible_slot_number: 0x1237,
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let samples: Vec<_> = exposition
+            .lines()
+            .filter(|l| l.starts_with("sov_rollup_preferred_sequencer_slot_numbers_"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                r#"sov_rollup_preferred_sequencer_slot_numbers_last_finalized_slot 4661"#,
+                r#"sov_rollup_preferred_sequencer_slot_numbers_node_visible_slot 4662"#,
+                r#"sov_rollup_preferred_sequencer_slot_numbers_seq_visible_slot 4663"#,
+                r#"sov_rollup_preferred_sequencer_slot_numbers_true_slot 4660"#,
+            ]
+        );
     }
 }

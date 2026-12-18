@@ -245,9 +245,9 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
-version = "1.11.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 dependencies = [
  "serde",
 ]
@@ -264,9 +264,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-proto"
-version = "1.2.0"
+version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da02f90fe79e24d5bb2afdb954fe1a8a155730882f6cc6afe62541b895894b6"
+checksum = "fe149fad1d8e97022f29f83e434001ec7f27b033aad361306ffc7b922fc5d98c"
 dependencies = [
  "bytes",
  "prost",
@@ -280,9 +280,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-types"
-version = "1.2.0"
+version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776c7431760c085af7331812629cc13144eeb6dd5051f459334c74f2b6e0ceb0"
+checksum = "d99e6af2761c7afadefdb8877531ebf0ae8414e63b6285864b8fa6e322fe6140"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -586,7 +586,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1273,9 +1273,9 @@ dependencies = [
 
 [[package]]
 name = "lumina-utils"
-version = "1.2.0"
+version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a02469dc5f4f59dc52938c36582b1b9ec4ab0475ab1deb7cac2b21378e493e"
+checksum = "aecd1b55ffc4c14a68a0d9a9c88b9543d895c60ba62da37c7822d61e98703d76"
 dependencies = [
  "js-sys",
 ]
@@ -1354,9 +1354,9 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nmt-rs"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d9149cb486570ac43944740ac8ea83d309d44d6a2cd2cd856606f43e40c6429"
+checksum = "cfe424ea741567896c4d195572ba8550f4ab9e82785690279f2ca1e58835ba42"
 dependencies = [
  "borsh",
  "bytes",
@@ -2278,6 +2278,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sov-chain-config"
+version = "0.3.0"
+dependencies = [
+ "borsh",
+ "hex",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "sov-microbench-guest-celestia"
 version = "0.3.0"
 dependencies = [
@@ -2294,6 +2306,7 @@ dependencies = [
  "anyhow",
  "bech32",
  "blake2",
+ "borsh",
  "convert_case 0.6.0",
  "darling 0.21.3",
  "derive_more",
@@ -2302,6 +2315,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
+ "sov-chain-config",
  "sov-universal-wallet-macro-helpers",
  "syn 2.0.117",
  "toml",

@@ -107,7 +107,7 @@ pub(crate) fn build_create_token_tx_with_chain_hash_and_token_name(
         admins: SafeVec::new(),
         supply_cap: None,
     });
-    let chain_hash = chain_hash.unwrap_or(CHAIN_HASH);
+    let chain_hash = chain_hash.unwrap_or(*CHAIN_HASH);
     default_test_signed_transaction_with_nonce(key, &msg, nonce, &chain_hash)
 }
 
@@ -295,7 +295,6 @@ pub async fn start_test_rollup(
             sequencer_config.recovery_strategy = RecoveryStrategy::TryToSave;
             sequencer_config.disable_state_root_consistency_checks =
                 disable_state_root_consistency_check;
-            sequencer_config.num_cache_warmup_workers = 0;
             sequencer_config.ideal_lag_behind_finalized_slot = 3;
         }
     })

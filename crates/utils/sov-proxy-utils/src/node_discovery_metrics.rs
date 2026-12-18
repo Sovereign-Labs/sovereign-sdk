@@ -1,6 +1,11 @@
 use crate::node_discovery::ClusterMembership;
+use sov_metrics::prometheus::{
+    register_int_counter, register_int_counter_vec, register_int_gauge, IntCounter, IntCounterVec,
+    IntGauge,
+};
 use sov_metrics::write_escaped_field_value;
 use std::io::Write;
+use std::sync::LazyLock;
 
 #[derive(Debug)]
 pub(crate) struct ClusterUpdateMetric {
@@ -63,6 +68,41 @@ impl sov_metrics::Metric for ClusterUpdateMetric {
             self.errored_followers_count
         )
     }
+
+    // Node ids stay out of Prometheus: they would be unbounded labels.
+    fn track_in_prometheus(&self) {
+        static GAUGES: LazyLock<[IntGauge; 4]> = LazyLock::new(|| {
+            [
+                ("has_leader", "1 if the cluster has a leader, else 0"),
+                ("followers", "Followers in the cluster"),
+                (
+                    "not_ready_followers",
+                    "Followers whose readiness probe answered not ready",
+                ),
+                (
+                    "errored_followers",
+                    "Followers whose readiness probe failed",
+                ),
+            ]
+            .map(|(field, help)| {
+                register_int_gauge!(format!("sov_proxy_cluster_update_{field}"), help).unwrap()
+            })
+        });
+        static CHANGES: LazyLock<IntCounter> = LazyLock::new(|| {
+            register_int_counter!(
+                "sov_proxy_cluster_update_changes_total",
+                "Cluster membership or leader changes"
+            )
+            .unwrap()
+        });
+        GAUGES[0].set(self.membership.leader_id.is_some() as i64);
+        GAUGES[1].set(self.membership.followers.len() as i64);
+        GAUGES[2].set(self.not_ready_followers_count as i64);
+        GAUGES[3].set(self.errored_followers_count as i64);
+        if self.cluster_changed {
+            CHANGES.inc();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -82,5 +122,17 @@ impl sov_metrics::Metric for ClusterUpdateFailureMetric {
             self.measurement_name(),
             self.stage,
         )
+    }
+
+    fn track_in_prometheus(&self) {
+        static FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+            register_int_counter_vec!(
+                "sov_proxy_cluster_update_failure_total",
+                "Failed cluster discovery updates",
+                &["stage"]
+            )
+            .unwrap()
+        });
+        FAILURES.with_label_values(&[self.stage]).inc();
     }
 }
