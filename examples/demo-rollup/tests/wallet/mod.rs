@@ -30,7 +30,7 @@ fn make_unsigned_tx() -> UnsignedTransaction<Runtime<S>, S> {
     });
     UnsignedTransaction::<_, S>::new(
         msg,
-        CHAIN_HASH,
+        *CHAIN_HASH,
         TEST_DEFAULT_MAX_PRIORITY_FEE,
         TEST_DEFAULT_MAX_FEE,
         UniquenessData::Generation(0),
@@ -152,5 +152,5 @@ fn detect_schema_has_breaking_change() {
         143, 63, 31, 10, 39, 210, 220, 189, 191, 105, 213, 168, 79, 236, 253, 59, 218, 182, 186,
         220, 94, 87, 65, 226, 4, 200, 175, 229, 79, 81, 125, 21,
     ];
-    assert_eq!(CHAIN_HASH, current_hash, "The chain hash changed. Update the \"current_hash\" value in this test but be aware: this is a breaking change for any production rollups.");
+    assert_eq!(*CHAIN_HASH, current_hash, "The chain hash changed. Update the \"current_hash\" value in this test but be aware: this is a breaking change for any production rollups.");
 }

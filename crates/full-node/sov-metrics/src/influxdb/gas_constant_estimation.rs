@@ -111,4 +111,19 @@ impl Metric for GasConstantMetric {
         )?;
         write_metadata_fields_for_telegraf(buffer, &self.metadata)
     }
+
+    fn track_in_prometheus(&self) {
+        static INVOCATIONS: std::sync::LazyLock<prometheus::IntCounterVec> =
+            std::sync::LazyLock::new(|| {
+                prometheus::register_int_counter_vec!(
+                    "sov_rollup_gas_constant_invocations_total",
+                    "Invocations of a gas constant, by caller site",
+                    &["name", "constant"]
+                )
+                .unwrap()
+            });
+        INVOCATIONS
+            .with_label_values(&[&self.name, &self.constant])
+            .inc_by(self.num_invocations.max(0) as u64);
+    }
 }

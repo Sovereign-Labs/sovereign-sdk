@@ -3,6 +3,9 @@
 # But right now it seems to work.
 incremental = true
 
+[env]
+RECURSION_SRC_PATH = { value = "vendor/risc0/recursion_zkr.zip", relative = true }
+
 [alias]
 switcheroo = "run --manifest-path scripts/switcheroo/Cargo.toml --"
 
