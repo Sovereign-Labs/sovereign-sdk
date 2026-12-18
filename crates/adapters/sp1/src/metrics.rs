@@ -33,6 +33,42 @@ impl Metric for Sp1ProvingMetric {
             self.gas_used.unwrap_or(0),
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static COUNTERS: std::sync::LazyLock<[sov_metrics::prometheus::IntCounterVec; 3]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("proofs", "Proofs fulfilled by the Succinct prover network"),
+                    (
+                        "cycles",
+                        "Cycles the prover network reported for fulfilled proofs",
+                    ),
+                    (
+                        "gas_used",
+                        "PGUs the prover network reported for fulfilled proofs",
+                    ),
+                ]
+                .map(|(field, help)| {
+                    sov_metrics::prometheus::register_int_counter_vec!(
+                        format!("sov_rollup_sp1_proving_{field}_total"),
+                        help,
+                        &["circuit"]
+                    )
+                    .unwrap()
+                })
+            });
+        let circuit = [match self.circuit {
+            ZkCircuit::Inner => "Inner",
+            ZkCircuit::Outer => "Outer",
+        }];
+        COUNTERS[0].with_label_values(&circuit).inc();
+        COUNTERS[1]
+            .with_label_values(&circuit)
+            .inc_by(self.cycles.unwrap_or(0));
+        COUNTERS[2]
+            .with_label_values(&circuit)
+            .inc_by(self.gas_used.unwrap_or(0));
+    }
 }
 
 /// Best-effort: fetch the canonical cycles + PGUs the network recorded for
@@ -53,4 +89,36 @@ pub(crate) fn submit_proving_metric(network: &NetworkProver, request_id: B256, c
             gas_used: req.gas_used,
         });
     });
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use sov_metrics::Metric;
+
+    #[test]
+    fn fulfilled_proof_is_counted_by_circuit() {
+        super::Sp1ProvingMetric {
+            circuit: sov_metrics::ZkCircuit::Outer,
+            cycles: Some(0x1234),
+            gas_used: None,
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let mut samples: Vec<_> = exposition
+            .lines()
+            .filter(|line| line.starts_with("sov_rollup_sp1_proving_"))
+            .collect();
+        samples.sort_unstable();
+        assert_eq!(
+            samples,
+            [
+                r#"sov_rollup_sp1_proving_cycles_total{circuit="Outer"} 4660"#,
+                r#"sov_rollup_sp1_proving_gas_used_total{circuit="Outer"} 0"#,
+                r#"sov_rollup_sp1_proving_proofs_total{circuit="Outer"} 1"#,
+            ]
+        );
+    }
 }

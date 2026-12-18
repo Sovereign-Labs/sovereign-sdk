@@ -33,6 +33,9 @@ To define a custom metric, follow these steps:
    Telegraf line protocol format.
    > **Note**: Be mindful of special characters in metric names, field names, and tag names. You do **not** need to
    > explicitly record the metric's timestamp—this is handled by the `sov_metrics` crate.
+3. Optionally implement `track_in_prometheus` to also record the metric in Prometheus. It is called on every submit, in addition to the Telegraf pipeline, and does nothing by default. The `prometheus` crate is re-exported as `sov_metrics::prometheus`, so that all implementations share one default registry. Collectors registered in `prometheus::default_registry()` are not served by the SDK; exposing them (e.g. on a `/metrics` endpoint) is up to the node.
+
+Use a prefix other than `sov_` for custom collectors. A name collision can panic the node when an SDK collector first registers.
 
 ### Example
 
@@ -63,6 +66,14 @@ impl sov_metrics::Metric for MyCustomMetric {
             self.time.as_millis(),
         )
     }
+
+    fn track_in_prometheus(&self) {
+        use sov_metrics::prometheus::{register_histogram, Histogram};
+        static TIME_SPENT: std::sync::LazyLock<Histogram> = std::sync::LazyLock::new(|| {
+            register_histogram!("my_custom_metric_time_spent_seconds", "Time spent").unwrap()
+        });
+        TIME_SPENT.observe(self.time.as_secs_f64());
+    }
 }
 ```
 
@@ -70,6 +81,7 @@ In this example:
 
 - `MyCustomMetric` tracks a time duration (`time`), a numerical value (`value`), and a tag (`tag`).
 - The `serialize_for_telegraf` method ensures the metric is properly formatted for tracking.
+- The `track_in_prometheus` method records `time` in a histogram that is registered once.
 
 ## Tracking Metrics
 
@@ -155,7 +167,7 @@ are rules of thumb, not hard limits.
 | `sov_rollup_runner_counts` | counter | `sov-metrics/src/influxdb/tracker.rs` | Rate of `batches`, `transactions`, `proofs_processed` per DA height. Sustained zeros on a public network = sequencer starvation or DA extraction bug. |
 | `sov_rollup_runner_times_us` | timer | `sov-metrics/src/influxdb/tracker.rs` | Which stage dominates: `apply_slot`, `stf_transition`, `extract_blobs`, `processing_changes`. The bottleneck identifies which subsystem to investigate next. |
 | `sov_runner_process_stf_changes` | timer | `sov-metrics/src/influxdb/tracker.rs` | Post-STF pipeline (finalization, ledger materialization, prover dispatch, API push). `sending_stf_to_prover_time` high → prover queue/IO backlog. |
-| `sov_rollup_transaction_execution_us` | timer | `sov-metrics/src/influxdb/tracker.rs` | Per-tx latency tagged by `status`/`context`/`call_message`/`sequencer`. Group by tag to find expensive message types or misbehaving sequencers. ⚠️ See cardinality note below. |
+| `sov_rollup_transaction_execution_us` | timer | `sov-metrics/src/influxdb/tracker.rs` | Per-tx latency tagged by `status`/`context`/`call_message` (all bounded). Group by `call_message` to find expensive message types. |
 | `sov_rollup_slot_execution_time_us` | timer | `sov-metrics/src/influxdb/tracker.rs` | End-to-end slot latency; the top-level SLO for rollup throughput. If this grows, drill into `sov_rollup_runner_times_us` + `sov_storage_manager_finalization`. |
 | `sov_rollup_batch_processing` | timer + counter | `sov-metrics/src/influxdb/tracker.rs` | Per-batch cost and tx count; use together to compute per-tx cost trends inside a batch. |
 | `sov_rollup_auth_and_process_metrics` | timer | `sov-metrics/src/influx_db_nonnative.rs` | Authentication + processing cost (emitted in non-native / ZK-guest code paths). Budgets ZK cycle consumption. |
@@ -200,7 +212,7 @@ are rules of thumb, not hard limits.
 | Name | Kind | Defined in | What to look for |
 |---|---|---|---|
 | `sov_state_db_materialization` | counter + size | `sov-db/src/metrics/mod.rs` | `max_value_size` jumping = a module wrote a large blob; `cumulative_values_size` climbing without matching tx volume = state bloat. Correlate with `sov_rollup_slot_execution_time_us`. |
-| `sov_nomt_db_stats` | cache | `sov-db/src/metrics/nomt.rs` | `hash_table_occupied / hash_table_capacity > 0.9` → NOMT warns + perf degrades, need resync with larger capacity. `page_cache_misses / page_requests` high → insufficient RAM/cache. |
+| `sov_nomt_db_stats` | cache | `sov-db/src/metrics/nomt.rs` | `hash_table_occupied / hash_table_capacity > 0.9` → NOMT warns + perf degrades; raise `*_hashtable_buckets` and restart (the hashtable is grown at startup). `page_cache_misses / page_requests` high → insufficient RAM/cache. Page and fetch-time fields are absent when `storage.nomt_metrics_enabled = false`. |
 | `sov_nomt_begin_session` | timer | `sov-db/src/metrics/nomt.rs` | `overlays` climbing = finalization is lagging. `init_time` spiking on its own = storage engine contention. Tag `db` splits by instance. |
 | `sov_storage_manager_finalization` | timer | `sov-db/src/metrics/nomt.rs` | `commit_time` dominating slot cost = storage is the bottleneck. `pruning_commit_time` repeatedly large = pruner backlog (see `sov_db_pruner`). |
 | `sov_db_pruner` | counter + timer | `sov-db/src/metrics/nomt.rs` | One point per database per pruner pass; tag `db` splits `user`/`kernel` (historical state) from `ModuleAccessoryState` (accessory). `keys_to_prune` near zero while `keys_inspected` is non-zero = wasted scans (retention misconfigured?). No emissions over long windows = pruner task may be stuck. `time_us` is the scan/collect cost only — the write cost is `sov_storage_manager_finalization.pruning_commit_time`. |
