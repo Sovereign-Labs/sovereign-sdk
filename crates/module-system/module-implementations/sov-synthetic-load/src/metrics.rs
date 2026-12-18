@@ -28,6 +28,27 @@ impl Metric for SyntheticLoadMetric {
             self.duration.as_micros()
         )
     }
+
+    fn track_in_prometheus(&self) {
+        static DURATION: std::sync::LazyLock<sov_metrics::prometheus::HistogramVec> =
+            std::sync::LazyLock::new(|| {
+                sov_metrics::prometheus::register_histogram_vec!(
+                    "sov_rollup_value_setter_duration_seconds",
+                    "Duration of synthetic-load calls",
+                    &["context"],
+                    sov_metrics::duration_buckets()
+                )
+                .unwrap()
+            });
+        let context = match self.context {
+            MetricContext::CpuHavey => "CpuHavey",
+            MetricContext::StateHavey => "StateHavey",
+            MetricContext::ManyValues => "ManyValues",
+        };
+        DURATION
+            .with_label_values(&[context])
+            .observe(self.duration.as_secs_f64());
+    }
 }
 
 pub(crate) fn submit_cpu_heavy_metric(start_time: std::time::Instant) {
@@ -61,4 +82,31 @@ pub(crate) fn submit_many_values_metric(start_time: std::time::Instant) {
         };
         tracker.submit(metric);
     });
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use sov_metrics::Metric;
+
+    #[test]
+    fn synthetic_load_duration_is_tracked_by_context() {
+        super::SyntheticLoadMetric {
+            duration: std::time::Duration::from_micros(0x1001),
+            context: super::MetricContext::StateHavey,
+        }
+        .track_in_prometheus();
+
+        let exposition = sov_metrics::prometheus::TextEncoder::new()
+            .encode_to_string(&sov_metrics::prometheus::gather())
+            .unwrap();
+        let mut samples: Vec<_> = exposition
+            .lines()
+            .filter(|line| line.starts_with("sov_rollup_value_setter_duration_seconds_count"))
+            .collect();
+        samples.sort_unstable();
+        assert_eq!(
+            samples,
+            [r#"sov_rollup_value_setter_duration_seconds_count{context="StateHavey"} 1"#,]
+        );
+    }
 }
