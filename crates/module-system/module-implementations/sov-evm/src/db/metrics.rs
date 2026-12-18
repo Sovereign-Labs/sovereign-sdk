@@ -62,6 +62,43 @@ impl Metric for DbMetrics {
         }
         Ok(())
     }
+
+    // Recorded once per EVM transaction, so the labelled children are resolved once up front.
+    fn track_in_prometheus(&self) {
+        static ACCESSES: std::sync::LazyLock<
+            [(
+                sov_metrics::prometheus::Counter,
+                sov_metrics::prometheus::IntCounter,
+            ); 4],
+        > = std::sync::LazyLock::new(|| {
+            let time = sov_metrics::prometheus::register_counter_vec!(
+                "sov_evm_db_metrics_access_seconds_total",
+                "Time the EVM spent reading from the database",
+                &["access"]
+            )
+            .unwrap();
+            let count = sov_metrics::prometheus::register_int_counter_vec!(
+                "sov_evm_db_metrics_accesses_total",
+                "Database reads made by the EVM",
+                &["access"]
+            )
+            .unwrap();
+            ["account", "code", "storage", "block_hash"].map(|access| {
+                (
+                    time.with_label_values(&[access]),
+                    count.with_label_values(&[access]),
+                )
+            })
+        });
+        for ((time, count), access) in
+            ACCESSES
+                .iter()
+                .zip([self.account, self.code, self.storage, self.block_hash])
+        {
+            time.inc_by(access.duration.as_secs_f64());
+            count.inc_by(access.count as u64);
+        }
+    }
 }
 
 #[cfg(feature = "native")]
