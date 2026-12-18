@@ -358,7 +358,6 @@ mod prometheus_tests {
             tx_effect: super::TransactionEffect::Reverted,
             execution_context: "Node",
             visible_slot_number: 0x5678,
-            sequencer_address: "sov1sequencer".to_string(),
             call_message: "Bank_Transfer".to_string(),
             gas_used: vec![0x1234, 0x5678],
         });
