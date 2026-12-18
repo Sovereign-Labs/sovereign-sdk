@@ -9,7 +9,7 @@ use sov_rollup_interface::node::da::DaService;
 
 use crate::sequencer::{SeqConfigExtension, SequencerConfig, SequencerKindConfig};
 
-pub const DEFAULT_CONCURRENT_SYNC_TASKS: u8 = 5;
+pub const DEFAULT_CONCURRENT_SYNC_TASKS: u8 = 6;
 
 /// Configuration for StateTransitionRunner.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -19,12 +19,11 @@ pub struct RunnerConfig {
     pub da_polling_interval_ms: u64,
     /// HTTP Server configuration: On this socket REST API and RPC endpoints are going to listen.
     pub http_config: HttpServerConfig,
-    /// How many concurrent tasks to prefetch DA block during sync.
+    /// Maximum concurrent finalized DA block fetches during sync. Zero disables prefetching.
     #[serde(default = "default_concurrent_sync_tasks")]
     pub concurrent_sync_tasks: u8,
-    /// How many blocks maximum will be stored in memory.
-    /// It affects total concurrent requests done do DA service.
-    /// It should be larger than `concurrent_sync_tasks`.
+    /// Maximum number of blocks in flight, waiting for earlier heights, or queued for the runner.
+    /// A capacity below `concurrent_sync_tasks` also limits concurrent fetches to this value.
     #[serde(default = "default_prefetch_blocks_capacity")]
     pub pre_fetched_blocks_capacity: NonZero<usize>,
     /// Whether to save transaction bodies to the database.
@@ -33,7 +32,7 @@ pub struct RunnerConfig {
 }
 
 fn default_concurrent_sync_tasks() -> u8 {
-    5
+    DEFAULT_CONCURRENT_SYNC_TASKS
 }
 
 fn default_prefetch_blocks_capacity() -> NonZero<usize> {
