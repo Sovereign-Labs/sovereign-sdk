@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use rockbound::SchemaKey;
 use sov_rollup_interface::reexports::digest;
 
 use super::groups::{DbGroup, PrunerJob};
@@ -22,6 +23,10 @@ pub(crate) struct PruningController {
     /// delete batch is committed on a subsequent [`Self::on_finalize`].
     in_flight: Option<PrunerJob>,
     last_finish_at_height: Option<u64>,
+    /// Base key the next accessory pass resumes from. Each pass inspects at most
+    /// `max_batch_size` base keys, so without this the scan would restart at the same end of
+    /// the key space every time and never reach the rest of it.
+    accessory_cursor: Option<SchemaKey>,
 
     /// Number of pruning batches committed so far. Test-only observability hook.
     #[cfg(any(test, feature = "test-utils"))]
@@ -39,6 +44,7 @@ impl PruningController {
             config,
             in_flight: None,
             last_finish_at_height: None,
+            accessory_cursor: None,
             #[cfg(any(test, feature = "test-utils"))]
             commits_count: 0,
             #[cfg(any(test, feature = "test-utils"))]
@@ -157,7 +163,11 @@ impl PruningController {
                     max_batch_size,
                     "Scheduling periodic pruning iteration"
                 );
-                self.in_flight = Some(db.start_pruner(versions_to_keep, max_batch_size));
+                self.in_flight = Some(db.start_pruner(
+                    versions_to_keep,
+                    max_batch_size,
+                    self.accessory_cursor.take(),
+                )?);
             }
         }
 
@@ -179,7 +189,11 @@ impl PruningController {
         K: Eq + std::hash::Hash + Clone + std::fmt::Debug,
     {
         loop {
-            let job = db.start_pruner(versions_to_keep, max_batch_size);
+            let job = db.start_pruner(
+                versions_to_keep,
+                max_batch_size,
+                self.accessory_cursor.take(),
+            )?;
             if !self.join_and_commit(db, job)? {
                 break;
             }
@@ -202,6 +216,7 @@ impl PruningController {
         let prune_group = job
             .join()
             .context("failed to collect pruning batch from background pruner")?;
+        self.accessory_cursor = prune_group.accessory_next_cursor.clone();
         let hit_size_limit = prune_group.hit_size_limit();
         tracing::info!(hit_size_limit, "Committing pruning batch");
         let commit_start = std::time::Instant::now();
