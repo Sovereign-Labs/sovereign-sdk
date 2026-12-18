@@ -444,6 +444,27 @@ describe("createStandardRollup", () => {
     });
   });
 
+  it("should send the signer's credential id as sender when it provides one", async () => {
+    const client = new SovereignClient({ fetch: vi.fn() });
+    client.rollup.simulate = vi.fn().mockResolvedValue({ outcome: "success" });
+    const rollup = await createStandardRollup({
+      ...mockConfig,
+      client,
+    });
+    const signer = {
+      publicKey: vi.fn().mockResolvedValue(new Uint8Array([0xab, 0xcd])),
+      credentialId: vi.fn().mockResolvedValue(new Uint8Array([0x12, 0x34])),
+    };
+    const runtimeCall = { bank: { transfer: {} } };
+
+    await rollup.simulate(runtimeCall, { signer: signer as any });
+
+    expect(client.rollup.simulate).toHaveBeenCalledWith({
+      sender: "1234",
+      call: runtimeCall,
+    });
+  });
+
   it("should serialize V0 unsigned transactions as versioned envelopes when signing", async () => {
     const client = createMockStandardClient();
     const serializer = {
