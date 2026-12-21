@@ -240,6 +240,11 @@ pub struct NodeDiscovery {
     poll_interval: Duration,
     liveness_interval: Duration,
     pool: PgPool,
+    /// `Some` from construction until [`Self::spawn`] moves the listener into
+    /// its own task, where it is drained independently of the polling loop.
+    /// It is an `Option` only so it can be taken out of `self` while the rest
+    /// of `self` stays usable; `spawn` consumes `self`, so `None` is never
+    /// observed.
     listener: Option<PgListener>,
     http_client: reqwest::Client,
     prev_membership: ClusterMembership,
@@ -382,16 +387,9 @@ impl NodeDiscovery {
                     error.report_and_backoff().await;
                 }
 
-                let poll_interval = self.poll_interval;
-                if tokio::time::timeout(poll_interval, changed.notified())
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!(
-                        ?poll_interval,
-                        "No cluster notification received within the poll interval, re-polling"
-                    );
-                }
+                // Re-poll on a change notification or after `poll_interval`,
+                // whichever comes first, so the timeout result is irrelevant.
+                let _ = tokio::time::timeout(self.poll_interval, changed.notified()).await;
             }
         });
 
