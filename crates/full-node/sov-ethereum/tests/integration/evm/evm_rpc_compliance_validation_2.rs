@@ -496,11 +496,31 @@ async fn rpc2_002_estimate_send_affordability_consistency() -> anyhow::Result<()
     );
     let estimate_msg = rpc_error_message(rpc_error_object(&estimate_response, "eth_estimateGas"));
     assert!(
-        // The EVM-level check returns INSUFFICIENT_FUNDS_ERROR; the paymaster-aware
-        // try_reserve_gas path returns "Insufficient balance …". Both are valid.
-        estimate_msg.contains(INSUFFICIENT_FUNDS_ERROR)
-            || estimate_msg.contains("Insufficient balance"),
+        estimate_msg.starts_with(INSUFFICIENT_FUNDS_ERROR),
         "estimate should report insufficient-funds affordability failure: {estimate_response}"
+    );
+
+    // Missing fee fields also bypass the affordability preflight, even with explicit gas.
+    let no_fee_request = json!({
+        "from": affordability_address,
+        "to": recipient,
+        "gas": hex_u64(gas_limit),
+    });
+    let no_fee_response = rpc_call(
+        &http,
+        rollup.http_addr,
+        "eth_estimateGas",
+        json!([no_fee_request, "latest"]),
+    )
+    .await?;
+    assert_eq!(
+        rpc_error_code_from_response(&no_fee_response, "eth_estimateGas"),
+        -32003
+    );
+    assert!(
+        rpc_error_message(rpc_error_object(&no_fee_response, "eth_estimateGas"))
+            .starts_with(INSUFFICIENT_FUNDS_ERROR),
+        "estimate without fees should report insufficient funds: {no_fee_response}"
     );
 
     assert_eq!(
