@@ -52,7 +52,7 @@ where
             // Can keep hard-coding:
             // BatchSequencerReceipt<B::DaSpec>,
             // or use some associated type.
-            // TODO: But ideally it needs to be addressed properly: https://github.com/Sovereign-Labs/sovereign-sdk-wip/issues/1268
+            // TODO: But ideally it needs to be addressed properly: https://github.com/Sovereign-Labs/sovereign-sdk/issues/3216
             BatchSequencerReceipt<B::Spec>,
             TxReceiptContents<B::Spec>,
             <B::Runtime as RuntimeEventProcessor>::RuntimeEvent,

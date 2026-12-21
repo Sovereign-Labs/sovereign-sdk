@@ -1,26 +1,23 @@
 # Sov-Sequencer
 
-Simple implementation of based sequencer generic over batch builder and DA service. See `openapi-v3.yaml` to see the documentation for its API.
+Simple implementation of based sequencer generic over batch builder and DA service. See [`sov-api-spec/openapi-v3.yaml`](../sov-api-spec/openapi-v3.yaml) for the documentation of its REST API.
 
 ### Submit transactions
 
 Please see [`demo-rollup` README](../../../examples/demo-rollup/README.md#how-to-submit-transactions).
 
-### Publish blob
+### Batch production
 
-To submit transactions to DA layer, sequencer needs to publish them. This can be done by triggering `publishBatch` endpoint:
+There is no endpoint to publish a batch manually. The sequencer assembles accepted transactions into batches and posts them to the DA layer automatically. This is controlled by `automatic_batch_production` in the `[sequencer]` section of the rollup config, which defaults to `true`:
 
-```bash
-./target/debug/sov-cli publish-batch ...
+```toml
+[sequencer]
+automatic_batch_production = true
 ```
 
-or using plain curl:
+After some time, processed transactions should appear in the logs of the running rollup.
 
-```bash
-curl -sS -X POST -H "Content-Type: application/json" --data '{"transactions": []}' http://localhost:12346/sequencer/batches
-```
-
-After some time, processed transaction should appear in logs of running rollup
+For tests, the `test-utils` feature exposes `POST /sequencer/test-utils/force-close-batch`, which closes the current batch immediately.
 
 ### Testing
 
