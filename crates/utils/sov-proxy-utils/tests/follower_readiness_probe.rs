@@ -14,7 +14,7 @@ use sov_proxy_utils::{ClusterInfo, ClusterUpdateNotifier};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 mod common;
@@ -349,6 +349,90 @@ async fn unreachable_leader_is_withheld_until_it_answers() {
     task.abort();
 }
 
+/// A leader whose socket accepts connections but closes them without sending
+/// an HTTP response has not answered. It is withheld for as long as that
+/// lasts, and advertised once it returns a response, even a not-ready one.
+#[tokio::test(flavor = "multi_thread")]
+async fn leader_closing_connections_without_response_is_withheld() {
+    let Some((_container, connection_string, writer)) = setup().await else {
+        return; // Docker unavailable — skip.
+    };
+
+    let leader_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind leader listener");
+    let leader_address = leader_listener.local_addr().unwrap();
+    let (closed_connections, mut closed_connections_rx) = watch::channel(0usize);
+    let (stop_closing, mut stopped) = oneshot::channel::<()>();
+    // Hands the listener back once stopped, so the leader can start answering
+    // on the same address.
+    let closing = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stopped => return leader_listener,
+                accepted = leader_listener.accept() => {
+                    // Dropping the stream closes it before any response.
+                    drop(accepted.expect("Failed to accept a connection"));
+                    closed_connections.send_modify(|count| *count += 1);
+                }
+            }
+        }
+    });
+    let follower_endpoint = ReadyEndpoint::start(StatusCode::OK).await;
+
+    let (notifier, mut recorder) = ClusterUpdateRecorder::new();
+
+    let task = start_discovery(
+        &connection_string,
+        Duration::from_millis(500),
+        Some(notifier),
+    )
+    .await;
+
+    // The leader is committed before the follower, so any poll that observes
+    // the follower also observes the leader.
+    insert_node(&writer, LEADER_NODE, &leader_address.to_string()).await;
+    set_leader(&writer, LEADER_NODE).await;
+    insert_node(
+        &writer,
+        READY_NODE,
+        &follower_endpoint.address().to_string(),
+    )
+    .await;
+
+    let advertised = recorder.wait_until_has_follower(READY_NODE).await;
+    assert_eq!(
+        advertised.leader, None,
+        "a leader that closes connections without responding must not be advertised"
+    );
+
+    // A poll makes two attempts and polls run one at a time, so four more
+    // connections prove that a later poll has completed: it must not have
+    // advertised the leader.
+    let target = *closed_connections_rx.borrow() + 4;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        closed_connections_rx.wait_for(|closed| *closed >= target),
+    )
+    .await
+    .expect("Timed out waiting for the leader to be probed")
+    .expect("The closing task stopped");
+    assert_eq!(
+        recorder.rx.try_recv().unwrap_err(),
+        TryRecvError::Empty,
+        "a withheld leader must stay withheld until it returns an HTTP response"
+    );
+
+    stop_closing.send(()).expect("The closing task stopped");
+    let leader_listener = closing.await.expect("The closing task panicked");
+    let _leader_endpoint = ReadyEndpoint::serve(leader_listener, StatusCode::SERVICE_UNAVAILABLE);
+    recorder
+        .wait_until(|info| info.has_leader(LEADER_NODE))
+        .await;
+
+    task.abort();
+}
+
 /// A leader that accepts connections but stops answering is withheld, but only
 /// once consecutive probes time out: a single slow response does not evict it.
 #[tokio::test(flavor = "multi_thread")]
@@ -389,46 +473,19 @@ async fn unresponsive_leader_is_withheld_after_repeated_timeouts() {
         "the notifier channel must stay open"
     );
 
-    leader_endpoint.stall_requests(usize::MAX);
-    recorder.wait_until(|info| info.leader.is_none()).await;
-
-    leader_endpoint.stall_requests(0);
-    recorder
-        .wait_until(|info| info.has_leader(LEADER_NODE))
-        .await;
-
-    task.abort();
-}
-
-/// The first poll after a restart overwrites whatever the previous process
-/// advertised, so a leader gets the same benefit of the doubt as one this
-/// process already advertises: a single probe timeout does not withhold it.
-#[tokio::test(flavor = "multi_thread")]
-async fn single_probe_timeout_on_first_poll_does_not_withhold_leader() {
-    let Some((_container, connection_string, writer)) = setup().await else {
-        return; // Docker unavailable — skip.
-    };
-
-    let leader_endpoint = ReadyEndpoint::start(StatusCode::OK).await;
-    leader_endpoint.stall_requests(1);
-
-    // The leader is registered before discovery starts, so the first poll
-    // already sees it.
-    insert_node(&writer, LEADER_NODE, &leader_endpoint.address().to_string()).await;
-    set_leader(&writer, LEADER_NODE).await;
-
-    let (notifier, mut recorder) = ClusterUpdateRecorder::new();
-    let task = start_discovery(
-        &connection_string,
-        Duration::from_millis(500),
-        Some(notifier),
-    )
-    .await;
-
+    // Exactly `LEADER_PROBE_ATTEMPTS` (2) probes time out. They are consecutive
+    // requests starting with a poll's first attempt, so that poll withholds
+    // the leader, and the next poll's probe is answered and restores it.
+    leader_endpoint.stall_requests(2);
+    let advertised = recorder.next().await;
+    assert_eq!(
+        advertised.leader, None,
+        "two consecutive probe timeouts must withhold the leader"
+    );
     let advertised = recorder.next().await;
     assert!(
         advertised.has_leader(LEADER_NODE),
-        "the first advertised cluster must keep a leader whose probe timed out once, got {:?}",
+        "the leader must be advertised again once it answers, got {:?}",
         advertised.leader
     );
 

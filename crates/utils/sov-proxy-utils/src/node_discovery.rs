@@ -18,14 +18,10 @@ use tokio::task::JoinHandle;
 /// so the absence of samples can be alerted on if the polling task dies silently.
 const LIVENESS_POLL_MULTIPLIER: u32 = 5;
 const READY_ENDPOINT_PATH: &str = "/sequencer/ready";
-/// Deadline for a whole readiness probe, connecting included. Nodes share a
-/// private network with discovery and the endpoint is cheap, so a healthy node
-/// answers well within it. It stays above TCP's 200 ms minimum retransmission
-/// timeout so that one lost packet on an established connection is not a
-/// failed probe. A poll waits for its slowest probe, so this also bounds how
-/// long one unresponsive node delays updates about the others.
-const READY_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Consecutive probe timeouts after which an advertised leader is withheld.
+const READY_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const READY_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive probes without an HTTP response after which the leader is
+/// withheld.
 const LEADER_PROBE_ATTEMPTS: usize = 2;
 
 /// Information about a registered node.
@@ -117,12 +113,14 @@ struct AdvertisedClusterInfo {
     not_ready_followers: BTreeMap<String, reqwest::StatusCode>,
     errors: Vec<ReadinessProbeError>,
     /// Set when the database names a leader that is withheld from
-    /// `cluster_info` because its ready endpoint could not be reached.
+    /// `cluster_info` because its ready endpoint returned no HTTP response.
     unreachable_leader: Option<ReadinessProbeError>,
 }
 
 impl AdvertisedClusterInfo {
-    fn log(&self) {
+    /// `leader_newly_withheld` is `true` on the update that withholds the
+    /// leader; while it stays withheld the failure is only logged at debug.
+    fn log(&self, leader_newly_withheld: bool) {
         let errors: Vec<_> = self
             .errors
             .iter()
@@ -135,9 +133,14 @@ impl AdvertisedClusterInfo {
             .map(|(node_id, status)| (node_id.as_str(), status.as_u16()))
             .collect();
 
-        if let Some(leader) = &self.unreachable_leader {
+        let unreachable_leader = self
+            .unreachable_leader
+            .as_ref()
+            .map(ReadinessProbeError::as_log_fields);
+
+        if leader_newly_withheld {
             tracing::error!(
-                leader = ?leader.as_log_fields(),
+                leader = ?unreachable_leader,
                 "Leader is unreachable, withholding it from the advertised cluster"
             );
         }
@@ -147,6 +150,7 @@ impl AdvertisedClusterInfo {
             advertised_followers = ?self.cluster_info.followers.keys().collect::<Vec<_>>(),
             not_ready_followers = ?not_ready_followers,
             errors = ?errors,
+            unreachable_leader = ?unreachable_leader,
             "Advertised cluster info updated"
         );
     }
@@ -180,6 +184,15 @@ struct ReadinessProbeError {
 }
 
 impl ReadinessProbeError {
+    /// `reqwest::Error` displays the same "error sending request" text for a
+    /// timeout and a refused connection, so the message includes its sources.
+    fn from_request_error(node_id: String, address: SocketAddr, error: reqwest::Error) -> Self {
+        Self {
+            node: Some((node_id, address)),
+            error: format!("{:#}", anyhow::Error::from(error)),
+        }
+    }
+
     fn as_log_fields(&self) -> (Option<&str>, Option<SocketAddr>, &str) {
         (
             self.node
@@ -324,7 +337,11 @@ impl NodeDiscovery {
 
         let (sender, receiver) = watch::channel(ClusterInfo::default());
         let http_client = reqwest::Client::builder()
-            .timeout(READY_PROBE_TIMEOUT)
+            .connect_timeout(READY_CONNECTION_TIMEOUT)
+            .timeout(READY_REQUEST_TIMEOUT)
+            // The probed node's own response is what counts, not whatever it
+            // redirects to.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self {
@@ -474,7 +491,13 @@ impl NodeDiscovery {
             "Last cluster info"
         );
 
-        advertised_info.log();
+        // The leader was advertised (or nothing was emitted yet) and no longer is.
+        let leader_newly_withheld = advertised_info.leader_unreachable()
+            && self
+                .prev_advertised_membership
+                .as_ref()
+                .is_none_or(|prev| prev.leader_id.is_some());
+        advertised_info.log(leader_newly_withheld);
 
         let update_metric = ClusterUpdateMetric {
             membership: membership.clone(),
@@ -528,16 +551,7 @@ impl NodeDiscovery {
         // The follower probes are already running as tasks, so this does not
         // delay them.
         let unreachable_leader = match &info.leader {
-            Some(leader) => {
-                // Before the first emit (`None`) the leader counts as
-                // advertised: the view left behind by a previous process may
-                // still name it, and the first poll always overwrites that view.
-                let advertised = self
-                    .prev_advertised_membership
-                    .as_ref()
-                    .is_none_or(|prev| prev.leader_id.as_ref() == Some(&leader.node_id));
-                Self::probe_leader(&self.http_client, leader, advertised).await
-            }
+            Some(leader) => Self::probe_leader(&self.http_client, leader).await.err(),
             None => None,
         };
 
@@ -554,10 +568,11 @@ impl NodeDiscovery {
                     not_ready_followers.insert(node_id, status);
                 }
                 Ok((node_id, node, Err(error))) => {
-                    errors.push(ReadinessProbeError {
-                        node: Some((node_id, node.address)),
-                        error: error.to_string(),
-                    });
+                    errors.push(ReadinessProbeError::from_request_error(
+                        node_id,
+                        node.address,
+                        error,
+                    ));
                 }
                 Err(error) => {
                     errors.push(ReadinessProbeError {
@@ -583,58 +598,42 @@ impl NodeDiscovery {
         }
     }
 
-    /// Probes the leader's ready endpoint and returns the failure if the leader
-    /// could not be reached.
+    /// Probes the leader's ready endpoint and returns the failure as an error
+    /// if the leader could not be reached.
     ///
     /// The database keeps naming the last leader until another node takes over,
     /// however long ago it stopped. This probe is what removes a dead leader
     /// from the advertised cluster when nothing replaces it.
     ///
     /// Unlike a follower, the leader has no substitute, so it is advertised
-    /// whenever it answers at all, whatever status it reports. What withholds
-    /// it depends on how the probe fails:
+    /// whenever it returns an HTTP response, whatever the status (a not-ready
+    /// leader answers 503).
     ///
-    /// - A connection failure (refused, unreachable) is definitive: latency
-    ///   cannot cause it, so it withholds the leader at once.
-    /// - A timeout is ambiguous. A leader that is `advertised` gets
-    ///   [`LEADER_PROBE_ATTEMPTS`] back-to-back attempts and is withheld only if
-    ///   all of them time out. The retry runs within the same poll, which
-    ///   therefore takes at most `LEADER_PROBE_ATTEMPTS * READY_PROBE_TIMEOUT`.
-    ///   A leader that is not advertised has nothing to lose from one more
-    ///   poll, so it gets a single attempt.
-    /// - Any other failure keeps the leader advertised.
+    /// It is withheld only if [`LEADER_PROBE_ATTEMPTS`] back-to-back attempts
+    /// all end without a response, so one failed request does not remove it.
+    /// The retries run within the same poll. A refused connection fails at
+    /// once, so only a leader that does not answer at all holds the poll, for
+    /// up to `LEADER_PROBE_ATTEMPTS * READY_REQUEST_TIMEOUT`.
     async fn probe_leader(
         http_client: &reqwest::Client,
         leader: &NodeInfo,
-        advertised: bool,
-    ) -> Option<ReadinessProbeError> {
+    ) -> Result<(), ReadinessProbeError> {
         let url = format!("http://{}{}", leader.address, READY_ENDPOINT_PATH);
-        let unreachable = |error: reqwest::Error| ReadinessProbeError {
-            node: Some((leader.node_id.clone(), leader.address)),
-            error: error.to_string(),
-        };
 
-        let attempts = if advertised { LEADER_PROBE_ATTEMPTS } else { 1 };
-        let mut timeout = None;
-        for _ in 0..attempts {
-            let Err(error) = http_client.get(&url).send().await else {
-                return None;
-            };
-            if error.is_timeout() {
-                timeout = Some(error);
-            } else if error.is_connect() {
-                return Some(unreachable(error));
-            } else {
-                tracing::debug!(
-                    leader = %leader.node_id,
-                    address = %leader.address,
-                    %error,
-                    "Leader reported not ready, but reachable (so still advertising it in the cluster)"
-                );
-                return None;
+        let mut retries_left = LEADER_PROBE_ATTEMPTS - 1;
+        loop {
+            match http_client.get(&url).send().await {
+                Ok(_) => return Ok(()),
+                Err(_) if retries_left > 0 => retries_left -= 1,
+                Err(error) => {
+                    return Err(ReadinessProbeError::from_request_error(
+                        leader.node_id.clone(),
+                        leader.address,
+                        error,
+                    ));
+                }
             }
         }
-        timeout.map(unreachable)
     }
 
     async fn follower_is_ready(

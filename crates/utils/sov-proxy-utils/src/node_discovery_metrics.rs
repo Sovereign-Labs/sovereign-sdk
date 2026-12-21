@@ -20,7 +20,7 @@ pub(crate) struct ClusterUpdateMetric {
     /// panicked, or cancelled). Disjoint from `not_ready_followers_count`.
     pub errored_followers_count: usize,
     /// `true` if the database names a leader that is withheld from the
-    /// advertised cluster because it could not be reached.
+    /// advertised cluster because its ready endpoint returned no HTTP response.
     pub leader_unreachable: bool,
 }
 
