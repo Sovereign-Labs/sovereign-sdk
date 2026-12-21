@@ -36,13 +36,12 @@ pub(crate) enum AffordabilityPreflight {
 }
 
 fn map_processing_error(error: TxProcessingError) -> ErrorObjectOwned {
-    // The STF keeps only the bank error's display string, without balance or cost.
-    // Match the exact reason so other reservation failures keep their own message.
+    // The STF only retains the display text of ReserveGasError::InsufficientBalanceToReserveGas.
     match error {
         TxProcessingError::CannotReserveGas(reason)
-            if reason == ReserveGasError::InsufficientBalanceToReserveGas.to_string() =>
+            if reason == "Insufficient balance to pay for the transaction gas" =>
         {
-            rpc_tx_rejected("insufficient funds for gas * price + value")
+            crate::rpc_insufficient_funds()
         }
         other => rpc_tx_rejected(other),
     }

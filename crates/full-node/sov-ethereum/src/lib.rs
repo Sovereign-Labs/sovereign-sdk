@@ -207,6 +207,14 @@ pub(crate) fn rpc_tx_rejected(err: impl ToString) -> ErrorObjectOwned {
     rpc_error_with_code(TX_REJECTED_CODE, err.to_string())
 }
 
+fn rpc_insufficient_funds() -> ErrorObjectOwned {
+    ErrorObjectOwned::borrowed(
+        TX_REJECTED_CODE,
+        "insufficient funds for gas * price + value",
+        None,
+    )
+}
+
 pub(crate) fn rpc_resource_not_found(err: impl ToString) -> ErrorObjectOwned {
     rpc_error_with_code(RESOURCE_NOT_FOUND_CODE, err.to_string())
 }
