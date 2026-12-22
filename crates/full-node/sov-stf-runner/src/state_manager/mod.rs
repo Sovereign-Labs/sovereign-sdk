@@ -59,6 +59,8 @@ struct StateOnBlock<Da: DaSpec, StateRoot> {
     block_header: Da::BlockHeader,
     pre_state_root: StateRoot,
     post_state_root: StateRoot,
+    /// Finality arrived between slots. The ledger still needs this transition.
+    stf_info_written: bool,
 }
 
 impl<Da: DaSpec, StateRoot: AsRef<[u8]>> std::fmt::Debug for StateOnBlock<Da, StateRoot> {
@@ -82,6 +84,7 @@ impl<Da: DaSpec, StateRoot: Clone> StateOnBlock<Da, StateRoot> {
             block_header: transition_witness.da_block_header.clone(),
             pre_state_root: transition_witness.initial_state_root.clone(),
             post_state_root: transition_witness.final_state_root.clone(),
+            stf_info_written: false,
         }
     }
 }
@@ -194,6 +197,53 @@ where
         }
         self.is_initialized = true;
         Ok(())
+    }
+
+    /// Release finalized proof inputs even if the DA produces no further blocks.
+    pub(crate) async fn fetch_block_with_finality(
+        &mut self,
+        da_service: &Da,
+        height: u64,
+    ) -> anyhow::Result<Da::FilteredBlock> {
+        let fetch = crate::da::fetch_block_reorg_aware(da_service, &self.da_sync_state, height);
+        let Some(sender) = &mut self.stf_info_sender else {
+            return fetch.await;
+        };
+        // Keep the same request and its reorg retries alive across finality updates.
+        tokio::pin!(fetch);
+        let mut headers = self
+            .finalized_headers_provider
+            .subscribe_finalized_headers();
+        loop {
+            let mut hash = tokio::select! {
+                biased;
+                block = &mut fetch => return block,
+                // Check the current value too, in case the poller advanced during execution.
+                header = headers.wait_for(|h| self.state_on_block.get(&h.hash())
+                    .is_some_and(|state| !state.stf_info_written)) => header?.hash(),
+            };
+
+            // Follow only the finalized fork. Leave the transitions in place so the next
+            // slot can materialize ledger finality and commit storage as usual.
+            let mut hashes = Vec::new();
+            while hash != self.last_processed_finalized_header.hash() {
+                let state = self
+                    .state_on_block
+                    .get_mut(&hash)
+                    .expect("A finalized block must have a continuous chain of executed ancestors");
+                if state.stf_info_written {
+                    break;
+                }
+                hashes.push(hash.into());
+                state.stf_info_written = true;
+                hash = state.block_header.prev_hash();
+            }
+            sender.write_finalized_stf_infos(hashes.into_iter().rev())?;
+            let max_provable = self
+                .max_provable_slot_number_tracker
+                .max_provable_slot_number();
+            sender.notify(max_provable).await?;
+        }
     }
 
     /// Checks if a block is a valid continuation of the current chain state.
@@ -450,6 +500,7 @@ where
             stf_info_sender.write_finalized_stf_infos(
                 finalized_transitions
                     .iter()
+                    .filter(|transition| !transition.stf_info_written)
                     .map(|transition| transition.block_header.hash().into()),
             )?;
             tracing::trace!("Finalized StateTransitionInfo is written");

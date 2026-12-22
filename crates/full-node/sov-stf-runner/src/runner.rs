@@ -564,12 +564,9 @@ where
         } else {
             // Requests height might re-org
             // It never returns a future height for requested
-            crate::da::fetch_block_reorg_aware(
-                self.da_service.as_ref(),
-                self.sync_state.as_ref(),
-                next_da_height,
-            )
-            .await?
+            self.state_manager
+                .fetch_block_with_finality(&self.da_service, next_da_height)
+                .await?
         };
         let get_block_time = get_block_start.elapsed();
         assert!(

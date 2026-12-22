@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
 use serde::Deserialize;
@@ -216,6 +216,95 @@ async fn test_instant_finality() -> anyhow::Result<()> {
 
     shutdown_sender.shutdown();
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finality_releases_provable_inputs_while_waiting_for_a_block() -> anyhow::Result<()> {
+    struct OnlyFirstSlot;
+    impl ProvableHeightTracker for OnlyFirstSlot {
+        fn max_provable_slot_number(&self) -> SlotNumber {
+            SlotNumber::ONE
+        }
+    }
+
+    // Let the finality poller see the same blocks later than the execution path.
+    let tempdir = tempfile::tempdir()?;
+    let da = MockDaService::new(SEQUENCER_ADDRESS).with_wait_attempts(1000);
+    let finality = MockDaService::new(SEQUENCER_ADDRESS);
+    let (mut manager, _, shutdown) = setup_state_manager(tempdir.path(), finality.clone()).await?;
+    let db = sov_db::ProofManagerDb::open(tempdir.path())?;
+    let (sender, mut receiver) = crate::processes::new_stf_info_channel(
+        db.clone(),
+        NonZero::new(4).unwrap(),
+        NonZero::new(4).unwrap(),
+        None,
+    )
+    .await?;
+    manager.stf_info_sender = Some(sender);
+    manager.max_provable_slot_number_tracker = Box::new(OnlyFirstSlot);
+
+    // Both forks have a slot 1. Only the ancestor of the finalized tip may be sent.
+    let fork = MockDaService::new(SEQUENCER_ADDRESS);
+    fork.send_transaction(&[99]).await.await??;
+    process_continuous_transition(&mut manager, fork.get_block_at(1).await?, &fork, 2).await?;
+    for height in 1..=2 {
+        da.send_transaction(&[height as u8]).await.await??;
+        process_continuous_transition(&mut manager, da.get_block_at(height).await?, &da, 2).await?;
+    }
+    assert_eq!(db.latest_slot()?, None);
+
+    manager
+        .da_sync_state
+        .sync_status_sender
+        .send_replace(SyncStatus::Synced {
+            synced_da_height: 2,
+        });
+    let mut headers = manager
+        .finalized_headers_provider
+        .subscribe_finalized_headers();
+    let third = {
+        let fetch = manager.fetch_block_with_finality(&da, 3);
+        tokio::pin!(fetch);
+        assert!(futures::poll!(&mut fetch).is_pending());
+        for height in 1..=2 {
+            finality.send_transaction(&[height]).await.await??;
+        }
+        let timeout = std::time::Duration::from_secs(5);
+        tokio::time::timeout(timeout, headers.wait_for(|h| h.height() == 2)).await??;
+        let first = tokio::select! {
+            result = &mut fetch => panic!("Unexpected block fetch result: {result:?}"),
+            result = tokio::time::timeout(timeout, receiver.read_next()) => result??.unwrap(),
+        };
+        assert_eq!(first.slot_number(), SlotNumber::ONE);
+        assert_eq!(
+            first.da_block_header().hash(),
+            da.get_block_at(1).await?.header.hash()
+        );
+        assert_eq!(db.latest_slot()?, Some(SlotNumber::new(2)));
+        assert!(receiver.read_next().now_or_never().is_none());
+        da.send_transaction(&[3]).await.await??;
+        fetch.await?
+    };
+
+    // Normal slot processing must still finalize the ledger and release slot 2 exactly once.
+    manager.max_provable_slot_number_tracker = Box::new(InfiniteHeight);
+    process_continuous_transition(&mut manager, third, &da, 2).await?;
+    assert_eq!(
+        receiver
+            .read_next()
+            .now_or_never()
+            .expect("slot 2 should be ready")?
+            .unwrap()
+            .slot_number(),
+        SlotNumber::new(2)
+    );
+    assert!(receiver.read_next().now_or_never().is_none());
+    assert_eq!(
+        manager.ledger_db.get_latest_finalized_slot_number().await?,
+        SlotNumber::new(2)
+    );
+    shutdown.shutdown();
     Ok(())
 }
 
