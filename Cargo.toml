@@ -114,7 +114,8 @@ default-members = ["crates/rollup-interface", "crates/adapters/mock-da", "crates
 [workspace.package]
 version = "0.3.0"
 edition = "2021"
-license = "Sovereign Permissionless Commercial License"
+license = "LicenseRef-Sovereign-Permissionless-Commercial-License"
+license-file = "LICENSE.md"
 authors = ["Sovereign Labs <info@sovereign.xyz>"]
 homepage = "https://www.sovereign.xyz"
 publish = false
@@ -146,7 +147,7 @@ sov-chain-config = { path = "crates/utils/sov-chain-config", default-features = 
 demo-stf = { path = "examples/demo-rollup/stf", default-features = false, version = "0.3" }
 demo-stf-declaration = { path = "examples/demo-rollup/stf/stf-declaration", default-features = false, version = "0.3" }
 sov-soak-testing-lib = { path = "crates/utils/sov-soak-testing-lib", default-features = false }
-sov-eth-client = { path = "crates/utils/sov-eth-client", default-features = false, version = "0.3" }
+sov-eth-client = { path = "crates/utils/sov-eth-client", default-features = false }
 sov-blob-sender = { path = "crates/full-node/sov-blob-sender", default-features = false, version = "0.3" }
 sov-celestia-adapter = { path = "crates/adapters/celestia", default-features = false, version = "0.3" }
 sov-risc0-adapter = { path = "crates/adapters/risc0", default-features = false, version = "0.3" }
@@ -159,9 +160,9 @@ sov-sequencer-registry = { path = "crates/module-system/module-implementations/s
 sov-node-client = { path = "crates/utils/sov-node-client", default-features = false, version = "0.3" }
 sov-operator-incentives = { path = "crates/module-system/module-implementations/sov-operator-incentives", default-features = false, version = "0.3" }
 sov-prover-incentives = { path = "crates/module-system/module-implementations/sov-prover-incentives", default-features = false, version = "0.3" }
-sov-value-setter = { path = "crates/module-system/module-implementations/sov-value-setter", default-features = false, version = "0.3" }
+sov-value-setter = { path = "crates/module-system/module-implementations/sov-value-setter", default-features = false }
 sov-synthetic-load = { path = "crates/module-system/module-implementations/sov-synthetic-load", default-features = false, version = "0.3" }
-sov-test-modules = { path = "crates/module-system/module-implementations/sov-test-modules", default-features = false, version = "0.3" }
+sov-test-modules = { path = "crates/module-system/module-implementations/sov-test-modules", default-features = false }
 sov-test-state-consistency = { path = "crates/module-system/module-implementations/sov-test-state-consistency", default-features = false, version = "0.3" }
 sov-chain-state = { path = "crates/module-system/module-implementations/sov-chain-state", default-features = false, version = "0.3" }
 sov-blob-storage = { path = "crates/module-system/module-implementations/sov-blob-storage", default-features = false, version = "0.3" }
@@ -191,14 +192,14 @@ sov-kernels = { path = "crates/module-system/sov-kernels", default-features = fa
 sov-state = { path = "crates/module-system/sov-state", default-features = false, version = "0.3" }
 sov-address = { path = "crates/module-system/sov-address", default-features = false, version = "0.3" }
 sov-rest-utils = { path = "crates/utils/sov-rest-utils", default-features = false, version = "0.3" }
-sov-transaction-generator = { path = "crates/utils/transaction-generator", default-features = false, version = "0.3" }
+sov-transaction-generator = { path = "crates/utils/transaction-generator", default-features = false }
 sov-metrics = { path = "crates/full-node/sov-metrics", default-features = false, version = "0.3" }
 sov-cli = { path = "crates/module-system/sov-cli", default-features = false, version = "0.3" }
 sov-modules-rollup-blueprint = { path = "crates/module-system/sov-modules-rollup-blueprint", default-features = false, version = "0.3" }
 sov-modules-macros = { path = "crates/module-system/sov-modules-macros", default-features = false, version = "0.3" }
 sov-modules-stf-blueprint = { path = "crates/module-system/sov-modules-stf-blueprint", default-features = false, version = "0.3" }
-sov-test-utils = { path = "crates/utils/sov-test-utils", default-features = false, version = "0.3" }
-sov-evm-test-utils = { path = "crates/utils/sov-evm-test-utils", default-features = false, version = "0.3" }
+sov-test-utils = { path = "crates/utils/sov-test-utils", default-features = false }
+sov-evm-test-utils = { path = "crates/utils/sov-evm-test-utils", default-features = false }
 sov-migrations = { path = "crates/utils/sov-migrations", default-features = false, version = "0.3" }
 sov-rpc-eth-types = { path = "crates/utils/sov-rpc-eth-types", default-features = false, version = "0.3" }
 sov-db = { path = "crates/full-node/sov-db", default-features = false, version = "0.3" }
@@ -207,9 +208,9 @@ rest-api-load-testing = { path = "crates/utils/rest-api-load-testing" }
 sov-universal-wallet = { path = "crates/universal-wallet/schema", version = "0.5" }
 sov-universal-wallet-macros = { path = "crates/universal-wallet/macros", version = "0.5" }
 sov-universal-wallet-macro-helpers = { path = "crates/universal-wallet/macro-helpers", version = "0.5" }
-sov-zkvm-utils = { path = "crates/utils/sov-zkvm-utils" }
-sov-build = { path = "crates/utils/sov-build" }
-sovereign-web3 = { path = "crates/web3", default-features = false }
+sov-zkvm-utils = { path = "crates/utils/sov-zkvm-utils", version = "0.4.0" }
+sov-build = { path = "crates/utils/sov-build", version = "0.3" }
+sovereign-web3 = { path = "crates/web3", default-features = false, version = "0.3" }
 workspace-hack = { path = "crates/utils/workspace-hack" }
 nearly-linear = { path = "crates/utils/nearly-linear", version = "0.3" }
 sov-proxy-utils = { path = "crates/utils/sov-proxy-utils", version = "0.3" }

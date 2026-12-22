@@ -5,6 +5,7 @@ description = "Runs Sovereign SDK rollups and their verifiers"
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 version = { workspace = true }
 readme = "README.md"
@@ -55,7 +56,7 @@ rand = { workspace = true, features = ["small_rng"] }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tokio-tungstenite = { workspace = true }
 
-sov-sequencer = { workspace = true }
+sov-sequencer = { path = "../sov-sequencer", default-features = false }
 sov-state = { workspace = true, features = ["native"] }
 sov-modules-api = { workspace = true, features = ["native"] }
 sov-mock-da = { workspace = true, features = ["native"] }

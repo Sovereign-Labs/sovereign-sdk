@@ -4,7 +4,8 @@ description = "A Sovereign SDK module for holding blobs from Data Availability L
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
-license = "Sovereign Permissionless Commercial License"
+license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 version = { workspace = true }
 readme = "README.md"
@@ -37,7 +38,7 @@ strum = { workspace = true }
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-bank = { workspace = true }
 sov-test-utils = { workspace = true }
-sov-kernels = { workspace = true, features = ["native", "test-utils"] }
+sov-kernels = { path = "../../sov-kernels", default-features = false, features = ["native", "test-utils"] }
 sov-value-setter = { workspace = true }
 sov-rollup-interface = { workspace = true }
 sov-modules-stf-blueprint = { workspace = true }

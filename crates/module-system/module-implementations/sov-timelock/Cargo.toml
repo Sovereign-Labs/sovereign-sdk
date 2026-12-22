@@ -5,6 +5,7 @@ authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
@@ -26,7 +27,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 sov-test-modules = { workspace = true, features = ["native"] }
 sov-test-utils = { workspace = true }
-sov-timelock = { path = ".", version = "*", features = ["native"] }
+sov-timelock = { path = ".", features = ["native"] }
 sov-value-setter = { workspace = true, features = ["native"] }
 strum = { workspace = true }
 

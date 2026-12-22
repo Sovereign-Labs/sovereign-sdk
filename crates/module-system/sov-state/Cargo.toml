@@ -4,7 +4,8 @@ description = "Defines traits and types for state storage in the Sovereign SDK m
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
-license = "Sovereign Permissionless Commercial License"
+license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }

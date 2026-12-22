@@ -5,18 +5,18 @@ authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
 readme = "README.md"
-publish = false
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 strum = { workspace = true }
-sov-attester-incentives = { workspace = true, features = ["native"] }
+sov-attester-incentives = { path = ".", features = ["native"] }
 
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-mock-zkvm = { workspace = true }

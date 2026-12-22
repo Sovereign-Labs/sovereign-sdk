@@ -3,7 +3,8 @@ name = "sov-uniqueness"
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
-license = "Sovereign Permissionless Commercial License"
+license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 description = "Sovereign SDK module for managing and tracking transaction uniqueness"
 
@@ -31,7 +32,7 @@ sov-modules-api = { workspace = true, features = ["test-utils"] }
 sov-test-utils = { workspace = true }
 sov-evm-test-utils = { workspace = true }
 sov-value-setter = { workspace = true }
-sov-evm = { workspace = true, features = ["native"] }
+sov-evm = { path = "../sov-evm", default-features = false, features = ["native"] }
 sov-address = { workspace = true, features = ["native", "evm"] }
 sov-rollup-interface = { workspace = true }
 sov-kernels = { workspace = true }

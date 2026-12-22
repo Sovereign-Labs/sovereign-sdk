@@ -5,6 +5,7 @@ authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
@@ -43,8 +44,8 @@ sov-metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 sov-modules-macros = { path = ".", features = ["native"] }
-sov-modules-api = { workspace = true, features = ["native", "test-utils"] }
-sov-chain-state = { workspace = true, features = ["native"] }
+sov-modules-api = { path = "../sov-modules-api", default-features = false, features = ["native", "test-utils"] }
+sov-chain-state = { path = "../module-implementations/sov-chain-state", default-features = false, features = ["native"] }
 jsonrpsee = { workspace = true, default-features = false, features = ["client-core", "macros", "server-core"] }
 schemars = { workspace = true }
 serde = { workspace = true }
@@ -52,12 +53,12 @@ strum = { workspace = true }
 trybuild = "1.0"
 tokio = { workspace = true }
 
-sov-address = { workspace = true }
+sov-address = { path = "../sov-address", default-features = false }
 
 sov-rollup-interface = { workspace = true, features = ["native"] }
 sov-shutdown = { workspace = true }
 sov-state = { workspace = true, features = ["native", "test-utils"] }
-sov-bank = { workspace = true, features = ["native"] }
+sov-bank = { path = "../module-implementations/sov-bank", default-features = false, features = ["native"] }
 
 sov-metrics = { workspace = true }
 sov-test-utils = { workspace = true }

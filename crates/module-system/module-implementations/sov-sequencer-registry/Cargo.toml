@@ -5,6 +5,7 @@ authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
@@ -32,7 +33,7 @@ tracing = { workspace = true }
 strum = { workspace = true }
 sov-sequencer-registry = { path = ".", features = ["native"] }
 sov-value-setter = { workspace = true }
-sov-chain-state = { workspace = true }
+sov-chain-state = { path = "../sov-chain-state", default-features = false }
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-test-utils = { workspace = true }
 sov-modules-api = { workspace = true, features = ["test-utils"] }

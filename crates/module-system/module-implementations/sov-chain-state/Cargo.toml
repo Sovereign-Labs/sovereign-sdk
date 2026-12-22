@@ -5,6 +5,7 @@ description = "A Sovereign SDK module for storing a rollup's historical state"
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
@@ -35,7 +36,7 @@ sov-test-utils = { workspace = true }
 sov-mock-da = { workspace = true }
 sov-mock-zkvm = { workspace = true }
 sov-modules-api = { workspace = true, features = ["test-utils"] }
-sov-bank = { workspace = true, features = ["test-utils"] }
+sov-bank = { path = "../sov-bank", default-features = false, features = ["test-utils"] }
 
 [features]
 default = []

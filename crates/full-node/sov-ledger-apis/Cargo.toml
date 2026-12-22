@@ -4,6 +4,7 @@ authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
+license-file = { workspace = true }
 description = "JSON-RPC server and client implementations for Sovereign SDK rollups"
 repository = { workspace = true }
 version = { workspace = true }

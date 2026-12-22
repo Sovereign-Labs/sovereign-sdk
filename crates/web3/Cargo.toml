@@ -3,9 +3,9 @@ name = "sovereign-web3"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 homepage.workspace = true
-publish.workspace = true
 repository.workspace = true
 
 [dependencies]
