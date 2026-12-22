@@ -1,3 +1,6 @@
+# 2026-11-19
+- #2443 DB: STF infos for the prover now live in a separate `ProofManagerDb` (`<storage>/proof-manager`) instead of the `LedgerDb`. They are written only once their DA block is finalized, so the prover is no longer notified about non-finalized slots. The legacy STF-info column families stay in the `LedgerDb` so existing databases still open.
+
 # 2026-12-16
 - #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
     - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`

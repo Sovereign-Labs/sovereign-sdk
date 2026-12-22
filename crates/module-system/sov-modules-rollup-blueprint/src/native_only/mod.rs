@@ -645,6 +645,10 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
                 .await;
 
             match create_prover_service_result {
+                // Preserve inputs from slot one until the first ZK proof is committed.
+                Ok((svc, None)) if operating_mode == OperatingMode::Zk => {
+                    (Some(svc), Some(SlotNumber::GENESIS))
+                }
                 Ok((svc, slot)) => (Some(svc), slot),
                 Err(error) => {
                     cleanup_failed_startup(
@@ -683,6 +687,7 @@ pub trait FullNodeBlueprint<M: ExecutionMode>: RollupBlueprint<M> {
             da_service_with_cache,
             genesis_da_height,
             latest_proof_final_slot,
+            &rollup_config.storage.path,
         )
         .await;
         let mut runner = match runner_result {

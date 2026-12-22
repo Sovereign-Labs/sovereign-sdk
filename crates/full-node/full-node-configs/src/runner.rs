@@ -133,8 +133,8 @@ pub struct ProofManagerConfig<Address> {
     pub aggregated_proof_block_jump: NonZero<usize>,
     /// The prover receives rewards to this address.
     pub prover_address: Address,
-    /// A number of state transition info entries are allowed to be stored in the database.
-    /// When the number is exceeded, older entries are removed.
+    /// Retention target for state transition infos in the database. A finality batch
+    /// can exceed this target because pruning preserves unconsumed entries.
     pub max_number_of_transitions_in_db: NonZero<u64>,
     /// A number of state transition info entries are allowed to be kept in memory.
     /// If the number is exceeded, rollup execution will be blocked until provers cathes up.

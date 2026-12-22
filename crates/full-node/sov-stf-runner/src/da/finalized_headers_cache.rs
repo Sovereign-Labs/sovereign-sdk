@@ -122,6 +122,12 @@ impl<Da: DaService> DaServiceWithCachedFinalizedHeaders<Da> {
 
 // Usage impl
 impl<Da: DaService> DaServiceWithCachedFinalizedHeaders<Da> {
+    pub(crate) fn subscribe_finalized_headers(
+        &self,
+    ) -> tokio::sync::watch::Receiver<<Da::Spec as DaSpec>::BlockHeader> {
+        self.last_finalized.clone()
+    }
+
     /// Returns the current cached last finalized block header.
     ///
     /// # Errors

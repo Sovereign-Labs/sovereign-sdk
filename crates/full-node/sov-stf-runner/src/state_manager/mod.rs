@@ -19,7 +19,9 @@ use sov_rollup_full_node_interface::StateChannel;
 use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::da::{BlockHeaderTrait, DaSpec};
 use sov_rollup_interface::node::da::{DaService, SlotData};
-use sov_rollup_interface::stf::{PartialProofReceipt, TxReceiptContents};
+use sov_rollup_interface::stf::{
+    PartialProofOutcome, PartialProofReceipt, PartialProofReceiptContents, TxReceiptContents,
+};
 use sov_rollup_interface::storage::HierarchicalStorageManager;
 use sov_rollup_interface::zk::aggregated_proof::SerializedAggregatedProof;
 use sov_rollup_interface::zk::StateTransitionWitness;
@@ -59,6 +61,10 @@ struct StateOnBlock<Da: DaSpec, StateRoot> {
     block_header: Da::BlockHeader,
     pre_state_root: StateRoot,
     post_state_root: StateRoot,
+    /// Final slot of the last aggregate proof accepted in this block, if any.
+    accepted_proof_final_slot: Option<SlotNumber>,
+    /// Finality arrived between slots. The ledger still needs this transition.
+    stf_info_written: bool,
 }
 
 impl<Da: DaSpec, StateRoot: AsRef<[u8]>> std::fmt::Debug for StateOnBlock<Da, StateRoot> {
@@ -77,11 +83,14 @@ impl<Da: DaSpec, StateRoot: AsRef<[u8]>> std::fmt::Debug for StateOnBlock<Da, St
 impl<Da: DaSpec, StateRoot: Clone> StateOnBlock<Da, StateRoot> {
     fn from_transition_witness<W>(
         transition_witness: &StateTransitionWitness<StateRoot, W, Da>,
+        accepted_proof_final_slot: Option<SlotNumber>,
     ) -> Self {
         StateOnBlock {
             block_header: transition_witness.da_block_header.clone(),
             pre_state_root: transition_witness.initial_state_root.clone(),
             post_state_root: transition_witness.final_state_root.clone(),
+            accepted_proof_final_slot,
+            stf_info_written: false,
         }
     }
 }
@@ -189,14 +198,58 @@ where
             // If this state manager uses a channel, it MUST be correctly
             // initialized before usage.
             sender
-                .startup_notify_about_infos_from_db(
-                    &self.ledger_db,
-                    &*self.max_provable_slot_number_tracker,
-                )
+                .startup_notify_about_infos_from_db(&*self.max_provable_slot_number_tracker)
                 .await?;
         }
         self.is_initialized = true;
         Ok(())
+    }
+
+    /// Release finalized proof inputs even if the DA produces no further blocks.
+    pub(crate) async fn fetch_block_with_finality(
+        &mut self,
+        da_service: &Da,
+        height: u64,
+    ) -> anyhow::Result<Da::FilteredBlock> {
+        let fetch = crate::da::fetch_block_reorg_aware(da_service, &self.da_sync_state, height);
+        let Some(sender) = &mut self.stf_info_sender else {
+            return fetch.await;
+        };
+        // Keep the same request and its reorg retries alive across finality updates.
+        tokio::pin!(fetch);
+        let mut headers = self
+            .finalized_headers_provider
+            .subscribe_finalized_headers();
+        loop {
+            let mut hash = tokio::select! {
+                biased;
+                block = &mut fetch => return block,
+                // Check the current value too, in case the poller advanced during execution.
+                header = headers.wait_for(|h| self.state_on_block.get(&h.hash())
+                    .is_some_and(|state| !state.stf_info_written)) => header?.hash(),
+            };
+
+            // Follow only the finalized fork. Leave the transitions in place so the next
+            // slot can materialize ledger finality and commit storage as usual.
+            let mut hashes = Vec::new();
+            while hash != self.last_processed_finalized_header.hash() {
+                let state = self
+                    .state_on_block
+                    .get_mut(&hash)
+                    .expect("A finalized block must have a continuous chain of executed ancestors");
+                if state.stf_info_written {
+                    break;
+                }
+                hashes.push(hash.into());
+                state.stf_info_written = true;
+                hash = state.block_header.prev_hash();
+            }
+            sender.write_finalized_stf_infos(hashes.into_iter().rev())?;
+            let max_provable = self
+                .max_provable_slot_number_tracker
+                .max_provable_slot_number();
+            sender.notify(max_provable).await?;
+        }
     }
 
     /// Checks if a block is a valid continuation of the current chain state.
@@ -372,8 +425,19 @@ where
         );
 
         // ---
+        // The last accepted proof in the block is the one the ledger stores.
+        let accepted_proof_final_slot =
+            proof_receipts
+                .iter()
+                .rev()
+                .find_map(|receipt| match &receipt.outcome {
+                    PartialProofOutcome::Valid(PartialProofReceiptContents::AggregateProof(
+                        data,
+                    )) => Some(data.final_slot_number),
+                    _ => None,
+                });
         let seen_state_on_block =
-            StateOnBlock::from_transition_witness::<Witness>(&transition_witness);
+            StateOnBlock::from_transition_witness(&transition_witness, accepted_proof_final_slot);
         tracing::trace!(block_header = %block_header.display(), "Adding transition to the list of the seen");
         self.pre_validate_transition_witness(&transition_witness, &seen_state_on_block);
 
@@ -442,17 +506,21 @@ where
             );
         }
 
-        if let Some(stf_info_sender) = &self.stf_info_sender {
-            tracing::trace!("Going to materialize StateTransitionInfo");
+        if let Some(stf_info_sender) = &mut self.stf_info_sender {
+            tracing::trace!("Going to write finalized StateTransitionInfo");
             let stf_info = StateTransitionInfo {
                 data: transition_witness,
                 aggregated_proofs: all_aggregated_proofs,
             };
-            let stf_info_schema = stf_info_sender
-                .materialize_stf_info(&stf_info, &self.ledger_db)
-                .await?;
-            ledger_change_set.merge(stf_info_schema);
-            tracing::trace!("StateTransitionInfo is materialized into Ledger ChangeSet");
+            stf_info_sender.stage_stf_info(&stf_info);
+            // Written before the ledger finalizes these blocks below.
+            stf_info_sender.write_finalized_stf_infos(
+                finalized_transitions
+                    .iter()
+                    .filter(|transition| !transition.stf_info_written)
+                    .map(|transition| transition.block_header.hash().into()),
+            )?;
+            tracing::trace!("Finalized StateTransitionInfo is written");
         }
 
         for aggregated_proof in accepted_aggregated_proofs {
@@ -491,6 +559,13 @@ where
         for finalized_transition in &finalized_transitions {
             self.storage_manager
                 .finalize(&finalized_transition.block_header)?;
+            // DA finality alone can precede this ledger commit.
+            if let (Some(sender), Some(slot)) = (
+                &mut self.stf_info_sender,
+                finalized_transition.accepted_proof_final_slot,
+            ) {
+                sender.ledger_proof_final_slot = Some(slot);
+            }
         }
         let commit_time = finalize_start.elapsed();
         tracing::trace!(
@@ -519,9 +594,7 @@ where
                 ?max_provable_slot_number,
                 "Going to notify stf_info_sender about max provable slot"
             );
-            stf_info_sender
-                .notify(max_provable_slot_number, &self.ledger_db)
-                .await?;
+            stf_info_sender.notify(max_provable_slot_number).await?;
             tracing::trace!(
                 ?max_provable_slot_number,
                 "State transition info receiver has been notified about max provable slot number"
