@@ -16,7 +16,5 @@ coverage:
 ignore:
   - "tests"
 
-# Make comments less noisy
-comment:
-  layout: "files"
-  require_changes: true
+# No PR comments; coverage is still reported via the commit status check
+comment: false
