@@ -2,7 +2,6 @@
 name = "sov-db"
 description = "A high-level DB interface for the Sovereign SDK"
 license = { workspace = true }
-license-file = { workspace = true }
 edition = { workspace = true }
 authors = { workspace = true }
 homepage = { workspace = true }

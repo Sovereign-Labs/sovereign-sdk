@@ -4,7 +4,6 @@ description = "Configs only for sov-sequencer and sov-stf-runner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-license-file.workspace = true
 authors.workspace = true
 homepage.workspace = true
 repository.workspace = true

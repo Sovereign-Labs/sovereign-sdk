@@ -115,7 +115,6 @@ default-members = ["crates/rollup-interface", "crates/adapters/mock-da", "crates
 version = "0.3.0"
 edition = "2021"
 license = "LicenseRef-Sovereign-Permissionless-Commercial-License"
-license-file = "LICENSE.md"
 authors = ["Sovereign Labs <info@sovereign.xyz>"]
 homepage = "https://www.sovereign.xyz"
 publish = false

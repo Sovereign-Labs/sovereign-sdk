@@ -5,7 +5,6 @@ description = "A blob submission manager for Sovereign rollup nodes"
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
-license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }

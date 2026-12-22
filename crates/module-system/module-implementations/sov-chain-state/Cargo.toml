@@ -5,7 +5,6 @@ description = "A Sovereign SDK module for storing a rollup's historical state"
 edition = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
-license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
