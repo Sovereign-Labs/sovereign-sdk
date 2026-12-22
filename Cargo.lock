@@ -2550,8 +2550,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-client"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f3194d307bd35f8addd0664a0dbced1a9fc4d43c1b4d94909af661273c800f2"
 dependencies = [
  "async-stream",
  "blockstore",
@@ -2578,8 +2579,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-fibre"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8120f5774a9365774478dee2e358c4d842662a699cb7c34c4b1cb0b0a2a91a4b"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2618,8 +2620,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-grpc"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b674cae627cc27aa92de7ebcc292669b95fbef3df5c8ce546dadac245de202a4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2639,6 +2642,7 @@ dependencies = [
  "k256",
  "lumina-utils",
  "prost 0.13.5",
+ "rand 0.8.5",
  "send_wrapper 0.6.0",
  "serde",
  "signature 2.2.0",
@@ -2657,8 +2661,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-grpc-macros"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8680eca3884a1e576c52ff1426fd232b7095ba1be4cf753ca945f36ba2d80387"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2667,8 +2672,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-proto"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbe92c9ee0de84be3346679d772ab63602b035af2565778f75718426b4d101f0"
 dependencies = [
  "bytes",
  "prost 0.13.5",
@@ -2685,8 +2691,9 @@ dependencies = [
 
 [[package]]
 name = "celestia-rpc"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e815ad799615e0979987dcd7687876c6ce66e2d638d9db0d8b71d6807a0b59d"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -2699,6 +2706,7 @@ dependencies = [
  "http 1.4.0",
  "jsonrpsee",
  "lumina-utils",
+ "rand 0.8.5",
  "send_wrapper 0.6.0",
  "serde",
  "serde_json",
@@ -2706,14 +2714,16 @@ dependencies = [
  "tendermint-proto",
  "thiserror 2.0.18",
  "tokio",
+ "tower 0.5.2",
  "tracing",
  "web-sys",
 ]
 
 [[package]]
 name = "celestia-types"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0629745b8c2a359200682704acf56ea289f5c31e5f52f9aff613aebaf91a1d9"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -3630,7 +3640,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d162beedaa69905488a8da94f5ac3edb4dd4788b732fadb7bd120b2625c1976"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -4036,7 +4046,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -4416,7 +4426,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -4676,7 +4686,6 @@ checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
 dependencies = [
  "futures-core",
  "futures-sink",
- "nanorand",
  "spin",
 ]
 
@@ -5472,7 +5481,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.7",
  "tokio",
  "tower-service",
  "tracing",
@@ -6512,8 +6521,9 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lumina-utils"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "791c2bf4691b8c112565b186a20364dc32b211dffe316982d6502208f2bca766"
 dependencies = [
  "futures",
  "gloo-timers 0.3.0",
@@ -6872,15 +6882,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
-name = "nanorand"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a51313c5820b0b02bd422f4b44776fbf47961755c74ce64afc73bfad10226c3"
-dependencies = [
- "getrandom 0.2.16",
-]
-
-[[package]]
 name = "native-gas-microbenches"
 version = "0.3.0"
 dependencies = [
@@ -7186,7 +7187,7 @@ version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77e878c846a8abae00dd069496dbe8751b16ac1c3d6bd2a7283a938e8228f90d"
 dependencies = [
- "proc-macro-crate 1.3.1",
+ "proc-macro-crate 3.3.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -8277,7 +8278,7 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -8507,7 +8508,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.7",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -8545,7 +8546,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.7",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -9671,8 +9672,9 @@ dependencies = [
 
 [[package]]
 name = "rsema1d"
-version = "1.3.0"
-source = "git+https://github.com/celestiaorg/lumina?rev=6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3#6ebddde283824c2d0550d3a2d9b9f11f9f91e7f3"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f048a06ef100c7094e297b624062975e1b3cfc742a3246a23ad72a1f9a2a605"
 dependencies = [
  "bytes",
  "hex",
@@ -9832,7 +9834,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -9921,7 +9923,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.2",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -11194,7 +11196,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -11714,6 +11716,7 @@ dependencies = [
  "sov-full-node-configs",
  "sov-hyperlane-integration",
  "sov-kernels",
+ "sov-metrics",
  "sov-migrations",
  "sov-mock-da",
  "sov-mock-zkvm",
@@ -12135,6 +12138,7 @@ dependencies = [
  "hex",
  "http 1.4.0",
  "insta",
+ "prometheus",
  "risc0-zkvm",
  "risc0-zkvm-platform",
  "schemars 1.2.1",
@@ -12686,7 +12690,6 @@ dependencies = [
  "borsh",
  "derivative",
  "derive_more 2.0.1",
- "flume",
  "futures",
  "hex",
  "ipnet",
@@ -14449,7 +14452,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -16124,7 +16127,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]

@@ -866,7 +866,7 @@ async fn gather_stat(
         tracker.submit(HeaderSyncStateMeasurement::new(response_time, is_success));
     });
     let sync_state = flatten_timeout(sync_state_response).context("header.SyncState")?;
-    let sync_distance = sync_state.to_height.saturating_sub(sync_state.from_height);
+    let sync_distance = sync_state.to_height.saturating_sub(sync_state.height);
 
     // Gas price
     let gas_price_start = std::time::Instant::now();
