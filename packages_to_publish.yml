@@ -7,6 +7,7 @@
 - sov-mock-da
 - sov-mock-zkvm
 - sov-rest-utils
+- sov-db-types
 - sov-db
 - sov-rollup-full-node-interface
 - sov-blob-sender
@@ -29,14 +30,14 @@
 - sov-rollup-apis
 - sov-zkvm-utils
 - sov-build
-- full-node-configs
+- sov-node-client
+- sov-cli
 - sov-migrations
 - sovereign-web3
 - sov-ethereum #TODO: Find correct spot in order
-- sov-eip-712 #TODO: Find correct spot in order
-- sov-eip-712-auth #TODO: Find correct spot in order
-- sov-solana-offchain-auth #TODO: Find correct spot in order
+- sov-eip712-auth #TODO: Find correct spot in order
 - sov-rpc-eth-types #TODO: Find correct spot in order
+- sov-eth-dev-signer
 - sov-address #TODO: Find correct spot in order
 
 # Modules
@@ -53,7 +54,7 @@
 - sov-paymaster
 - sov-operator-incentives
 - sov-attester-incentives
-- sov-revenue-share
+- sov-hyperlane-integration
 - sov-hyperlane-register-module
 
 # Adapters
@@ -61,5 +62,3 @@
 - sov-sp1-adapter
 - sov-chain-config-patcher
 - sov-celestia-adapter
-- sov-mock-da
-- sov-mock-zkvm

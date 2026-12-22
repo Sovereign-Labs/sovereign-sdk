@@ -9,7 +9,6 @@ license-file = { workspace = true }
 repository = { workspace = true }
 
 version = { workspace = true }
-publish = false
 
 
 [lints]

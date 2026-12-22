@@ -10,7 +10,6 @@ repository = { workspace = true }
 
 version = { workspace = true }
 readme = "README.md"
-publish = false
 
 [lints]
 workspace = true
