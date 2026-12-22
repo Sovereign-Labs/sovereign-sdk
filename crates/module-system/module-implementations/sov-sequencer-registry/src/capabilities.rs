@@ -146,7 +146,7 @@ impl<S: Spec> SequencerRegistry<S> {
             .unwrap_infallible()
         {
             Some(known) => Some((*sequencer, known)),
-            None => self.retired_successor(sequencer, state),
+            None => self.successor_sequencer_for_retired_address(sequencer, state),
         };
         if let Some((
             sequencer,
@@ -198,7 +198,7 @@ impl<S: Spec> SequencerRegistry<S> {
 
     /// Returns the registration that `da_address` was rotated into, if `da_address` is retired
     /// and that registration is still active.
-    fn retired_successor<
+    fn successor_sequencer_for_retired_address<
         Accessor: StateReader<Kernel, Error = Infallible> + StateReader<User, Error = Infallible>,
     >(
         &self,
@@ -209,7 +209,9 @@ impl<S: Spec> SequencerRegistry<S> {
             .retired_da_addresses
             .get(da_address, state)
             .unwrap_infallible()?;
-        let successor = self.active_successor(&retired, state).unwrap_infallible()?;
+        let successor = self
+            .successor_address_for_registration(&retired, state)
+            .unwrap_infallible()?;
         let known = self
             .known_sequencers
             .get(&successor, state)
@@ -219,7 +221,7 @@ impl<S: Spec> SequencerRegistry<S> {
 
     /// Returns the registered DA address that `retired` was rotated into, or [`None`] if that
     /// registration has since been withdrawn or slashed.
-    pub(crate) fn active_successor<E>(
+    pub(crate) fn successor_address_for_registration<E>(
         &self,
         retired: &RetiredDaAddress<S>,
         state: &mut impl StateReader<Kernel, Error = E>,

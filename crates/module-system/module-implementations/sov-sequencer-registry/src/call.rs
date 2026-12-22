@@ -52,8 +52,9 @@ pub enum CallMessage<S: Spec> {
     /// Rotates the sequencer's DA address without unstaking.
     ///
     /// The caller must own `old_da_address`. The rotation preserves balance,
-    /// balance state, and the preferred-sequencer pointer. Preferred sequencer
-    /// self-rotations during their own batch are applied at end-of-block.
+    /// balance state, and the preferred-sequencer pointer. Rotating the current
+    /// batch producer's DA address takes effect at the end of the rollup block.
+    /// Other rotations take effect immediately.
     UpdateDaAddress {
         /// The sequencer's current DA address (the one being rotated away from).
         old_da_address: <S::Da as DaSpec>::Address,
@@ -473,7 +474,10 @@ impl<S: Spec> SequencerRegistry<S> {
         state: &mut ST,
     ) -> Result<(), SequencerRegistryError<S, ST>> {
         if let Some(retired) = self.retired_da_addresses.get(da_address, state)? {
-            if self.active_successor(&retired, state)?.is_some() {
+            if self
+                .successor_address_for_registration(&retired, state)?
+                .is_some()
+            {
                 return Err(RegistrationError::AlreadyRegistered(retired.sequencer));
             }
             if retired.reusable_at > state.current_visible_slot_number() {
