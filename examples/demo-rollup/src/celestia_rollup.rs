@@ -32,7 +32,7 @@ use sov_stf_runner::processes::{ParallelProverService, RollupProverConfig};
 use sov_stf_runner::RollupConfig;
 
 use crate::solana_offchain_endpoint::solana_offchain_router;
-use crate::{eth_dev_signer, ROLLUP_BATCH_NAMESPACE, ROLLUP_PROOF_NAMESPACE};
+use crate::{ROLLUP_BATCH_NAMESPACE, ROLLUP_PROOF_NAMESPACE};
 
 /// Rollup with CelestiaDa
 #[derive(Default, Clone, Copy)]
@@ -136,9 +136,7 @@ impl FullNodeBlueprint<Native> for CelestiaDemoRollup<Native> {
     where
         Seq: Sequencer<Spec = Self::Spec, Rt = Self::Runtime, Da = Self::DaService>,
     {
-        let eth_signer = eth_dev_signer();
         let eth_rpc_config = EthRpcConfig {
-            eth_signer,
             extension: rollup_config.extension_or_panic(),
             sequencer_rollup_address: rollup_config.sequencer.rollup_address,
             sequencer_da_address,

@@ -27,9 +27,6 @@ async fn evm_tx_test(finalization_blocks: u32) -> anyhow::Result<()> {
 }
 
 async fn sanity_checks(test_client: &SimpleStorageClient) {
-    let etc_accounts = test_client.eth_accounts().await;
-    assert_eq!(vec![test_client.address()], etc_accounts);
-
     let earliest_block = test_client
         .eth_get_block_by_number(Some("earliest".to_owned()))
         .await;

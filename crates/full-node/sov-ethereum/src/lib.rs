@@ -3,8 +3,6 @@ mod handlers;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::RpcModule;
 use sov_address::{EthereumAddress, FromVmAddress};
-#[cfg(feature = "local")]
-pub use sov_eth_dev_signer::Signers;
 pub use sov_evm::EthereumAuthenticator;
 use sov_evm::HasEvm;
 use sov_modules_api::capabilities::HasKernel;
@@ -20,8 +18,6 @@ use crate::handlers::Handlers;
 
 #[derive(Clone)]
 pub struct EthRpcConfig<S: Spec> {
-    #[cfg(feature = "local")]
-    pub eth_signer: Signers,
     pub extension: SeqConfigExtension,
     pub sequencer_rollup_address: S::Address,
     pub sequencer_da_address: <S::Da as DaSpec>::Address,
@@ -44,8 +40,6 @@ where
 {
     // Unpack config
     let EthRpcConfig {
-        #[cfg(feature = "local")]
-        eth_signer,
         extension,
         sequencer_rollup_address,
         sequencer_da_address,
@@ -55,8 +49,6 @@ where
 
     let mut rpc = RpcModule::new(Ethereum {
         sequencer,
-        #[cfg(feature = "local")]
-        eth_signer,
         extension,
         sequencer_rollup_address,
         sequencer_da_address,
@@ -149,19 +141,11 @@ where
         handlers::eth_subscribe,
     )?;
 
-    #[cfg(feature = "local")]
-    {
-        rpc.register_async_method("eth_accounts", Handlers::eth_accounts)?;
-        rpc.register_async_method("eth_sendTransaction", Handlers::eth_send_transaction)?;
-    }
-
     Ok(())
 }
 
 struct Ethereum<S: Spec, Seq: Sequencer<Spec = S>> {
     sequencer: Seq,
-    #[cfg(feature = "local")]
-    eth_signer: Signers,
     extension: SeqConfigExtension,
     sequencer_rollup_address: S::Address,
     sequencer_da_address: <S::Da as DaSpec>::Address,

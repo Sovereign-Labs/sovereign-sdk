@@ -23,7 +23,6 @@ use sov_sp1_adapter::{SP1MethodId, SP1};
 use sov_stf_runner::processes::RollupProverConfig;
 use sov_stf_runner::RollupConfig;
 
-use crate::eth_dev_signer;
 use crate::solana_offchain_endpoint::solana_offchain_router;
 use crate::sp1_helper::{
     compute_sp1_code_commitments, create_sp1_prover_service, Sp1Hasher, Sp1NativeStorage,
@@ -106,9 +105,7 @@ impl FullNodeBlueprint<Native> for MockSp1DemoRollup<Native> {
     where
         Seq: Sequencer<Spec = Self::Spec, Rt = Self::Runtime, Da = Self::DaService>,
     {
-        let eth_signer = eth_dev_signer();
         let eth_rpc_config = EthRpcConfig {
-            eth_signer,
             extension: rollup_config.extension_or_panic(),
             sequencer_rollup_address: rollup_config.sequencer.rollup_address,
             sequencer_da_address,

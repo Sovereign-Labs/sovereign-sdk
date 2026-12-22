@@ -26,7 +26,6 @@ use sov_state::Storage;
 use sov_stf_runner::processes::{ParallelProverService, RollupProverConfig};
 use sov_stf_runner::RollupConfig;
 
-use crate::eth_dev_signer;
 use crate::solana_offchain_endpoint::solana_offchain_router;
 use crate::{
     create_mock_prover_service, read_mock_code_commitments_from_env, Hasher, NativeStorage,
@@ -115,9 +114,7 @@ impl FullNodeBlueprint<Native> for MockDemoRollup<Native> {
     where
         Seq: Sequencer<Spec = Self::Spec, Rt = Self::Runtime, Da = Self::DaService>,
     {
-        let eth_signer = eth_dev_signer();
         let eth_rpc_config = EthRpcConfig {
-            eth_signer,
             extension: rollup_config.extension_or_panic(),
             sequencer_rollup_address: rollup_config.sequencer.rollup_address,
             sequencer_da_address,

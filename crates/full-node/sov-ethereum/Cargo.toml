@@ -24,7 +24,6 @@ sov-uniqueness = { workspace = true, features = ["native"] }
 sov-modules-api = { workspace = true, features = ["native"] }
 sov-modules-stf-blueprint = { workspace = true, features = ["native"] }
 sov-sequencer = { workspace = true }
-sov-eth-dev-signer = { workspace = true }
 sov-metrics = { workspace = true, features = ["native"] }
 sov-rest-utils = { workspace = true }
 sov-rollup-interface = { workspace = true, features = ["native"] }
@@ -52,10 +51,6 @@ proptest = { workspace = true }
 strum = { workspace = true }
 test-strategy = { workspace = true }
 
-# Enable test-only cfgs on this crate for the integration test target.
-# `local` registers eth_accounts / eth_sendTransaction handlers.
-sov-ethereum = { path = ".", features = ["local"] }
-
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-rollup-interface = { workspace = true }
 sov-api-spec = { workspace = true }
@@ -76,6 +71,7 @@ alloy-rpc-types-trace = { workspace = true }
 sov-full-node-configs = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 schemars = { workspace = true }
+sov-eth-dev-signer = { workspace = true }
 sov-eth-client = { workspace = true }
 sov-evm-test-utils = { workspace = true }
 secp256k1 = { workspace = true }
@@ -85,6 +81,3 @@ tracing-subscriber = { workspace = true }
 
 [features]
 default = []
-local = [
-	"sov-ethereum/local"
-]

@@ -1,8 +1,6 @@
 #![deny(missing_docs)]
 #![doc = include_str!("../README.md")]
 
-use std::collections::HashMap;
-
 use alloy_consensus::crypto::secp256k1::{public_key_to_address, sign_message};
 use alloy_consensus::{
     EthereumTxEnvelope, EthereumTypedTransaction, SignableTransaction, TxEip4844, TypedTransaction,
@@ -26,9 +24,6 @@ pub enum Error {
     /// Error occurred while trying to sign data.
     #[error("Could not sign")]
     CouldNotSign,
-    /// Signer for a requested account is not found.
-    #[error("Unknown account")]
-    NoAccount,
     /// Invalid transaction request in `sign_transaction`.
     #[error("invalid transaction request")]
     InvalidTransactionRequest,
@@ -57,38 +52,5 @@ impl Signer {
         let sk = B256::from_slice(self.0.as_ref());
         let signature = sign_message(sk, tx_signature_hash).map_err(|_| Error::CouldNotSign)?;
         Ok(TransactionSigned::new_unhashed(transaction, signature))
-    }
-}
-
-/// Ethereum transaction signer supporting multiple accounts.
-#[derive(Clone)]
-pub struct Signers(HashMap<Address, Signer>);
-
-impl Signers {
-    /// Creates a new Signer.
-    pub fn new(keys: impl IntoIterator<Item = SecretKey>) -> Self {
-        let signers = keys
-            .into_iter()
-            .map(|sk| {
-                let signer = Signer::new(sk);
-                (signer.address(), signer)
-            })
-            .collect();
-        Self(signers)
-    }
-
-    /// Signs an ethereum transaction with a provided account.
-    pub fn sign_transaction(
-        &self,
-        request: TypedTransaction,
-        address: &Address,
-    ) -> Result<TransactionSigned, Error> {
-        let signer = self.0.get(address).ok_or(Error::NoAccount)?;
-        signer.sign_transaction(request)
-    }
-
-    /// List of signers.
-    pub fn addresses(&self) -> Vec<Address> {
-        self.0.keys().cloned().collect()
     }
 }

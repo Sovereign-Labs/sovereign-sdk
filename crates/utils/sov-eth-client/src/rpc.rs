@@ -63,10 +63,6 @@ impl RpcClient {
 
 // Alloy client methods
 impl RpcClient {
-    pub async fn eth_accounts(&self) -> Vec<Address> {
-        self.http_provider.get_accounts().await.unwrap()
-    }
-
     pub async fn receipt(&self, hash: TxHash) -> Option<TransactionReceipt> {
         self.http_provider
             .get_transaction_receipt(hash)

@@ -11867,7 +11867,6 @@ dependencies = [
  "sov-cli",
  "sov-eth-client",
  "sov-eth-dev-signer",
- "sov-ethereum",
  "sov-evm",
  "sov-evm-test-utils",
  "sov-full-node-configs",

@@ -33,7 +33,7 @@ sov-paymaster = { workspace = true, features = ["native"] }
 sov-sequencer-registry = { workspace = true, features = ["native"] }
 sov-cli = { workspace = true }
 sov-db = { workspace = true }
-sov-ethereum = { workspace = true, features = ["local"] }
+sov-ethereum = { workspace = true }
 sov-kernels = { workspace = true, features = ["native"] }
 sov-migrations = { workspace = true }
 sov-mock-zkvm = { workspace = true, features = ["native"] }
@@ -46,7 +46,6 @@ sov-sequencer = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 sov-full-node-configs = { workspace = true }
 sov-state = { workspace = true, features = ["native"] }
-sov-eth-dev-signer = { workspace = true }
 
 demo-stf = { workspace = true, features = ["native"] }
 
@@ -84,12 +83,13 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 rockbound = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"] }
-secp256k1 = { workspace = true, features = ["global-context", "recovery"] }
 alloy = { workspace = true, features = ["genesis"] }
 alloy-primitives = { workspace = true }
 alloy-rlp = { workspace = true }
 
 [dev-dependencies]
+secp256k1 = { workspace = true, features = ["global-context", "recovery"] }
+sov-eth-dev-signer = { workspace = true }
 sov-eth-client = { workspace = true }
 jsonrpsee = { workspace = true }
 schemars = { workspace = true }

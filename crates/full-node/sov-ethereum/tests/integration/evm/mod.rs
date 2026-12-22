@@ -23,7 +23,6 @@ mod evm_get_transaction_count;
 mod evm_logs;
 mod evm_logs_validation;
 mod evm_max_fee_validation;
-mod evm_no_gas_limit;
 mod evm_oog_error;
 mod evm_paymaster_balance_check;
 mod evm_publish_reverted_txs;

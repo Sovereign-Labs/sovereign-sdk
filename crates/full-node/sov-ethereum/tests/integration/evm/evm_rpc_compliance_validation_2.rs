@@ -156,116 +156,6 @@ async fn rpc2_002c_preferred_raw_send_accepts_future_nonce() -> anyhow::Result<(
     Ok(())
 }
 
-/// RPC2-002d: Preferred sequencer local send should accept a future nonce when the gap is filled before timeout.
-#[tokio::test(flavor = "multi_thread")]
-async fn rpc2_002d_preferred_local_send_accepts_future_nonce() -> anyhow::Result<()> {
-    let rollup = setup_test_rollup(0, EVM_EXTENSION).await;
-    rollup.wait_for_rollup_height_advance_by(1).await;
-
-    let ws_client = create_simple_storage_client(rollup.http_addr, SENDER_PRIV_KEY).await;
-    let contract_address = deploy_contract_check(&ws_client)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let current_nonce = tx_count(&ws_client, ws_client.address(), "latest").await?;
-    let mut estimate_request =
-        ws_client.make_tx(Some(contract_address), Some(ws_client.contract.set(1)));
-    estimate_request.gas = None;
-    let gas_limit: U64 = ws_client
-        .ws
-        .request("eth_estimateGas", rpc_params![&estimate_request, "latest"])
-        .await?;
-    let gas_limit = gas_limit.to::<u64>();
-    let max_fee_per_gas = 100u128;
-    let max_priority_fee_per_gas = DEFAULT_MAX_PRIORITY_FEE_PER_GAS;
-    let future_value = 44u32;
-    let current_value = 33u32;
-    let http = Client::new();
-
-    let future_http = http.clone();
-    let future_addr = rollup.http_addr;
-    let sender = ws_client.address();
-    let future_data = format!(
-        "0x{}",
-        hex::encode(ws_client.contract.set(future_value).as_ref())
-    );
-    let future_handle = tokio::spawn(async move {
-        rpc_call(
-            &future_http,
-            future_addr,
-            "eth_sendTransaction",
-            json!([{
-                "from": sender,
-                "to": contract_address,
-                "data": future_data,
-                "gas": hex_u64(gas_limit),
-                "nonce": hex_u64(current_nonce + 1),
-                "value": "0x0",
-                "maxFeePerGas": hex_u128(max_fee_per_gas),
-                "maxPriorityFeePerGas": hex_u128(max_priority_fee_per_gas)
-            }]),
-        )
-        .await
-    });
-
-    // The future-nonce request must be inflight before the predecessor is sent,
-    // otherwise the synchronous RPC path can complete nonce 0 first and skip queue coverage.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let current_response = rpc_call(
-        &http,
-        rollup.http_addr,
-        "eth_sendTransaction",
-        json!([{
-            "from": ws_client.address(),
-            "to": contract_address,
-            "data": format!("0x{}", hex::encode(ws_client.contract.set(current_value).as_ref())),
-            "gas": hex_u64(gas_limit),
-            "nonce": hex_u64(current_nonce),
-            "value": "0x0",
-            "maxFeePerGas": hex_u128(max_fee_per_gas),
-            "maxPriorityFeePerGas": hex_u128(max_priority_fee_per_gas)
-        }]),
-    )
-    .await?;
-    assert!(
-        current_response.get("error").is_none(),
-        "current-nonce local tx should succeed while draining the future-nonce queue: {current_response}"
-    );
-    let current_hash: B256 = rpc_result_hex(&current_response).parse()?;
-
-    let future_response = future_handle.await??;
-    assert!(
-        future_response.get("error").is_none(),
-        "preferred sequencer should complete the queued future local tx once the missing nonce arrives: {future_response}"
-    );
-    let future_hash: B256 = rpc_result_hex(&future_response).parse()?;
-
-    let current_receipt = ws_client.wait_for_finalized_receipt(current_hash).await;
-    assert!(
-        current_receipt.status(),
-        "current-nonce local tx should execute successfully"
-    );
-
-    let future_receipt = ws_client.wait_for_finalized_receipt(future_hash).await;
-    assert!(
-        future_receipt.status(),
-        "queued future-nonce local tx should execute after the missing nonce arrives"
-    );
-
-    assert_eq!(
-        tx_count(&ws_client, ws_client.address(), "latest").await?,
-        current_nonce + 2,
-        "both local txs should advance the account nonce once executed"
-    );
-    assert_eq!(
-        ws_client.eth_get_storage_at(contract_address, U256::ZERO).await,
-        U256::from(future_value),
-        "future-nonce local tx should execute after the current nonce and leave the last written value"
-    );
-
-    Ok(())
-}
-
 /// RPC2-001: Fee-cap admission consistency across simulation and submission.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc2_001_estimate_send_max_fee_admission_consistency() -> anyhow::Result<()> {
@@ -612,28 +502,6 @@ async fn rpc2_002b_stale_nonce_precedes_affordability_rejection() -> anyhow::Res
     );
     assert_nonce_error_precedes_affordability(&raw_send_response, "eth_sendRawTransaction");
 
-    let local_send_response = rpc_call(
-        &http,
-        rollup.http_addr,
-        "eth_sendTransaction",
-        json!([{
-            "from": sender,
-            "to": recipient,
-            "gas": hex_u64(gas_limit),
-            "nonce": hex_u64(stale_nonce),
-            "value": format!("{underfunded_value:#x}"),
-            "maxFeePerGas": hex_u128(MAX_FEE_PER_GAS),
-            "maxPriorityFeePerGas": "0x0"
-        }]),
-    )
-    .await?;
-    assert_eq!(
-        rpc_error_code_from_response(&local_send_response, "eth_sendTransaction"),
-        -32602,
-        "local send should keep the invalid-params class for nonce failures"
-    );
-    assert_nonce_error_precedes_affordability(&local_send_response, "eth_sendTransaction");
-
     assert_eq!(
         tx_count(&ws_client, sender, "latest").await?,
         next_nonce,
@@ -765,21 +633,27 @@ async fn rpc2_003_eth_call_default_gas_uses_tx_cap() -> anyhow::Result<()> {
     rollup.wait_for_rollup_height_advance_by(1).await;
 
     let ws_client = create_simple_storage_client(rollup.http_addr, SENDER_PRIV_KEY).await;
-    let sender = ws_client.address();
+    let signer: PrivateKeySigner = SENDER_PRIV_KEY.parse()?;
+    let chain_id: U64 = ws_client.ws.request("eth_chainId", rpc_params![]).await?;
     let http = Client::new();
 
+    let deploy_raw_tx = raw_signed_eip1559(
+        &signer,
+        chain_id.to::<u64>(),
+        tx_count(&ws_client, signer.address(), "latest").await?,
+        3_000_000,
+        TxKind::Create,
+        U256::ZERO,
+        GAS_LEFT_CONTRACT_DEPLOY_CODE.parse()?,
+        MAX_FEE_PER_GAS,
+        DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
+    )
+    .await?;
     let deploy_response = rpc_call(
         &http,
         rollup.http_addr,
-        "eth_sendTransaction",
-        json!([{
-            "from": sender,
-            "data": GAS_LEFT_CONTRACT_DEPLOY_CODE,
-            "gas": "0x2dc6c0",
-            "value": "0x0",
-            "maxFeePerGas": hex_u128(MAX_FEE_PER_GAS),
-            "maxPriorityFeePerGas": hex_u128(DEFAULT_MAX_PRIORITY_FEE_PER_GAS)
-        }]),
+        "eth_sendRawTransaction",
+        json!([deploy_raw_tx]),
     )
     .await?;
 

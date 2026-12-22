@@ -15,8 +15,6 @@
 #[cfg(not(any(feature = "mock_da", feature = "celestia_da")))]
 compile_error!("enable at least one DA feature: `mock_da` or `celestia_da`");
 
-use std::str::FromStr;
-
 mod chain_state_override;
 pub use chain_state_override::override_code_commitments_in_chain_state;
 mod solana_offchain_endpoint;
@@ -92,14 +90,6 @@ fn sequencer_type(
     } else {
         sov_modules_api::SequencerType::NonPreferred
     }
-}
-
-// TODO: https://github.com/Sovereign-Labs/sovereign-sdk-wip/issues/387
-fn eth_dev_signer() -> sov_ethereum::Signers {
-    sov_ethereum::Signers::new(vec![secp256k1::SecretKey::from_str(
-        "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-    )
-    .unwrap()])
 }
 
 // Imports used only by `get_persisted_outer_proof`; gated with it behind `mock_da`

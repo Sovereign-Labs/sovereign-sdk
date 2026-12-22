@@ -37,7 +37,6 @@
 - sov-ethereum #TODO: Find correct spot in order
 - sov-eip712-auth #TODO: Find correct spot in order
 - sov-rpc-eth-types #TODO: Find correct spot in order
-- sov-eth-dev-signer
 - sov-address #TODO: Find correct spot in order
 
 # Modules

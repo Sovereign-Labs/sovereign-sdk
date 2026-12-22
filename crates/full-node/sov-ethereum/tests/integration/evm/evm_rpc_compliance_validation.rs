@@ -10,9 +10,8 @@ use sov_evm_test_utils::SimpleStorage;
 
 use crate::common::{
     alloy_client, alloy_ws_client, create_simple_storage_client, deploy_contract_check, hex_u64,
-    hex_word_u64, raw_signed_eip1559, rpc_call, rpc_error_code_from_response, rpc_result_hex,
-    setup_test_rollup, setup_with_simple_storage, tx_count, EVM_EXTENSION, MAX_FEE_PER_GAS,
-    SENDER_PRIV_KEY,
+    hex_word_u64, raw_signed_eip1559, rpc_call, rpc_error_code_from_response, setup_test_rollup,
+    setup_with_simple_storage, tx_count, EVM_EXTENSION, MAX_FEE_PER_GAS, SENDER_PRIV_KEY,
 };
 
 const MAX_PRIORITY_FEE_PER_GAS: u128 = 1;
@@ -580,62 +579,6 @@ async fn rpc_015_estimate_gas_is_stable_for_identical_input() -> anyhow::Result<
 
     assert!(estimate1.to::<u64>() > 0);
     assert_eq!(estimate1, estimate2);
-
-    Ok(())
-}
-
-// RPC-016
-#[tokio::test(flavor = "multi_thread")]
-async fn rpc_016_eth_send_transaction_should_preserve_user_gas() -> anyhow::Result<()> {
-    let rollup = setup_test_rollup(0, EVM_EXTENSION).await;
-    rollup.wait_for_rollup_height_advance_by(1).await;
-
-    let signer: PrivateKeySigner = SENDER_PRIV_KEY.parse()?;
-    let from = signer.address();
-    let requested_gas = 0x50_000u64;
-    let requested_gas_hex = hex_u64(requested_gas);
-
-    let http = Client::new();
-    let send_response = rpc_call(
-        &http,
-        rollup.http_addr,
-        "eth_sendTransaction",
-        json!([{
-            "from": from,
-            "to": Address::ZERO,
-            "gas": requested_gas_hex,
-            "value": "0x0",
-            "maxFeePerGas": hex_u64(MAX_FEE_PER_GAS as u64),
-            "maxPriorityFeePerGas": "0x1"
-        }]),
-    )
-    .await?;
-    assert!(
-        send_response.get("error").is_none(),
-        "eth_sendTransaction should succeed in local mode: {send_response}"
-    );
-    let tx_hash = rpc_result_hex(&send_response);
-
-    let tx_query_response = rpc_call(
-        &http,
-        rollup.http_addr,
-        "eth_getTransactionByHash",
-        json!([tx_hash]),
-    )
-    .await?;
-    assert!(
-        tx_query_response.get("error").is_none(),
-        "eth_getTransactionByHash should succeed: {tx_query_response}"
-    );
-    let tx_gas = tx_query_response["result"]["gas"]
-        .as_str()
-        .expect("transaction gas should be present")
-        .to_string();
-
-    assert_eq!(
-        tx_gas, requested_gas_hex,
-        "node should preserve user-provided gas limit in eth_sendTransaction"
-    );
 
     Ok(())
 }

@@ -3,12 +3,6 @@ mod get_logs;
 mod subscribe;
 
 use alloy_eips::BlockId;
-#[cfg(feature = "local")]
-use alloy_eips::Encodable2718;
-#[cfg(feature = "local")]
-use alloy_primitives::Address;
-#[cfg(feature = "local")]
-use alloy_primitives::TxKind;
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_rpc_types::ReceiptEnvelope;
 use alloy_rpc_types::TransactionReceipt;
@@ -322,101 +316,6 @@ where
             .map_err(map_accept_tx_error)?;
 
         on_success(tx_hash, ethereum)
-    }
-    #[cfg(feature = "local")]
-    pub async fn eth_accounts(
-        _: JRpcParams<'static>,
-        ethereum: Arc<Ethereum<S, Seq>>,
-        _: Extensions,
-    ) -> RpcResult<Vec<Address>> {
-        Ok(ethereum.eth_signer.addresses())
-    }
-
-    #[cfg(feature = "local")]
-    pub async fn eth_send_transaction(
-        parameters: JRpcParams<'static>,
-        ethereum: Arc<Ethereum<S, Seq>>,
-        extensions: Extensions,
-    ) -> RpcResult<B256> {
-        let mut transaction_request: TransactionRequest = parameters.one()?;
-        let ip_addr = get_peer_ip_addr(extensions)?;
-
-        let evm = Evm::<S>::default();
-
-        // get from, return error if none
-        let from = transaction_request
-            .from
-            .ok_or_else(|| rpc_invalid_params("No from address"))?;
-
-        // return error if not in signers
-        if !ethereum.eth_signer.addresses().contains(&from) {
-            return Err(rpc_invalid_params("From address not in signers"));
-        }
-
-        let snapshot_state = ethereum.api_state_accessor();
-        {
-            let mut state = snapshot_state.clone_without_local_writes();
-
-            // set nonce if none
-            transaction_request.nonce.get_or_insert_with(|| {
-                evm.get_transaction_count(from, None, &mut state)
-                    .unwrap_or_default()
-                    .to::<u64>()
-            });
-
-            let chain_id = evm
-                .chain_id(&mut state)
-                .expect("Failed to get chain id")
-                .map(|id| id.to())
-                .unwrap_or(*sov_modules_api::CHAIN_ID);
-            transaction_request.chain_id = Some(chain_id);
-        }
-
-        if transaction_request.gas.is_none() {
-            let estimated_gas = Self::estimate_gas_request(
-                transaction_request.clone(),
-                Some(BlockId::pending()),
-                None,
-                None,
-                &snapshot_state,
-                &ethereum,
-            )?;
-            transaction_request.gas = Some(estimated_gas.to::<u64>());
-        }
-
-        // For contract deployments, convert `to: None` to `to: Some(TxKind::Create)`
-        // The JSON-RPC spec uses `null` or omitted `to` field for contract deployments,
-        // but alloy's `build_typed_tx()` requires `Some(TxKind::Create)`
-        if transaction_request.to.is_none() {
-            transaction_request.to = Some(TxKind::Create);
-        }
-
-        let transaction = transaction_request
-            .build_typed_tx()
-            .map_err(|_| EthApiError::TransactionConversionError)?;
-
-        let signed_tx = ethereum
-            .eth_signer
-            .sign_transaction(transaction, &from)
-            .map_err(rpc_internal_error)?;
-
-        // Inline the submit path instead of going through `process_raw_transaction`,
-        // which would redundantly RLP-decode and re-recover the signer we just signed with.
-        let tx_hash = *signed_tx.hash();
-        let raw_tx = RlpEvmTransaction {
-            rlp: signed_tx.encoded_2718(),
-        };
-        let message = borsh::to_vec(&raw_tx).expect("Failed to serialize raw tx");
-        let tx = Seq::Rt::encode_with_ethereum_auth(RawTx::new(message));
-
-        Self::authenticate_and_preflight_send(&tx, &signed_tx, &snapshot_state, &ethereum)?;
-
-        let seq = ethereum.sequencer.clone();
-        seq.accept_tx(tx, ip_addr)
-            .await
-            .map_err(map_accept_tx_error)?;
-
-        Ok(tx_hash)
     }
 }
 

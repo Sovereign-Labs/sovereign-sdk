@@ -55,8 +55,6 @@
 11. `web3_clientVersion`
 12. `web3_sha3`
 13. `net_listening`
-14. `eth_accounts` (local-only)
-15. `eth_sendTransaction` (local-only)
 
 ### P2 - Debugging and Sovereign-specific RPC
 - `debug_traceBlockByNumber`
