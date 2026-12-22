@@ -308,8 +308,8 @@ jsonrpsee-types = { version = "0.26.0", default-features = false }
 jsonrpsee-core = { version = "0.26.0", default-features = false }
 schemars = { version = "1.2", features = ["derive"] }
 tempfile = "3.20.0"
-testcontainers = "0.27.0"
-testcontainers-modules = "0.15.0"
+testcontainers = "0.29.2"
+testcontainers-modules = "0.16.0"
 test-strategy = "0.4.0"
 tokio = { version = "1.42.2", default-features = false }
 tokio-stream = { version = "0.1", features = ["sync"] }

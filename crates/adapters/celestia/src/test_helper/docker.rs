@@ -15,7 +15,7 @@ use sov_rollup_interface::da::BlockHeaderTrait;
 use sov_rollup_interface::node::da::DaService;
 use sov_shutdown::SecondaryShutdownController;
 use sov_test_utils::docker::prepull_image_best_effort;
-use testcontainers::core::{ExecCommand, Host, Mount, WaitFor};
+use testcontainers::core::{ExecCommand, Host, ImageSelection, Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, Image, ImageExt};
 use tokio::time::sleep;
@@ -38,8 +38,8 @@ impl Image for CelestiaValidator {
         VALIDATOR_IMAGE
     }
 
-    fn tag(&self) -> &str {
-        VALIDATOR_TAG
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::from_tag(VALIDATOR_TAG)
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -64,8 +64,8 @@ impl Image for CelestiaBridge {
         BRIDGE_IMAGE
     }
 
-    fn tag(&self) -> &str {
-        BRIDGE_TAG
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::from_tag(BRIDGE_TAG)
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

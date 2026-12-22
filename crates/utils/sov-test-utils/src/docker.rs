@@ -1,9 +1,10 @@
 //! Docker related test-utils
 use std::time::Duration;
 
+use testcontainers::bollard::query_parameters::InspectImageOptions;
 use testcontainers::core::client::docker_client_instance;
 use testcontainers::runners::AsyncRunner;
-use testcontainers::ContainerAsync;
+use testcontainers::{ContainerAsync, ContainerRequest};
 use tokio::io::AsyncBufReadExt;
 
 /// Retry delays for image pull failures. Base (non-transient) errors use only
@@ -60,17 +61,12 @@ where
 /// - **Cache miss + retries exhausted**: logs an error and returns. Same
 ///   contract as above — caller's `start()` is the real failure surface.
 ///
-/// Cache check uses bollard's `inspect_image(name:tag)`, which resolves a
-/// local image by tag. For the pinned versioned tags this repo uses
-/// (`v1.3.6`, `integration-lander-1`, etc.), this is effectively certain.
-/// For floating tags it could be stale, but no caller in this repo uses one.
+/// The cache check uses the full image reference, including any pinned digest.
 pub async fn prepull_image_best_effort<I>(image: I)
 where
     I: testcontainers::Image + Clone,
 {
-    let image_name = image.name().to_owned();
-    let image_tag = image.tag().to_owned();
-    let image_ref = format!("{image_name}:{image_tag}");
+    let image_ref = ContainerRequest::from(image.clone()).descriptor();
 
     if is_image_cached_locally(&image_ref).await {
         tracing::info!(
@@ -142,7 +138,10 @@ async fn is_image_cached_locally(image_ref: &str) -> bool {
     let Ok(docker) = docker_client_instance().await else {
         return false;
     };
-    docker.inspect_image(image_ref).await.is_ok()
+    docker
+        .inspect_image(image_ref, None::<InspectImageOptions>)
+        .await
+        .is_ok()
 }
 
 fn is_registry_auth_error(lowered_message: &str) -> bool {

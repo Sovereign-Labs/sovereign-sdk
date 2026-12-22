@@ -2,18 +2,15 @@ use crate::docker::prepull_image_best_effort;
 use serde_json::json;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
-use testcontainers::core::wait::HttpWaitStrategy;
-use testcontainers::core::{ContainerPort, Host, IntoContainerPort, WaitFor};
+use testcontainers::core::{Host, IntoContainerPort};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, Image, ImageExt};
+use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers_modules::toxiproxy::{Toxiproxy, CONTROL_PORT};
 
-const TOXIPROXY_IMAGE: &str = "ghcr.io/shopify/toxiproxy";
-const TOXIPROXY_TAG: &str = "2.12.0";
 // These are container-internal toxiproxy ports.
 // Testcontainers maps each exposed container port to an ephemeral free host
 // port (see `get_host_port_ipv4` below), so hardcoding these values does not
 // create host-port conflicts across parallel tests or local services.
-const TOXIPROXY_API_PORT: u16 = 8474;
 const TOXIPROXY_POSTGRES_PORT: u16 = 8666;
 const TOXIPROXY_DA_PORT: u16 = 8667;
 const TOXIPROXY_POSTGRES_PROXY_NAME: &str = "proxied_postgres";
@@ -29,42 +26,26 @@ const TOXIPROXY_READY_TIMEOUT: Duration = Duration::from_secs(5);
 // proxies to drive and observe failover. The length of this pool is the max fleet size.
 const TOXIPROXY_CELESTIA_RPC_PORTS: [u16; 3] = [8668, 8669, 8670];
 
-#[derive(Clone)]
-struct SovToxiProxiImage;
-
-impl Image for SovToxiProxiImage {
-    fn name(&self) -> &str {
-        TOXIPROXY_IMAGE
+async fn start_toxiproxy() -> ContainerAsync<Toxiproxy> {
+    let mut image = Toxiproxy::default()
+        .with_proxy_port(TOXIPROXY_POSTGRES_PORT)
+        .with_proxy_port(TOXIPROXY_DA_PORT);
+    for port in TOXIPROXY_CELESTIA_RPC_PORTS {
+        image = image.with_proxy_port(port);
     }
 
-    fn tag(&self) -> &str {
-        TOXIPROXY_TAG
-    }
-
-    fn ready_conditions(&self) -> Vec<WaitFor> {
-        vec![WaitFor::http(
-            HttpWaitStrategy::new("/version")
-                .with_port(TOXIPROXY_API_PORT.tcp())
-                .with_expected_status_code(200u16),
-        )]
-    }
-
-    fn expose_ports(&self) -> &[ContainerPort] {
-        const EXPOSED_PORTS: [ContainerPort; 6] = [
-            ContainerPort::Tcp(TOXIPROXY_API_PORT),
-            ContainerPort::Tcp(TOXIPROXY_POSTGRES_PORT),
-            ContainerPort::Tcp(TOXIPROXY_DA_PORT),
-            ContainerPort::Tcp(TOXIPROXY_CELESTIA_RPC_PORTS[0]),
-            ContainerPort::Tcp(TOXIPROXY_CELESTIA_RPC_PORTS[1]),
-            ContainerPort::Tcp(TOXIPROXY_CELESTIA_RPC_PORTS[2]),
-        ];
-        &EXPOSED_PORTS
-    }
+    prepull_image_best_effort(image.clone()).await;
+    image
+        .with_host("host.docker.internal", Host::HostGateway)
+        .with_startup_timeout(TOXIPROXY_READY_TIMEOUT)
+        .start()
+        .await
+        .expect("Failed to start toxiproxy container")
 }
 
 /// Running toxiproxy setup with computed proxied endpoints for Postgres and DA.
 pub struct ToxiProxySetup {
-    container: ContainerAsync<SovToxiProxiImage>,
+    container: ContainerAsync<Toxiproxy>,
     client: reqwest::Client,
     api_base_url: String,
     proxied_da_addr: Option<SocketAddr>,
@@ -88,14 +69,7 @@ impl ToxiProxySetup {
     /// Starts toxiproxy with a Postgres proxy, plus a DA proxy when
     /// `da_upstream_port` is `Some`.
     async fn start(postgres_connection_string: &str, da_upstream_port: Option<u16>) -> Self {
-        prepull_image_best_effort(SovToxiProxiImage).await;
-
-        let toxiproxy = SovToxiProxiImage
-            .with_host("host.docker.internal", Host::HostGateway)
-            .with_startup_timeout(TOXIPROXY_READY_TIMEOUT)
-            .start()
-            .await
-            .expect("Failed to start toxiproxy container");
+        let toxiproxy = start_toxiproxy().await;
 
         let toxiproxy_host = toxiproxy
             .get_host()
@@ -107,7 +81,7 @@ impl ToxiProxySetup {
         // instance. Callers must use these values instead of the fixed
         // container-internal constants above.
         let toxiproxy_api_port = toxiproxy
-            .get_host_port_ipv4(TOXIPROXY_API_PORT.tcp())
+            .get_host_port_ipv4(CONTROL_PORT)
             .await
             .expect("Failed to map toxiproxy API port");
 
@@ -371,7 +345,7 @@ impl ToxiProxySetup {
 /// test breaks individual proxies (disable / reset / timeout) and tags them with latency to
 /// drive and observe failover.
 pub struct CelestiaRpcProxyFleet {
-    container: ContainerAsync<SovToxiProxiImage>,
+    container: ContainerAsync<Toxiproxy>,
     client: reqwest::Client,
     api_base_url: String,
     host: String,
@@ -391,14 +365,7 @@ impl CelestiaRpcProxyFleet {
             TOXIPROXY_CELESTIA_RPC_PORTS.len()
         );
 
-        prepull_image_best_effort(SovToxiProxiImage).await;
-
-        let toxiproxy = SovToxiProxiImage
-            .with_host("host.docker.internal", Host::HostGateway)
-            .with_startup_timeout(TOXIPROXY_READY_TIMEOUT)
-            .start()
-            .await
-            .expect("Failed to start toxiproxy container");
+        let toxiproxy = start_toxiproxy().await;
 
         let host = toxiproxy
             .get_host()
@@ -407,7 +374,7 @@ impl CelestiaRpcProxyFleet {
             .to_string();
 
         let api_port = toxiproxy
-            .get_host_port_ipv4(TOXIPROXY_API_PORT.tcp())
+            .get_host_port_ipv4(CONTROL_PORT)
             .await
             .expect("Failed to map toxiproxy API port");
 
