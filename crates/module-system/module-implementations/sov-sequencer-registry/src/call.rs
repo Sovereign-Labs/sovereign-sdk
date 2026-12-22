@@ -282,6 +282,11 @@ impl<S: Spec> SequencerRegistry<S> {
         self.known_sequencers.delete(da_address, state)?;
         if rotation_enabled {
             self.untrack_registration(da_address, state)?;
+            // A pointer left at a withdrawn address could be claimed by anyone: register the
+            // address, then rotate it to a DA address they control.
+            if self.preferred_sequencer.get(state)?.as_ref() == Some(da_address) {
+                self.preferred_sequencer.delete(state)?;
+            }
         }
         self.bank
             .transfer_from(

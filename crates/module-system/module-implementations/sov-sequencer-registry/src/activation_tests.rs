@@ -485,3 +485,43 @@ fn rotation_state_is_untouched_below_activation() {
         }
     });
 }
+
+/// A pointer left at the withdrawn address could be claimed by anyone: register the address,
+/// then rotate it to a DA address they control.
+#[test]
+fn withdrawing_the_preferred_sequencer_clears_the_preferred_pointer() {
+    let (preferred, user, mut runner) = setup(0);
+    let carrier = MockAddress::new([21; 32]);
+    register(&mut runner, &user, carrier);
+
+    // A sequencer cannot unregister in its own batch, so the preferred one exits through another's.
+    let mut nonces = runner.nonces().clone();
+    let mut exit = |runner: &mut TestRunner<RT, S>, message: Message| {
+        let (blobs, _) = TestRunner::<RT, S>::batches_to_blobs(
+            vec![(
+                BatchType(vec![preferred
+                    .user_info
+                    .create_plain_message::<RT, RuntimeRegistry<S>>(message)]),
+                carrier,
+            )],
+            &mut nonces,
+        );
+        let (receipt, _) = runner.execute(blobs);
+        let effect = &receipt.batch_receipts[0].tx_receipts[0].receipt;
+        assert!(effect.is_successful(), "{effect:?}");
+    };
+    let da_address = preferred.da_address;
+    exit(&mut runner, Message::InitiateWithdrawal { da_address });
+    runner.advance_slots(config_value!("DEFERRED_SLOTS_COUNT") + 1);
+    exit(&mut runner, Message::Withdraw { da_address });
+
+    runner.query_visible_state(|state| {
+        assert_eq!(
+            SequencerRegistry::<S>::default()
+                .preferred_sequencer
+                .get(state)
+                .unwrap(),
+            None
+        );
+    });
+}
