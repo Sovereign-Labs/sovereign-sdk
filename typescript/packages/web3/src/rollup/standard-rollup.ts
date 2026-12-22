@@ -204,8 +204,12 @@ export class StandardRollup<RuntimeCall> extends Rollup<
     runtimeMessage: StandardRollupSpec<RuntimeCall>["RuntimeCall"],
     { signer, ...params }: SimulateParams,
   ): Promise<SovereignClient.Rollup.RollupSimulateResponse> {
-    const publicKey = await signer.publicKey();
-    const sender = bytesToHex(publicKey);
+    // The endpoint identifies the sender by credential id. For Ed25519 that is the public key
+    // itself; signers whose keys are hashed into a credential id (e.g. ML-DSA) provide it.
+    const credentialId = signer.credentialId
+      ? await signer.credentialId()
+      : await signer.publicKey();
+    const sender = bytesToHex(credentialId);
     const call = runtimeMessage as { [key: string]: unknown };
 
     // Cast bridges the `address_override` extension; see SimulateParams JSDoc.
