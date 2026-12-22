@@ -309,6 +309,47 @@ async fn finality_releases_provable_inputs_while_waiting_for_a_block() -> anyhow
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn block_fetch_outlives_finalized_headers_poller() -> anyhow::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let da = MockDaService::new(SEQUENCER_ADDRESS).with_wait_attempts(1000);
+    let (mut manager, _, shutdown) = setup_state_manager(tempdir.path(), da.clone()).await?;
+    let (sender, _receiver) = crate::processes::new_stf_info_channel(
+        sov_db::ProofManagerDb::open(tempdir.path())?,
+        NonZero::new(4).unwrap(),
+        NonZero::new(4).unwrap(),
+        None,
+    )
+    .await?;
+    manager.stf_info_sender = Some(sender);
+    manager
+        .da_sync_state
+        .sync_status_sender
+        .send_replace(SyncStatus::Synced {
+            synced_da_height: 0,
+        });
+    let mut headers = manager
+        .finalized_headers_provider
+        .subscribe_finalized_headers();
+
+    let fetch = manager.fetch_block_with_finality(&da, 1);
+    tokio::pin!(fetch);
+    assert!(futures::poll!(&mut fetch).is_pending());
+
+    // Secondary shutdown stops the poller, which closes the finalized headers channel.
+    shutdown.shutdown();
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::time::timeout(timeout, async { while headers.changed().await.is_ok() {} }).await?;
+    assert!(
+        futures::poll!(&mut fetch).is_pending(),
+        "A stopped finalized headers poller must not complete the block fetch"
+    );
+
+    da.send_transaction(&[1]).await.await??;
+    assert_eq!(fetch.await?.header.height(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_non_instant_finality_notifies_only_finalized_slots() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let finality = 2;

@@ -215,12 +215,21 @@ where
             .finalized_headers_provider
             .subscribe_finalized_headers();
         loop {
-            let mut hash = tokio::select! {
+            let finalized_hash = tokio::select! {
                 biased;
                 block = &mut fetch => return block,
                 // Check the current value too, in case the poller advanced during execution.
                 header = headers.wait_for(|h| self.state_on_block.get(&h.hash())
-                    .is_some_and(|state| !state.stf_info_written)) => header?.hash(),
+                    .is_some_and(|state| !state.stf_info_written)) => header.map(|h| h.hash()),
+            };
+            // The finalized headers poller stops on shutdown. That must not fail the block
+            // fetch: a poller that died for another reason is reported when the next slot
+            // reads the finalized header.
+            let Ok(mut hash) = finalized_hash else {
+                tracing::debug!(
+                    "Finalized headers poller has stopped, waiting only for the DA block"
+                );
+                return fetch.await;
             };
 
             // Follow only the finalized fork. Leave the transitions in place so the next
