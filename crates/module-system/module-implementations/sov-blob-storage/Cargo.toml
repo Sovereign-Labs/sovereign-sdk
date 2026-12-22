@@ -38,7 +38,7 @@ strum = { workspace = true }
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-bank = { workspace = true }
 sov-test-utils = { workspace = true }
-sov-kernels = { workspace = true, features = ["native", "test-utils"] }
+sov-kernels = { path = "../../sov-kernels", default-features = false, features = ["native", "test-utils"] }
 sov-value-setter = { workspace = true }
 sov-rollup-interface = { workspace = true }
 sov-modules-stf-blueprint = { workspace = true }

@@ -29,7 +29,7 @@ sov-modules-api = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-sov-paymaster = { path = ".", version = "*", features = ["native"] }
+sov-paymaster = { path = ".", features = ["native"] }
 sov-test-utils = { workspace = true }
 sov-state = { workspace = true, features = ["native"] }
 sov-kernels = { workspace = true, features = ["native"] }

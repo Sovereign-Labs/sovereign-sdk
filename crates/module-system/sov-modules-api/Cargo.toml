@@ -69,8 +69,8 @@ sov-state = { workspace = true, features = ["native", "test-utils"] }
 bincode = { workspace = true }
 sov-mock-da = { workspace = true, features = ["native"] }
 sov-mock-zkvm = { workspace = true, features = ["native"] }
-sov-bank = { workspace = true, features = ["native"] }
-sov-sequencer-registry = { workspace = true, features = ["native"] }
+sov-bank = { path = "../module-implementations/sov-bank", default-features = false, features = ["native"] }
+sov-sequencer-registry = { path = "../module-implementations/sov-sequencer-registry", default-features = false, features = ["native"] }
 sov-modules-api = { path = ".", features = ["native", "test-utils"] }
 sov-test-utils = { workspace = true, features = ["arbitrary"] }
 reqwest = { workspace = true }

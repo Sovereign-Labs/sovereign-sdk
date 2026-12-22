@@ -32,7 +32,7 @@ sov-modules-api = { workspace = true, features = ["test-utils"] }
 sov-test-utils = { workspace = true }
 sov-evm-test-utils = { workspace = true }
 sov-value-setter = { workspace = true }
-sov-evm = { workspace = true, features = ["native"] }
+sov-evm = { path = "../sov-evm", default-features = false, features = ["native"] }
 sov-address = { workspace = true, features = ["native", "evm"] }
 sov-rollup-interface = { workspace = true }
 sov-kernels = { workspace = true }

@@ -64,7 +64,7 @@ proptest-derive = { workspace = true }
 reltester = { workspace = true }
 rockbound = { workspace = true }
 sov-chain-state = { workspace = true }
-sov-stf-runner = { workspace = true }
+sov-stf-runner = { path = "../sov-stf-runner", default-features = false }
 sov-value-setter = { workspace = true, features = ["native"] }
 sov-kernels = { workspace = true, features = ["native"] }
 sov-node-client = { workspace = true }
