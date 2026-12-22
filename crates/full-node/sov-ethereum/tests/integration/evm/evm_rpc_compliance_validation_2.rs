@@ -537,6 +537,70 @@ async fn rpc2_002_estimate_send_affordability_consistency() -> anyhow::Result<()
     Ok(())
 }
 
+/// RPC2-002f: The sender can fund a transfer but cannot reserve the default gas limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc2_002f_omitted_gas_respects_sender_balance() -> anyhow::Result<()> {
+    let rollup = setup_test_rollup(0, EVM_EXTENSION).await;
+    rollup.wait_for_rollup_height_advance_by(1).await;
+    let client = create_simple_storage_client(rollup.http_addr, SENDER_PRIV_KEY).await;
+    let signer: PrivateKeySigner = AFFORDABILITY_SIGNER_PRIV_KEY.parse()?;
+    let sender = signer.address();
+    let (before_funding, _) = crate::common::finalized_block_number_and_hash(&client).await;
+    let balance = U256::from(40_001_000u64);
+    let funding = client.send_eth(sender, balance).await;
+    assert!(client.wait_for_receipt(funding).await.status());
+    assert_eq!(client.eth_get_balance(sender).await, balance);
+
+    let base_fee = client.eth_gas_price().await;
+    assert!(balance < U256::from(ETH_TX_GAS_CAP) * U256::from(base_fee));
+    let mut request = TransactionRequest {
+        from: Some(sender),
+        to: Some(TxKind::Call(Address::repeat_byte(0x22))),
+        value: Some(U256::ZERO),
+        max_fee_per_gas: Some(base_fee * 2),
+        max_priority_fee_per_gas: Some(0),
+        gas: Some(1_000_000),
+        ..Default::default()
+    };
+    let explicit = client.eth_estimate_gas(request.clone()).await;
+    request.gas = None;
+    let estimate: U64 = client
+        .ws
+        .request("eth_estimateGas", rpc_params![&request, "pending"])
+        .await?;
+    assert_eq!(estimate.to::<u64>(), explicit);
+
+    let without_fees = TransactionRequest {
+        max_fee_per_gas: None,
+        max_priority_fee_per_gas: None,
+        ..request.clone()
+    };
+    assert_eq!(client.eth_estimate_gas(without_fees).await, explicit);
+
+    let historical = rpc_call(
+        &Client::new(),
+        rollup.http_addr,
+        "eth_estimateGas",
+        json!([&request, hex_u64(before_funding)]),
+    )
+    .await?;
+    assert_eq!(
+        rpc_error_code_from_response(&historical, "eth_estimateGas"),
+        -32003
+    );
+
+    // The transfer must still fit after reserving gas. A high declared fee
+    // does not change the rollup's reservation cost.
+    request.value = Some(U256::from(20_000_000u64));
+    request.max_fee_per_gas = Some(HIGH_MAX_FEE_PER_GAS);
+    let results = call_all_endpoints(&client, &request, &signer).await;
+    let gas = results.estimate_gas?.to::<u64>();
+    let receipt = client.wait_for_receipt(results.send_raw_tx?).await;
+    assert!(receipt.status());
+    assert!(receipt.gas_used <= gas);
+    Ok(())
+}
+
 /// RPC2-002b: Stale nonce must win over affordability preflights on estimate and send paths.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc2_002b_stale_nonce_precedes_affordability_rejection() -> anyhow::Result<()> {

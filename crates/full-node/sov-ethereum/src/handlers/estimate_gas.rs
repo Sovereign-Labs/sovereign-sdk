@@ -35,6 +35,18 @@ pub(crate) enum AffordabilityPreflight {
     Skip,
 }
 
+/// Returns a smaller limit only when the sender can cover the value but not
+/// the full reservation. Authentication prices both gas dimensions linearly.
+fn sender_gas_cap(balance: U256, value: U256, gas_limit: u64, max_fee: u128) -> Option<u64> {
+    let available = balance.checked_sub(value)?;
+    if available >= U256::from(max_fee) {
+        return None;
+    }
+    let cost_per_gas = max_fee.checked_div(u128::from(gas_limit))?;
+    let allowance = available.checked_div(U256::from(cost_per_gas))?;
+    u64::try_from(allowance).ok()
+}
+
 fn map_processing_error(error: TxProcessingError) -> ErrorObjectOwned {
     // The STF only retains the display text of ReserveGasError::InsufficientBalanceToReserveGas.
     match error {
@@ -79,7 +91,7 @@ where
     }
 
     pub(crate) fn estimate_gas_request(
-        request: TransactionRequest,
+        mut request: TransactionRequest,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
@@ -105,8 +117,8 @@ where
 
         Self::validate_request_stale_nonce_preflight(&request, block_id, snapshot_state)?;
 
-        let has_explicit_gas = request.gas.is_some();
-        if has_explicit_gas && !has_overrides {
+        let requested_gas = request.gas;
+        if requested_gas.is_some() && !has_overrides {
             Self::run_request_affordability_preflight(
                 &request,
                 block_id,
@@ -119,20 +131,7 @@ where
         // Override requests still need the fallback estimator because it applies RPC
         // state/block overrides that the runtime-parity path does not support.
         let estimated_gas = if Self::should_use_runtime_parity_estimate(&request, has_overrides) {
-            // Pre-check: run a lightweight EVM call to catch reverts with raw
-            // output bytes. The runtime parity STF pipeline loses revert data
-            // during receipt construction.
-            {
-                let mut revert_check_state = snapshot_state.clone_without_local_writes();
-                evm.check_for_evm_revert(&request, block_id, &mut revert_check_state)?;
-            }
-
-            Self::estimate_gas_via_runtime_parity(
-                request.clone(),
-                block_id,
-                snapshot_state,
-                ethereum,
-            )?
+            Self::estimate_gas_via_runtime_parity(&mut request, block_id, snapshot_state, ethereum)?
         } else {
             let mut state = snapshot_state.clone_without_local_writes();
             evm.eth_estimate_gas_helper(
@@ -148,7 +147,7 @@ where
         // exceeds it — the operation cannot complete within that budget.
         // This mirrors standard Ethereum behaviour (geth returns
         // "gas required exceeds allowance" in the same situation).
-        if let Some(explicit_gas) = request.gas {
+        if let Some(explicit_gas) = requested_gas {
             if estimated_gas.to::<u64>() > explicit_gas {
                 return Err(ErrorObjectOwned::from(EthApiError::InvalidTransaction(
                     RpcInvalidTransactionError::GasRequiredExceedsAllowance {
@@ -158,11 +157,10 @@ where
             }
         }
 
-        if !has_explicit_gas && !has_overrides {
-            let mut request_with_estimated_gas = request;
-            request_with_estimated_gas.gas = Some(estimated_gas.to::<u64>());
+        if requested_gas.is_none() && !has_overrides {
+            request.gas = Some(estimated_gas.to::<u64>());
             Self::run_request_affordability_preflight(
-                &request_with_estimated_gas,
+                &request,
                 block_id,
                 snapshot_state,
                 ethereum,
@@ -173,20 +171,40 @@ where
     }
 
     fn estimate_gas_via_runtime_parity(
-        request: TransactionRequest,
+        request: &mut TransactionRequest,
         block_id: Option<BlockId>,
         snapshot_state: &ApiStateAccessor<S>,
         ethereum: &Arc<Ethereum<S, Seq>>,
     ) -> Result<U64, ErrorObjectOwned> {
         let evm = RuntimeEvm::<S, Seq>::default();
-        let prepared = evm
-            .prepare_runtime_parity_estimate::<Seq::Rt>(
+        let prepare = |request| {
+            evm.prepare_runtime_parity_estimate::<Seq::Rt>(
                 request,
                 block_id,
                 snapshot_state,
                 ethereum.sequencer_type,
             )
-            .map_err(rpc_internal_error)?;
+        };
+        let mut prepared = prepare(request.clone());
+        if let (None, Ok(full)) = (request.gas, &prepared) {
+            if let Some(cap) = Self::omitted_gas_cap(
+                &full.authenticated_tx.authenticated_tx,
+                &full.auth_data,
+                request.value.unwrap_or_default(),
+                block_id,
+                snapshot_state,
+                ethereum,
+            )? {
+                request.gas = Some(cap);
+                prepared = prepare(request.clone());
+            }
+        }
+
+        // Check the same gas budget before surfacing preparation errors. The
+        // STF receipt loses raw revert data, which callers need for decoding.
+        let mut revert_check_state = snapshot_state.clone_without_local_writes();
+        evm.check_for_evm_revert(request, block_id, &mut revert_check_state)?;
+        let prepared = prepared.map_err(rpc_internal_error)?;
         let metrics = AuthAndProcessMetrics::new(
             prepared.authenticated_tx.raw_tx_hash.0,
             AuthAndProcessTimings::new_with_defaults(ExecutionContext::Sequencer.str()),
@@ -232,6 +250,43 @@ where
             // process_tx failures are transaction-level rejections (e.g. insufficient
             // balance for gas reservation), not internal server errors.
             Err((error, _)) => Err(map_processing_error(error)),
+        }
+    }
+
+    fn omitted_gas_cap(
+        tx: &AuthenticatedTransactionData<S>,
+        auth_data: &AuthorizationData<S>,
+        value: U256,
+        block_id: Option<BlockId>,
+        snapshot_state: &ApiStateAccessor<S>,
+        ethereum: &Arc<Ethereum<S, Seq>>,
+    ) -> RpcResult<Option<u64>> {
+        let evm = RuntimeEvm::<S, Seq>::default();
+        let mut state = evm.preflight_state_for_block_id(
+            block_id,
+            &mut snapshot_state.clone_without_local_writes(),
+        )?;
+        let sender = auth_data.default_address;
+        let balance = Self::read_balance(&sender, &mut state)?;
+        let Some(limit) = tx.0.gas_limit else {
+            return Ok(None);
+        };
+        let Some(cap) = sender_gas_cap(balance, value, limit.as_ref()[0], tx.0.max_fee.0) else {
+            return Ok(None);
+        };
+
+        // A paymaster may cover the original limit even for an empty sender.
+        // Preflight skips inactive fee checks, where the authenticated limit
+        // includes a multiplier and cannot be used as an EVM gas limit.
+        match Self::request_affordability_preflight(
+            tx, auth_data, sender, value, &mut state, ethereum,
+        )? {
+            AffordabilityPreflight::Affordable | AffordabilityPreflight::Skip => Ok(None),
+            // Preserve the insufficient-funds error below intrinsic gas.
+            AffordabilityPreflight::Rejected(_) if cap < 21_000 => {
+                Err(crate::rpc_insufficient_funds())
+            }
+            AffordabilityPreflight::Rejected(_) => Ok(Some(cap)),
         }
     }
 
@@ -375,15 +430,15 @@ where
                 .gas_enforcer()
                 .try_reserve_gas(authenticated_tx, gas_price, &mut context, state)
         {
-            tracing::warn!(
-                error = %err,
-                sender = %sender_rollup_addr,
-                "affordability preflight rejected while reserving gas"
-            );
             if !matches!(
                 err.downcast_ref::<ReserveGasError>(),
                 Some(ReserveGasError::InsufficientBalanceToReserveGas)
             ) {
+                tracing::warn!(
+                    error = %err,
+                    sender = %sender_rollup_addr,
+                    "affordability preflight rejected while reserving gas"
+                );
                 return Err(rpc_tx_rejected(err));
             }
             let total_cost = gas_cost
@@ -423,7 +478,37 @@ where
 
 #[cfg(test)]
 mod tests {
+    use sov_modules_api::{Amount, Gas, GasUnit};
+
     use super::*;
+
+    #[test]
+    fn sender_cap_reserves_value_and_prices_both_gas_dimensions() {
+        let limit = 100_000;
+        let fee = GasUnit::<2>::from([limit, limit])
+            .checked_value([Amount::new(9), Amount::new(11)].into())
+            .unwrap();
+        let value = U256::from(100);
+        let cap = |balance: u64| sender_gas_cap(U256::from(balance), value, limit, fee.0);
+        assert_eq!(cap(2_000_100), None);
+        assert_eq!(cap(2_000_099), Some(99_999));
+        assert_eq!(cap(420_100), Some(21_000));
+        assert_eq!(cap(420_099), Some(20_999));
+        assert_eq!(cap(100), Some(0));
+    }
+
+    #[test]
+    fn sender_cap_handles_zero_cost_and_extreme_values() {
+        assert_eq!(sender_gas_cap(U256::ZERO, U256::ZERO, 1, 0), None);
+        assert_eq!(sender_gas_cap(U256::ZERO, U256::ZERO, 0, 0), None);
+        // An unaffordable transfer is left to the EVM's existing value check.
+        assert_eq!(sender_gas_cap(U256::ZERO, U256::MAX, 1, 1), None);
+        let balance = U256::from(u128::MAX - 1);
+        assert_eq!(
+            sender_gas_cap(balance, U256::ZERO, u64::MAX, u128::MAX),
+            Some(u64::MAX - 1)
+        );
+    }
 
     #[test]
     fn other_gas_reservation_failures_keep_their_reason() {
