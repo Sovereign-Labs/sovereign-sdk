@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage};
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use testcontainers_modules::anvil::AnvilNode;
 
 pub const ANVIL_PORT: u16 = 8545;
@@ -40,7 +40,7 @@ impl AnvilRunner {
             let state_path = state_dir.join(ANVIL_STATE_FILE);
             let use_state = state_path.exists();
 
-            let mut node = AnvilNode::default().with_tag(TAG);
+            let mut node = AnvilNode::default();
             if use_state {
                 let load_path = format!("/state/{ANVIL_STATE_FILE}");
                 node = node
@@ -48,7 +48,7 @@ impl AnvilRunner {
                     .with_load_state_path(load_path);
             }
 
-            let container = node.start().await.unwrap_or_else(|err| {
+            let container = node.with_tag(TAG).start().await.unwrap_or_else(|err| {
                 panic!(
                     "failed to start anvil after pulling {ANVIL_IMAGE}:{TAG}: {err}. \
                      Hint: check local docker health and image availability."

@@ -41,7 +41,7 @@ use sov_modules_api::{
 use sov_test_utils::docker::prepull_image_best_effort;
 use sov_test_utils::{default_test_signed_transaction, TestSpec, TestUser};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::GenericImage;
+use testcontainers::{GenericImage, ImageExt};
 use testcontainers_modules::anvil::AnvilNode;
 use tokio_stream::StreamExt;
 

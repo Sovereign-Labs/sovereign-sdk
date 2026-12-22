@@ -27,8 +27,8 @@ tokio = { workspace = true, features = ["sync"] }
 serde = { workspace = true }
 schemars = { workspace = true }
 serde_json = { workspace = true }
-testcontainers = { workspace = true, features = ["http_wait"] }
-testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true, features = ["postgres", "toxiproxy"] }
 tracing = { workspace = true }
 num_cpus = { workspace = true }
 tokio-stream = { workspace = true }
