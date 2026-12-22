@@ -19,7 +19,9 @@ use sov_rollup_full_node_interface::StateChannel;
 use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::da::{BlockHeaderTrait, DaSpec};
 use sov_rollup_interface::node::da::{DaService, SlotData};
-use sov_rollup_interface::stf::{PartialProofReceipt, TxReceiptContents};
+use sov_rollup_interface::stf::{
+    PartialProofOutcome, PartialProofReceipt, PartialProofReceiptContents, TxReceiptContents,
+};
 use sov_rollup_interface::storage::HierarchicalStorageManager;
 use sov_rollup_interface::zk::aggregated_proof::SerializedAggregatedProof;
 use sov_rollup_interface::zk::StateTransitionWitness;
@@ -59,6 +61,8 @@ struct StateOnBlock<Da: DaSpec, StateRoot> {
     block_header: Da::BlockHeader,
     pre_state_root: StateRoot,
     post_state_root: StateRoot,
+    /// Final slot of the last aggregate proof accepted in this block, if any.
+    accepted_proof_final_slot: Option<SlotNumber>,
     /// Finality arrived between slots. The ledger still needs this transition.
     stf_info_written: bool,
 }
@@ -79,11 +83,13 @@ impl<Da: DaSpec, StateRoot: AsRef<[u8]>> std::fmt::Debug for StateOnBlock<Da, St
 impl<Da: DaSpec, StateRoot: Clone> StateOnBlock<Da, StateRoot> {
     fn from_transition_witness<W>(
         transition_witness: &StateTransitionWitness<StateRoot, W, Da>,
+        accepted_proof_final_slot: Option<SlotNumber>,
     ) -> Self {
         StateOnBlock {
             block_header: transition_witness.da_block_header.clone(),
             pre_state_root: transition_witness.initial_state_root.clone(),
             post_state_root: transition_witness.final_state_root.clone(),
+            accepted_proof_final_slot,
             stf_info_written: false,
         }
     }
@@ -419,8 +425,19 @@ where
         );
 
         // ---
+        // The last accepted proof in the block is the one the ledger stores.
+        let accepted_proof_final_slot =
+            proof_receipts
+                .iter()
+                .rev()
+                .find_map(|receipt| match &receipt.outcome {
+                    PartialProofOutcome::Valid(PartialProofReceiptContents::AggregateProof(
+                        data,
+                    )) => Some(data.final_slot_number),
+                    _ => None,
+                });
         let seen_state_on_block =
-            StateOnBlock::from_transition_witness::<Witness>(&transition_witness);
+            StateOnBlock::from_transition_witness(&transition_witness, accepted_proof_final_slot);
         tracing::trace!(block_header = %block_header.display(), "Adding transition to the list of the seen");
         self.pre_validate_transition_witness(&transition_witness, &seen_state_on_block);
 
@@ -542,6 +559,13 @@ where
         for finalized_transition in &finalized_transitions {
             self.storage_manager
                 .finalize(&finalized_transition.block_header)?;
+            // DA finality alone can precede this ledger commit.
+            if let (Some(sender), Some(slot)) = (
+                &mut self.stf_info_sender,
+                finalized_transition.accepted_proof_final_slot,
+            ) {
+                sender.ledger_proof_final_slot = Some(slot);
+            }
         }
         let commit_time = finalize_start.elapsed();
         tracing::trace!(

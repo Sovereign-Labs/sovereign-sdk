@@ -67,6 +67,10 @@ pub struct Sender<StateRoot, Witness, Da: DaSpec> {
     // Retention target. Unconsumed entries are kept even when a finality batch exceeds it.
     max_nb_of_infos_in_db: NonZero<u64>,
 
+    /// Last slot covered by the proof committed in the ledger. Genesis until the
+    /// first ZK proof is committed, or None for channels without a proof chain.
+    pub(crate) ledger_proof_final_slot: Option<SlotNumber>,
+
     /// The notification channel does not contain the actual STF info data,
     /// only the indexes in the Db where the data is stored.
     ///
@@ -163,6 +167,7 @@ pub struct Receiver<StateRoot, Witness, Da: DaSpec> {
 /// The channel's data is retained across Db restarts.
 /// - The sender will block if the channel reaches `max_channel_size` of STF infos.
 /// - Pruning targets `max_nb_of_infos_in_db` but always retains unconsumed entries.
+/// - ZK provers pass `Some(SlotNumber::GENESIS)` before their first accepted proof.
 ///
 /// The channel can only be created if `max_channel_size` is less than or equal
 /// to `max_nb_of_infos_in_db`.
@@ -197,6 +202,7 @@ pub async fn new_stf_info_channel<StateRoot, Witness, Da: DaSpec>(
 
     let sender = Sender {
         max_nb_of_infos_in_db,
+        ledger_proof_final_slot: latest_proof_final_slot,
         next_height_to_receive: next_height_to_receive_ref.clone(),
         next_height_to_send: next_height_to_receive,
         notifier,
@@ -277,7 +283,13 @@ where
                 "State Transition Info is not consumed fast enough, cannot prune older entries. Please check that consumer works."
             );
         }
-        Some(prune_up_to.min(next_height_to_receive))
+        // Publication advances the receiver before the ledger commits the proof.
+        // A restart still needs every input after the last committed proof.
+        let cutoff = prune_up_to.min(next_height_to_receive);
+        Some(match self.ledger_proof_final_slot {
+            Some(slot) => cutoff.min(slot.saturating_add(1)),
+            None => cutoff,
+        })
     }
 
     /// Keeps [`StateTransitionInfo`] of an executed block in memory until its block is finalized.
@@ -462,13 +474,10 @@ where
 
 /// A clonable handle over the [`Receiver`]'s `next_height_to_receive` cursor.
 ///
-/// The cursor doubles as the prune cutoff for materialized STF infos
-/// (see `prune_entries`), so it MUST only be advanced over slots that the
-/// consumer has finished with — either because their proof has been durably
-/// published, or because they have been intentionally abandoned (e.g. slots
-/// inside a resync window that the prover has decided to skip). Holding this
-/// handle in a non-receiver task lets the consumer do that advance without
-/// giving the task the rest of the [`Receiver`].
+/// The cursor bounds pruning of materialized STF infos. Only advance it over
+/// slots whose proofs have been published or that the prover intentionally
+/// skipped during resync. This handle lets a task advance the cursor without
+/// owning the [`Receiver`].
 #[derive(Clone)]
 pub struct CursorHandle {
     next_height_to_receive: Arc<AtomicU64>,
@@ -625,6 +634,54 @@ mod tests {
             assert_eq!(oldest_slot_number(&receiver), 2);
         }
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_replays_inputs_for_published_but_uncommitted_proof() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let accepted = Some(SlotNumber::new(8));
+        {
+            let (mut sender, mut receiver) = setup_with_resume(dir.path(), 1, 4, accepted).await?;
+            write_finalized(&mut sender, 9);
+            write_finalized(&mut sender, 10);
+            sender.notify(SlotNumber::new(9)).await?;
+            assert_eq!(receiver.read_next().await?.unwrap().slot_number().get(), 9);
+            // Publishing proof 9 advances the cursor before the ledger accepts it.
+            receiver.cursor_handle().inc_next_height_to_receive_by(1);
+
+            let mut hashes = Vec::new();
+            for height in 11..=15 {
+                let info = make_stf_info(height);
+                sender.stage_stf_info(&info);
+                hashes.push(info.da_block_header().hash().into());
+            }
+            sender.write_finalized_stf_infos(hashes)?;
+            // Stop before the ledger commits the finality batch.
+        }
+
+        // Give startup enough channel capacity to replay the entire backlog.
+        let (_, mut receiver) = setup_with_resume(dir.path(), 7, 7, accepted).await?;
+        assert_eq!(receiver.read_next().await?.unwrap().slot_number().get(), 9);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pruning_waits_for_the_first_committed_proof() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut sender, mut receiver) =
+            setup_with_resume(dir.path(), 1, 4, Some(SlotNumber::GENESIS)).await?;
+        for height in 1..=6 {
+            write_finalized(&mut sender, height);
+            sender.notify(SlotNumber::new(height)).await?;
+            receiver.read_next().await?.unwrap();
+            receiver.inc_next_height_to_receive();
+        }
+        assert_eq!(oldest_slot_number(&receiver), 1);
+
+        sender.ledger_proof_final_slot = Some(SlotNumber::ONE);
+        write_finalized(&mut sender, 7);
+        assert_eq!(oldest_slot_number(&receiver), 2);
         Ok(())
     }
 
