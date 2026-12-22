@@ -13,17 +13,16 @@ use crate::metrics::full::{
 };
 use crate::metrics::RollupNamespace;
 use crate::types::{
-    BlobWithSender, FilteredCelestiaBlock, NamespaceBoundaryProof, NamespaceRelevantData, TmHash,
+    BlobWithSender, FilteredCelestiaBlock, NamespaceRelevantData, TmHash, SUPPORTED_SHARE_VERSION,
 };
 use crate::verifier::address::CelestiaAddress;
-use crate::verifier::proofs::{self, BlobProof};
 use crate::verifier::{CelestiaSpec, CelestiaVerifier, RollupParams};
 use crate::CelestiaHeader;
 use anyhow::Context;
 use async_trait::async_trait;
 use backon::ExponentialBuilder;
 use celestia_types::blob::Blob as JsonBlob;
-use celestia_types::namespace_data::NamespaceData;
+use celestia_types::namespace_data::{NamespaceData, NamespaceReadProof};
 use celestia_types::nmt::Namespace;
 use celestia_types::ExtendedHeader;
 use futures::stream::BoxStream;
@@ -692,39 +691,68 @@ pub fn extract_relevant_blobs(block: &FilteredCelestiaBlock) -> RelevantBlobs<Bl
 pub fn get_extraction_proof(
     block: &FilteredCelestiaBlock,
     blobs: &RelevantBlobs<BlobWithSender>,
-) -> RelevantProofs<Vec<BlobProof>, Option<NamespaceBoundaryProof>> {
-    let batch = {
-        let inclusion_proof = proofs::new_inclusion_proof(
+) -> RelevantProofs<NamespaceReadProof, ()> {
+    let batch = DaProof {
+        inclusion_proof: new_read_proof(
             &block.header,
             &block.rollup_batch_data,
             &blobs.batch_blobs,
-        );
-
-        DaProof {
-            inclusion_proof,
-            completeness_proof: NamespaceBoundaryProof::from_namespace_data(
-                &block.rollup_batch_data,
-            ),
-        }
+        ),
+        completeness_proof: (),
     };
-
-    let proof = {
-        // Note: The second call to new_inclusion_proof merklizes and parse the executable transactions namespace again.
-        let inclusion_proof = proofs::new_inclusion_proof(
+    let proof = DaProof {
+        inclusion_proof: new_read_proof(
             &block.header,
             &block.rollup_proof_data,
             &blobs.proof_blobs,
-        );
-
-        DaProof {
-            inclusion_proof,
-            completeness_proof: NamespaceBoundaryProof::from_namespace_data(
-                &block.rollup_proof_data,
-            ),
-        }
+        ),
+        completeness_proof: (),
     };
 
     RelevantProofs { proof, batch }
+}
+
+/// Proves all the sequences of the namespace, revealing only the shares which hold
+/// the bytes read from each of the blobs.
+fn new_read_proof(
+    header: &CelestiaHeader,
+    rollup_data: &NamespaceRelevantData,
+    blobs: &[BlobWithSender],
+) -> NamespaceReadProof {
+    let mut blobs = blobs.iter().peekable();
+    let proof = NamespaceReadProof::new(
+        &rollup_data.data,
+        rollup_data.namespace,
+        &header.dah,
+        |sequence| {
+            match blobs.next_if(|blob| blob.range_in_namespace.start == sequence.range.start) {
+                // Share ranges are defined over DA bytes, hence the compressed accessor.
+                Some(blob) => blob.compressed_verified_data().len(),
+                // Skipped sequence: padding or a blob of non-supported share version.
+                None => {
+                    let is_supported = !sequence.is_padding()
+                        && sequence.shares[0]
+                            .info_byte()
+                            .is_some_and(|info_byte| info_byte.version() == SUPPORTED_SHARE_VERSION);
+                    // Invariant: extraction produces a blob for each supported sequence.
+                    assert!(
+                        !is_supported,
+                        "supported shares exist in namespace {:?}, but no blob was extracted at share index {}",
+                        rollup_data.namespace,
+                        sequence.range.start,
+                    );
+                    0
+                }
+            }
+        },
+    )
+    .expect("invalid proof self-check");
+    assert!(
+        blobs.next().is_none(),
+        "extracted blobs are not found in namespace {:?}",
+        rollup_data.namespace,
+    );
+    proof
 }
 
 #[doc(hidden)]

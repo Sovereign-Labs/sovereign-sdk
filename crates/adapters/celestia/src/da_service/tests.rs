@@ -6,15 +6,15 @@ use crate::da_service::{extract_relevant_blobs, get_extraction_proof};
 use crate::test_helper::files::*;
 use crate::test_helper::{ADDR_1, ROLLUP_PARAMS_DEV};
 use crate::types::{
-    BlobDataError, BlobWithSender, FilteredCelestiaBlock, IncompleteNamespaceError, NamespaceType,
-    NamespaceValidationError, ProofError, ValidationError,
+    BlobDataError, BlobWithSender, FilteredCelestiaBlock, NamespaceType, NamespaceValidationError,
+    ValidationError,
 };
 use crate::verifier::address::CelestiaAddress;
 use crate::verifier::{CelestiaVerifier, RollupParams};
-use crate::CelestiaService;
+use crate::{CelestiaHeader, CelestiaService};
 use anyhow::Context;
 use celestia_types::consts::appconsts;
-use celestia_types::namespace_data::NamespaceData;
+use celestia_types::namespace_data::{NamespaceData, NamespaceReadProof};
 use celestia_types::nmt::Namespace;
 use rand::{RngCore, SeedableRng};
 use sov_metrics::MonitoringConfig;
@@ -24,6 +24,46 @@ use sov_rollup_interface::node::da::DaService;
 use sov_shutdown::SecondaryShutdownController;
 use sov_test_utils::sov_toxi_proxi_image::CelestiaRpcProxyFleet;
 use tokio::task::JoinSet;
+
+/// Width of the original data square.
+fn row_length(header: &CelestiaHeader) -> usize {
+    usize::from(header.dah.square_width()) / 2
+}
+
+/// Number of the sequences of the batch namespace covered by the proof.
+fn proven_batch_sequences(block: &FilteredCelestiaBlock, proof: &NamespaceReadProof) -> usize {
+    proof
+        .verify(block.rollup_batch_data.namespace, &block.header.dah)
+        .unwrap()
+        .len()
+}
+
+/// Fields of [`NamespaceReadProof`] are private, so a malicious prover is emulated
+/// by changing the serialized proof.
+fn tamper_with_proof(proof: &mut NamespaceReadProof, tamper: impl FnOnce(&mut serde_json::Value)) {
+    let mut serialized = serde_json::to_value(&*proof).unwrap();
+    tamper(&mut serialized);
+    *proof = serde_json::from_value(serialized).unwrap();
+}
+
+/// Proofs of each sequence in the serialized [`NamespaceReadProof`].
+fn proof_sequences(serialized: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+    serialized["sequences"].as_array_mut().unwrap()
+}
+
+#[track_caller]
+fn assert_invalid_batch_namespace_proof(error: ValidationError) {
+    assert!(
+        matches!(
+            error,
+            ValidationError::NamespaceValidationError {
+                namespace: NamespaceType::Batch,
+                error: NamespaceValidationError::InvalidNamespaceProof(_),
+            }
+        ),
+        "Unexpected error: {error:?}"
+    );
+}
 
 async fn collect_all_blobs_between(
     da_service: &CelestiaService,
@@ -513,10 +553,7 @@ async fn test_multi_sender_multi_namespace_full_verification_roundtrip() -> anyh
         .map(|_| NamespaceRecords::default())
         .collect::<Vec<_>>();
 
-    let row_len = verification_services[0]
-        .get_head_block_header()
-        .await?
-        .row_length();
+    let row_len = row_length(&verification_services[0].get_head_block_header().await?);
     let batch_sizes_per_sender = (0..4)
         .map(|sender_idx| build_batch_sizes(row_len, sender_idx))
         .collect::<Vec<_>>();
@@ -1130,7 +1167,10 @@ fn verification_succeeds_with_fibre_v2_in_batch_namespace() {
     assert!(relevant_blobs.batch_blobs.is_empty());
     assert!(relevant_blobs.proof_blobs.is_empty());
     let relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
-    assert_eq!(relevant_proofs.batch.inclusion_proof.len(), 1);
+    assert_eq!(
+        proven_batch_sequences(&block, &relevant_proofs.batch.inclusion_proof),
+        1
+    );
     if let Err(error) =
         verifier.verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
     {
@@ -1184,7 +1224,10 @@ fn verification_succeeds_with_mixed_v1_v2_in_batch_namespace() {
         assert_eq!(blob.verified_data(), &expected_data[..read_len]);
 
         let relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
-        assert_eq!(relevant_proofs.batch.inclusion_proof.len(), 2);
+        assert_eq!(
+            proven_batch_sequences(&block, &relevant_proofs.batch.inclusion_proof),
+            2
+        );
         verifier
             .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
             .unwrap();
@@ -1193,30 +1236,17 @@ fn verification_succeeds_with_mixed_v1_v2_in_batch_namespace() {
 
 #[test]
 fn verification_rejects_fibre_v2_namespace_without_inclusion_proof() {
-    use nmt_rs::simple_merkle::error::RangeProofError;
-
     let (block, verifier) = mocha_fibre_fixture("test_data/block_mocha_fibre_v2_1194000");
     let relevant_blobs = extract_relevant_blobs(&block);
     let mut relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
-    relevant_proofs.batch.inclusion_proof.clear();
+    tamper_with_proof(&mut relevant_proofs.batch.inclusion_proof, |proof| {
+        proof_sequences(proof).clear();
+    });
 
     let error = verifier
         .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ValidationError::NamespaceValidationError {
-                namespace: NamespaceType::Batch,
-                error: NamespaceValidationError::IncompleteNamespace(
-                    IncompleteNamespaceError::ProofError(ProofError::Invalid(
-                        RangeProofError::WrongAmountOfLeavesProvided
-                    ))
-                ),
-            }
-        ),
-        "Unexpected error: {error:?}"
-    );
+    assert_invalid_batch_namespace_proof(error);
 }
 
 #[test]
@@ -1226,23 +1256,14 @@ fn verification_rejects_mixed_v1_v2_without_v2_proof() {
         let mut relevant_blobs = extract_relevant_blobs(&block);
         relevant_blobs.batch_blobs[0].advance(read_len);
         let mut relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
-        relevant_proofs.batch.inclusion_proof.pop();
+        tamper_with_proof(&mut relevant_proofs.batch.inclusion_proof, |proof| {
+            proof_sequences(proof).pop();
+        });
 
         let error = verifier
             .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
             .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ValidationError::NamespaceValidationError {
-                    namespace: NamespaceType::Batch,
-                    error: NamespaceValidationError::IncompleteNamespace(
-                        IncompleteNamespaceError::ProofError(ProofError::Corrupted)
-                    ),
-                }
-            ),
-            "Unexpected error: {error:?}"
-        );
+        assert_invalid_batch_namespace_proof(error);
     }
 }
 
@@ -1281,47 +1302,37 @@ fn verification_rejects_skipped_proof_replayed_at_another_position() {
         .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs.clone())
         .unwrap();
 
-    let proofs = &mut relevant_proofs.batch.inclusion_proof;
-    let v1_idx = proofs
-        .iter()
-        .position(|proof| proof.is_supported_blob().unwrap())
-        .unwrap();
-    let claimed_start = proofs[v1_idx].range_proofs[0].start_share_idx;
-    let mut replayed = proofs[v1_idx + 1].clone();
-    assert_eq!(
-        replayed
-            .first_share()
-            .unwrap()
-            .info_byte()
-            .unwrap()
-            .version(),
-        0
-    );
-    assert_eq!(replayed.range_proofs.len(), 1);
-    assert_eq!(replayed.range_proofs[0].shares.len(), 1);
-    assert_eq!(replayed.range_proofs[0].start_share_idx, claimed_start + 1);
-    assert_eq!(
-        block.header.calculate_row_number_for_share(claimed_start),
-        block
-            .header
-            .calculate_row_number_for_share(claimed_start + 1),
-    );
-    replayed.range_proofs[0].start_share_idx = claimed_start;
-    proofs[v1_idx] = replayed;
+    let proof = &mut relevant_proofs.batch.inclusion_proof;
+    let v1_idx = {
+        let sequences = proof
+            .verify(block.rollup_batch_data.namespace, &block.header.dah)
+            .unwrap();
+        let v1_idx = sequences
+            .iter()
+            .position(|sequence| sequence.share_version() == 1)
+            .unwrap();
+        let claimed = &sequences[v1_idx];
+        let replayed = &sequences[v1_idx + 1];
+        assert_eq!(replayed.share_version(), 0);
+        assert_eq!(replayed.shares().len(), 1);
+        assert_eq!(replayed.range().start, claimed.range().start + 1);
+        let row_len = row_length(&block.header) as u64;
+        assert_eq!(
+            claimed.range().start / row_len,
+            replayed.range().start / row_len
+        );
+        v1_idx
+    };
+    tamper_with_proof(proof, |proof| {
+        let sequences = proof_sequences(proof);
+        sequences[v1_idx] = sequences[v1_idx + 1].clone();
+    });
     relevant_blobs.batch_blobs.clear();
 
     let error = verifier
         .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
         .unwrap_err();
-    assert!(matches!(
-        error,
-        crate::types::ValidationError::NamespaceValidationError {
-            error: crate::types::NamespaceValidationError::InvalidRowProof(
-                crate::types::RowProofError::WrongStartShareIndex { .. }
-            ),
-            ..
-        }
-    ));
+    assert_invalid_batch_namespace_proof(error);
 }
 
 /// A partially-read blob keeps exactly the bytes the STF saw across a witness round-trip,
@@ -1384,7 +1395,7 @@ fn parity_boundary_fixture_contains_target_shape() {
         has_parity_boundary_followed_by_namespace(
             &block.rollup_batch_data.data,
             namespace,
-            block.header.row_length(),
+            row_length(&block.header),
         ),
         "Fixture must contain a row ending at last non-parity share with parity right sibling and namespace continuation in next row",
     );
@@ -1400,7 +1411,7 @@ async fn mixed_multi_v1_parity_boundary_verification_survives_partial_reads() {
     let mut v1_starts = 0usize;
     for row in block.rollup_batch_data.data.rows() {
         for share in &row.shares {
-            if share.is_parity() || crate::shares::is_tail_padding(share) {
+            if share.is_parity() || share.is_padding() {
                 continue;
             }
             let Some(info_byte) = share.info_byte() else {
@@ -1420,7 +1431,7 @@ async fn mixed_multi_v1_parity_boundary_verification_survives_partial_reads() {
         has_parity_boundary_followed_by_namespace(
             &block.rollup_batch_data.data,
             namespace,
-            block.header.row_length(),
+            row_length(&block.header),
         ),
         "Fixture should include parity boundary shape"
     );
@@ -1457,7 +1468,8 @@ async fn mixed_multi_v1_parity_boundary_verification_survives_partial_reads() {
 
         let relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
         assert!(
-            relevant_proofs.batch.inclusion_proof.len() > relevant_blobs.batch_blobs.len(),
+            proven_batch_sequences(&block, &relevant_proofs.batch.inclusion_proof)
+                > relevant_blobs.batch_blobs.len(),
             "Expected skipped v0 blobs to contribute extra inclusion proofs (mode={read_mode})",
         );
 
@@ -1470,7 +1482,7 @@ async fn mixed_multi_v1_parity_boundary_verification_survives_partial_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[should_panic(expected = "invalid proof self-check: InvalidRoot")]
+#[should_panic(expected = "invalid proof self-check: RangeProofError(InvalidRoot)")]
 async fn verification_fails_if_sender_changed() {
     let block = block_with_changed_sender();
     let rollup_params = with_rollup_batch_data::ROLLUP_PARAMS;
@@ -1495,7 +1507,7 @@ async fn fetch_integrity_verification_catches_proof_generation_panic() {
         "Actual error: {error}"
     );
     assert!(
-        error.contains("invalid proof self-check: InvalidRoot"),
+        error.contains("invalid proof self-check: RangeProofError(InvalidRoot)"),
         "Actual error: {error}"
     );
 }
@@ -1676,7 +1688,9 @@ async fn verification_fails_if_not_all_blobs_are_proven() {
 
     let mut relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
     // drop the proof for last batch
-    relevant_proofs.batch.inclusion_proof.pop();
+    tamper_with_proof(&mut relevant_proofs.batch.inclusion_proof, |proof| {
+        proof_sequences(proof).pop();
+    });
 
     let verifier = CelestiaVerifier::new(rollup_params);
 
@@ -1684,12 +1698,7 @@ async fn verification_fails_if_not_all_blobs_are_proven() {
         .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
         .unwrap_err();
 
-    assert!(
-        error
-            .to_string()
-            .contains("InvalidRowProof(ProofError(Missing))"),
-        "Actual error: {error}"
-    );
+    assert_invalid_batch_namespace_proof(error);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1813,6 +1822,204 @@ async fn verification_rejects_compressed_envelope_witness_without_header() -> an
     Ok(())
 }
 
+/// Reads `len` bytes from the first batch blob of the fixture, proves that honestly,
+/// lets `forge` change the blobs the verifier is given, and returns the verification error.
+fn batch_verification_error_for_forged_blobs(
+    len: usize,
+    forge: impl FnOnce(&mut Vec<BlobWithSender>),
+) -> String {
+    let block = with_several_medium_rollup_batches::filtered_block();
+    let verifier = CelestiaVerifier::new(with_several_medium_rollup_batches::ROLLUP_PARAMS);
+
+    let mut relevant_blobs = extract_relevant_blobs(&block);
+    relevant_blobs.batch_blobs[0].advance(len);
+    let relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
+    verifier
+        .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs.clone())
+        .unwrap();
+
+    forge(&mut relevant_blobs.batch_blobs);
+
+    verifier
+        .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn verification_fails_if_witness_sender_is_forged() {
+    let error = batch_verification_error_for_forged_blobs(0, |blobs| {
+        let other = CelestiaAddress::from_str(crate::test_helper::ADDR_2).unwrap();
+        assert_ne!(blobs[0].sender, other);
+        blobs[0].sender = other;
+    });
+
+    assert!(error.contains("WrongSender"), "Actual error: {error}");
+}
+
+#[test]
+fn verification_fails_if_witness_data_is_forged() {
+    let error = batch_verification_error_for_forged_blobs(0x234, |blobs| {
+        // Forge the witness through its serialized form, as a malicious prover would.
+        let mut serialized = serde_json::to_value(&blobs[0]).unwrap();
+        // The last byte read, it is in the second share of the blob.
+        let byte = &mut serialized["accumulator"][0x233];
+        *byte = serde_json::Value::from(byte.as_u64().unwrap() ^ 1);
+        blobs[0] = serde_json::from_value(serialized).unwrap();
+    });
+
+    assert!(error.contains("NonMatchingShare"), "Actual error: {error}");
+}
+
+#[test]
+fn verification_fails_if_more_data_is_read_than_proven() {
+    let error = batch_verification_error_for_forged_blobs(0, |blobs| {
+        let total_len = blobs[0].total_len();
+        assert!(
+            total_len > appconsts::FIRST_SPARSE_SHARE_CONTENT_SIZE,
+            "fixture blob must span more than one share"
+        );
+        blobs[0].advance(total_len);
+    });
+
+    assert!(
+        error.contains("WrongNumberOfShares"),
+        "Actual error: {error}"
+    );
+}
+
+#[test]
+fn verification_fails_if_there_is_more_blobs_than_proofs() {
+    let error = batch_verification_error_for_forged_blobs(0, |blobs| {
+        blobs.push(blobs[0].clone());
+    });
+
+    assert!(error.contains("UnexpectedBlobs"), "Actual error: {error}");
+}
+
+/// A prover hiding a sequence removes its proof and, if it is a supported blob, the blob too.
+/// Whichever sequence is hidden, the proof doesn't cover the whole namespace anymore.
+#[test]
+fn verification_fails_if_any_sequence_is_hidden() {
+    let fixtures = [
+        (
+            with_several_small_rollup_batches::filtered_block(),
+            with_several_small_rollup_batches::ROLLUP_PARAMS,
+        ),
+        (
+            with_mixed_v0_and_v1_multi_v1_parity_boundary::filtered_block(),
+            with_mixed_v0_and_v1_multi_v1_parity_boundary::ROLLUP_PARAMS,
+        ),
+    ];
+
+    for (block, rollup_params) in fixtures {
+        let verifier = CelestiaVerifier::new(rollup_params);
+
+        for read_all in [false, true] {
+            let mut relevant_blobs = extract_relevant_blobs(&block);
+            if read_all {
+                for blob in relevant_blobs.batch_blobs.iter_mut() {
+                    let total_len = blob.total_len();
+                    blob.advance(total_len);
+                }
+            }
+            let relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
+
+            // Position of the blob of each sequence, for those which are supported blobs.
+            let mut supported_blobs = 0;
+            let blob_positions = relevant_proofs
+                .batch
+                .inclusion_proof
+                .verify(block.rollup_batch_data.namespace, &block.header.dah)
+                .unwrap()
+                .iter()
+                .map(|sequence| {
+                    let is_supported = !sequence.is_padding() && sequence.share_version() == 1;
+                    is_supported.then(|| {
+                        supported_blobs += 1;
+                        supported_blobs - 1
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(supported_blobs, relevant_blobs.batch_blobs.len());
+            assert!(
+                blob_positions.len() > 2,
+                "fixture must have first, middle and last sequences"
+            );
+
+            for (hidden, blob_position) in blob_positions.into_iter().enumerate() {
+                let mut blobs = RelevantBlobs {
+                    batch_blobs: relevant_blobs.batch_blobs.clone(),
+                    proof_blobs: relevant_blobs.proof_blobs.clone(),
+                };
+                if let Some(blob_position) = blob_position {
+                    blobs.batch_blobs.remove(blob_position);
+                }
+                let mut proofs = relevant_proofs.clone();
+                tamper_with_proof(&mut proofs.batch.inclusion_proof, |proof| {
+                    proof_sequences(proof).remove(hidden);
+                });
+
+                let error = verifier
+                    .verify_relevant_tx_list(&block.header, &blobs, proofs)
+                    .unwrap_err();
+                assert_invalid_batch_namespace_proof(error);
+            }
+        }
+    }
+}
+
+#[test]
+fn verification_fails_if_proof_of_namespace_end_is_removed() {
+    let block = with_parity_boundary_followed_by_namespace::filtered_block();
+    let verifier = CelestiaVerifier::new(with_parity_boundary_followed_by_namespace::ROLLUP_PARAMS);
+
+    // Nothing is read, so the last share of the namespace is not proven with its blob.
+    let relevant_blobs = extract_relevant_blobs(&block);
+    let mut relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
+    tamper_with_proof(&mut relevant_proofs.batch.inclusion_proof, |proof| {
+        assert!(
+            !proof["end"].is_null(),
+            "fixture must need a separate proof of the namespace end"
+        );
+        proof["end"] = serde_json::Value::Null;
+    });
+
+    let error = verifier
+        .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
+        .unwrap_err();
+    assert_invalid_batch_namespace_proof(error);
+}
+
+#[test]
+fn verification_fails_for_empty_proof_of_non_empty_namespace_in_several_rows() {
+    let block = from_mocha_multi_candidate_rows_10261831::filtered_block();
+    let rollup_params = from_mocha_multi_candidate_rows_10261831::ROLLUP_PARAMS;
+    let verifier = CelestiaVerifier::new(rollup_params);
+    assert!(
+        block
+            .header
+            .dah
+            .rows_containing(rollup_params.rollup_batch_namespace)
+            .count()
+            > 1,
+        "fixture must have multiple candidate rows"
+    );
+
+    let mut relevant_blobs = extract_relevant_blobs(&block);
+    let mut relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
+    relevant_blobs.batch_blobs.clear();
+    tamper_with_proof(&mut relevant_proofs.batch.inclusion_proof, |proof| {
+        proof_sequences(proof).clear();
+        proof["end"] = serde_json::Value::Null;
+    });
+
+    let error = verifier
+        .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
+        .unwrap_err();
+    assert_invalid_batch_namespace_proof(error);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_blobs_from_padded_namespace() {
     let block: FilteredCelestiaBlock = with_namespace_padding::filtered_block();
@@ -1845,10 +2052,10 @@ async fn verification_fails_if_there_is_less_blobs_than_proofs() {
     let mut relevant_proofs = get_extraction_proof(&block, &relevant_blobs);
 
     // push one extra blob proof
-    relevant_proofs
-        .batch
-        .inclusion_proof
-        .push(relevant_proofs.batch.inclusion_proof[0].clone());
+    tamper_with_proof(&mut relevant_proofs.batch.inclusion_proof, |proof| {
+        let sequences = proof_sequences(proof);
+        sequences.push(sequences[0].clone());
+    });
 
     let verifier = CelestiaVerifier::new(rollup_params);
 
@@ -1856,10 +2063,7 @@ async fn verification_fails_if_there_is_less_blobs_than_proofs() {
         .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
         .unwrap_err();
 
-    assert!(
-        error.to_string().contains("WrongStartShareIndex"),
-        "Actual error: {error}"
-    );
+    assert_invalid_batch_namespace_proof(error);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1879,9 +2083,7 @@ async fn verification_fails_for_incorrect_namespace() {
         .verify_relevant_tx_list(&block.header, &relevant_blobs, relevant_proofs)
         .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("InvalidRowProof(ProofError(Invalid(InvalidRoot)))"),
+        error.to_string().contains("InvalidNamespaceProof"),
         "Actual error: {error}"
     );
 }

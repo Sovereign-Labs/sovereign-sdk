@@ -1,3 +1,9 @@
+# 2026-12-14
+- #PR_NUMBER **Breaking Change** Celestia adapter: namespace completeness and blob inclusion are now verified with `NamespaceReadProof` from `celestia-types` instead of the adapter's own verifier. `CelestiaSpec::InclusionMultiProof` is `NamespaceReadProof` and `CelestiaSpec::CompletenessProof` is `()`.
+  * The witness format changes: state transition infos stored by an older binary and not yet proven or attested can't be read after the upgrade, and zkVM guests have to be rebuilt.
+  * `BlobProof`, `RangeProof`, `NamespaceBoundaryProof`, `IncompleteNamespaceError`, `RowProofError` and `ProofError` are removed. Proof errors are reported as `NamespaceValidationError::InvalidNamespaceProof`.
+  * A blob of a share version above 2 in a rollup namespace now fails proof generation and verification, it was skipped before.
+
 # 2026-12-16
 - #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
     - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
