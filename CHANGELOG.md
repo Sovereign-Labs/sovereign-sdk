@@ -1,3 +1,5 @@
+# 2026-11-16
+- #3144 Metrics: Fixed metrics being lost when sent to Telegraf over TCP (`telegraf_address = "tcp://..."`). Each batch ended without a newline, so the last metric of one batch was joined to the first metric of the next, and Telegraf rejected both with a parse error. Every metric line is now newline-terminated. UDP was not affected.
 # 2026-12-16
 - #3237 Celestia adapter: updated `celestia-client`/`celestia-types` to 1.3.1 and `nmt-rs` to 0.2.7. Rollups with an existing lockfile (e.g. rollup-starter) fail to resolve after bumping the SDK revision (`failed to select a version for nmt-rs` / `jsonrpsee-core`), because `celestia-client` 1.3.1 requires `nmt-rs` ^0.2.7 and `jsonrpsee` ^0.26.1. Fix it by running these commands after updating the SDK revision:
     - Workspace root: `cargo update -p nmt-rs -p jsonrpsee -p jsonrpsee-client-transport -p jsonrpsee-core -p jsonrpsee-http-client -p jsonrpsee-proc-macros -p jsonrpsee-server -p jsonrpsee-types -p jsonrpsee-wasm-client -p jsonrpsee-ws-client`
