@@ -209,8 +209,8 @@ sov-universal-wallet = { path = "crates/universal-wallet/schema", version = "0.5
 sov-universal-wallet-macros = { path = "crates/universal-wallet/macros", version = "0.5" }
 sov-universal-wallet-macro-helpers = { path = "crates/universal-wallet/macro-helpers", version = "0.5" }
 sov-zkvm-utils = { path = "crates/utils/sov-zkvm-utils", version = "0.4.0" }
-sov-build = { path = "crates/utils/sov-build" }
-sovereign-web3 = { path = "crates/web3", default-features = false }
+sov-build = { path = "crates/utils/sov-build", version = "0.3" }
+sovereign-web3 = { path = "crates/web3", default-features = false, version = "0.3" }
 workspace-hack = { path = "crates/utils/workspace-hack" }
 nearly-linear = { path = "crates/utils/nearly-linear", version = "0.3" }
 sov-proxy-utils = { path = "crates/utils/sov-proxy-utils", version = "0.3" }
