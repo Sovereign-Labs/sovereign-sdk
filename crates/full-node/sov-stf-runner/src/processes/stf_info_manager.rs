@@ -64,7 +64,7 @@ pub struct Sender<StateRoot, Witness, Da: DaSpec> {
     /// is merely used to avoid sending twice the same height notification to the [`Receiver`].
     pub next_height_to_send: SlotNumber,
 
-    // Max number of entries we will keep in the Db, older data will be pruned.
+    // Retention target. Unconsumed entries are kept even when a finality batch exceeds it.
     max_nb_of_infos_in_db: NonZero<u64>,
 
     /// The notification channel does not contain the actual STF info data,
@@ -115,31 +115,27 @@ impl<
         // An empty Db has nothing to realign.
         if let Some(write_rollup_height) = maybe_write_rollup_height {
             self.realign_notifier_cursor_to_available_stf_info(write_rollup_height)?;
-            let next_rollup_height_to_receive = self.next_height_to_receive.load(Ordering::SeqCst);
+            let next_rollup_height_to_receive = self.next_height_to_receive();
+            let last_received = next_rollup_height_to_receive.saturating_sub(1);
             assert!(
-                write_rollup_height.get() + 1 >= next_rollup_height_to_receive,
+                write_rollup_height >= last_received,
                 "The `write_rollup_height` ({write_rollup_height}) is more than one slot behind `next_rollup_height_to_receive` ({next_rollup_height_to_receive})"
             );
 
-            let outstanding = write_rollup_height
-                .get()
-                .saturating_sub(next_rollup_height_to_receive);
-            assert!(
-                outstanding <= self.max_nb_of_infos_in_db.get(),
-                "Too many STF infos in the db: {}, vs max allowed {} last_submitted={} write={}",
-                outstanding,
-                self.max_nb_of_infos_in_db,
-                next_rollup_height_to_receive,
-                write_rollup_height,
-            );
+            // A whole finality batch is durable before channel backpressure takes effect.
+            let outstanding = write_rollup_height.saturating_delta(last_received);
+            if outstanding > self.max_nb_of_infos_in_db.get() {
+                tracing::warn!(
+                    outstanding,
+                    retention_target = %self.max_nb_of_infos_in_db,
+                    %next_rollup_height_to_receive,
+                    %write_rollup_height,
+                    "Replaying an STF info backlog larger than the DB retention target"
+                );
+            }
         }
 
-        // We notify the receiver about the STF infos available between the last submitted height and the next height to receive.
-        // We are only notifying the maximum height that is available in the DB - the `Receiver` will ensure to read every transition
-        // between `Receiver::next_height_to_receive` and `max_provable_slot_number`.
-        self.notify(max_provable_slot_number).await?;
-
-        Ok(())
+        self.notify(max_provable_slot_number).await
     }
 
     /// Get the next height to receive as a `SlotNumber`.
@@ -166,8 +162,7 @@ pub struct Receiver<StateRoot, Witness, Da: DaSpec> {
 ///
 /// The channel's data is retained across Db restarts.
 /// - The sender will block if the channel reaches `max_channel_size` of STF infos.
-/// - If the number of entries in the Db exceeds `max_nb_of_infos_in_db`, the
-///   oldest data will be pruned.
+/// - Pruning targets `max_nb_of_infos_in_db` but always retains unconsumed entries.
 ///
 /// The channel can only be created if `max_channel_size` is less than or equal
 /// to `max_nb_of_infos_in_db`.
@@ -630,6 +625,47 @@ mod tests {
             assert_eq!(oldest_slot_number(&receiver), 2);
         }
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_replays_finality_batch_larger_than_retention_target() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        {
+            let (mut sender, _receiver) = setup(temp_dir.path(), 1, 4).await?;
+            let mut hashes = Vec::new();
+            for height in 1..=6 {
+                let info = make_stf_info(height);
+                sender.stage_stf_info(&info);
+                hashes.push(info.da_block_header().hash().into());
+            }
+            sender.write_finalized_stf_infos(hashes)?;
+            // Stop before notifying the prover or recording a proof.
+        }
+
+        let (mut sender, mut receiver) = new_stf_info_channel::<StateRoot, Witness, MockDaSpec>(
+            ProofManagerDb::open(temp_dir.path())?,
+            NonZero::new(1).unwrap(),
+            NonZero::new(4).unwrap(),
+            None,
+        )
+        .await?;
+        // Startup must make progress with a single notification in flight.
+        let drain = async {
+            for height in 1..=6 {
+                assert_eq!(
+                    receiver.read_next().await?.unwrap().slot_number().get(),
+                    height
+                );
+                receiver.inc_next_height_to_receive();
+            }
+            anyhow::Ok(())
+        };
+        tokio::try_join!(
+            sender.startup_notify_about_infos_from_db(&InfiniteHeight),
+            drain
+        )?;
+        assert_eq!(sender.next_height_to_send, SlotNumber::new(7));
         Ok(())
     }
 
