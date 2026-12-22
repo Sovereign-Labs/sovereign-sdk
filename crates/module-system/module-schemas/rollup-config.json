@@ -667,7 +667,7 @@
           "minimum": 1
         },
         "max_number_of_transitions_in_db": {
-          "description": "A number of state transition info entries are allowed to be stored in the database.\nWhen the number is exceeded, older entries are removed.",
+          "description": "Retention target for state transition infos in the database. A finality batch\ncan exceed this target because pruning preserves unconsumed entries.",
           "type": "integer",
           "format": "uint64",
           "minimum": 1
