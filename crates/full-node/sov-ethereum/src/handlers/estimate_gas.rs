@@ -9,6 +9,7 @@ use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::types::Params as JRpcParams;
 use jsonrpsee::Extensions;
 use sov_address::{EthereumAddress, FromVmAddress};
+use sov_bank::ReserveGasError;
 use sov_evm::{build_request_preflight_auth, EthereumAuthenticator, Evm, HasEvm};
 use sov_metrics::{AuthAndProcessMetrics, AuthAndProcessTimings};
 use sov_modules_api::capabilities::GasEnforcer;
@@ -17,7 +18,7 @@ use sov_modules_api::capabilities::{
 };
 use sov_modules_api::{
     ApiStateAccessor, AuthenticatedTransactionData, ExecutionContext, GasArray, GetGasPrice,
-    NoOpControlFlow, Spec, TxEffect,
+    NoOpControlFlow, Spec, TxEffect, TxProcessingError,
 };
 use sov_modules_stf_blueprint::process_tx_and_reward_prover;
 use sov_rpc_eth_types::{EthApiError, RpcInvalidTransactionError};
@@ -32,6 +33,18 @@ pub(crate) enum AffordabilityPreflight {
     Affordable,
     Rejected(ErrorObjectOwned),
     Skip,
+}
+
+fn map_processing_error(error: TxProcessingError) -> ErrorObjectOwned {
+    // The STF only retains the display text of ReserveGasError::InsufficientBalanceToReserveGas.
+    match error {
+        TxProcessingError::CannotReserveGas(reason)
+            if reason == "Insufficient balance to pay for the transaction gas" =>
+        {
+            crate::rpc_insufficient_funds()
+        }
+        other => rpc_tx_rejected(other),
+    }
 }
 
 impl<S, Seq> Handlers<S, Seq>
@@ -218,7 +231,7 @@ where
             },
             // process_tx failures are transaction-level rejections (e.g. insufficient
             // balance for gas reservation), not internal server errors.
-            Err((error, _)) => Err(rpc_tx_rejected(error)),
+            Err((error, _)) => Err(map_processing_error(error)),
         }
     }
 
@@ -237,7 +250,7 @@ where
     fn tx_effect_to_rpc_error(effect: TxEffect<S>) -> ErrorObjectOwned {
         match effect {
             TxEffect::Reverted(contents) => rpc_tx_rejected(contents.reason),
-            TxEffect::Skipped(contents) => rpc_tx_rejected(contents.error),
+            TxEffect::Skipped(contents) => map_processing_error(contents.error),
             TxEffect::Successful(_) => {
                 rpc_internal_error("Bug: successful TxEffect is passed to error handling branch")
             }
@@ -367,6 +380,12 @@ where
                 sender = %sender_rollup_addr,
                 "affordability preflight rejected while reserving gas"
             );
+            if !matches!(
+                err.downcast_ref::<ReserveGasError>(),
+                Some(ReserveGasError::InsufficientBalanceToReserveGas)
+            ) {
+                return Err(rpc_tx_rejected(err));
+            }
             let total_cost = gas_cost
                 .checked_add(requested_value)
                 .ok_or_else(overflow_error)?;
@@ -399,5 +418,20 @@ where
         }
 
         Ok(AffordabilityPreflight::Affordable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_gas_reservation_failures_keep_their_reason() {
+        let error =
+            TxProcessingError::CannotReserveGas(ReserveGasError::MaxGasLimitExceeded.to_string());
+        let expected = error.to_string();
+        let rpc_error = map_processing_error(error);
+        assert_eq!(rpc_error.code(), -32003);
+        assert_eq!(rpc_error.message(), expected);
     }
 }

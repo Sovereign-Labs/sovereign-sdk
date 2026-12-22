@@ -12,6 +12,8 @@
 
 # 2026-11-26
 - #3197 **Breaking Change** Added `storage.nomt_metrics_enabled` (default `true`) to control NOMT page-cache and fetch-time metrics. Add `nomt_metrics_enabled: true` to `RollupDbConfig` literals.
+# 2026-12-21
+- #3238 Preferred sequencer: the Postgres database must now be PostgreSQL 14 or newer (a new migration uses `CREATE OR REPLACE TRIGGER`).
 
 # 2026-11-17
 - #3149 Metrics: `sov_rollup_transaction_execution_us` no longer carries the `sequencer` tag (the DA address of the batch's sequencer). Formatting it cost an address encoding and allocation per tx, and no dashboard used it. **Breaking**: the `sequencer_address` field of `sov_metrics::TransactionProcessingMetrics` is removed.

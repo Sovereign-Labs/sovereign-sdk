@@ -7,9 +7,10 @@ use sqlx::FromRow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use time::OffsetDateTime;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 /// Re-emit the cluster update metric at least every
@@ -231,7 +232,7 @@ impl HandleClusterUpdateError {
 }
 
 /// Default upper bound on how long to wait before re-polling cluster info.
-pub(crate) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(3);
+pub(crate) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Client for querying cluster information from the database.
 pub struct NodeDiscovery {
@@ -239,7 +240,12 @@ pub struct NodeDiscovery {
     poll_interval: Duration,
     liveness_interval: Duration,
     pool: PgPool,
-    listener: PgListener,
+    /// `Some` from construction until [`Self::spawn`] moves the listener into
+    /// its own task, where it is drained independently of the polling loop.
+    /// It is an `Option` only so it can be taken out of `self` while the rest
+    /// of `self` stays usable; `spawn` consumes `self`, so `None` is never
+    /// observed.
+    listener: Option<PgListener>,
     http_client: reqwest::Client,
     prev_membership: ClusterMembership,
     /// Last advertised membership emitted to the notifier, or `None` if nothing
@@ -306,7 +312,7 @@ impl NodeDiscovery {
             poll_interval,
             liveness_interval: poll_interval * LIVENESS_POLL_MULTIPLIER,
             pool,
-            listener,
+            listener: Some(listener),
             http_client,
             prev_membership: ClusterMembership::default(),
             prev_advertised_membership: None,
@@ -365,60 +371,49 @@ impl NodeDiscovery {
         Ok(ClusterInfo { leader, followers })
     }
 
-    /// Subscribes to PostgreSQL notifications for cluster changes and writes
-    /// cluster info to a file whenever the cluster state changes.
-    ///
-    /// Listens on `nodes_changes` and `leader_changes` channels.
+    /// Polls cluster info on startup, on changes to nodes or leadership, and
+    /// periodically to catch missed notifications and heartbeat expiry.
     pub fn spawn(mut self) -> NodeDiscoveryTask {
         let receiver = self.receiver.clone();
+        let listener = self.listener.take().expect("spawn consumes NodeDiscovery");
         let handle = tokio::spawn(async move {
+            let changed = Arc::new(Notify::new());
+            // Dropping the JoinSet aborts the listener when discovery is aborted.
+            let mut listener_task = tokio::task::JoinSet::new();
+            listener_task.spawn(Self::listen_for_changes(listener, changed.clone()));
+
             loop {
                 if let Err(error) = self.handle_cluster_update().await {
                     error.report_and_backoff().await;
                 }
 
-                // Wait for the next change signal, or re-poll after poll_interval.
-                if let Err(error) = self.recv_notification().await {
-                    error.report_and_backoff().await;
-                }
-
-                // Drain any additional pending notifications.
-                while self.listener.next_buffered().is_some() {}
+                // Re-poll on a change notification or after `poll_interval`,
+                // whichever comes first, so the timeout result is irrelevant.
+                let _ = tokio::time::timeout(self.poll_interval, changed.notified()).await;
             }
         });
 
         NodeDiscoveryTask { receiver, handle }
     }
 
-    /// Waits once for the next cluster change signal before returning to the
-    /// caller's loop, which always re-polls cluster info.
-    async fn recv_notification(&mut self) -> Result<(), HandleClusterUpdateError> {
-        let poll_interval = self.poll_interval;
-        match tokio::time::timeout(poll_interval, self.listener.try_recv()).await {
-            // A notification arrived — re-poll.
-            Ok(Ok(Some(_))) => {}
-            // The listener connection dropped and was re-established. Any
-            // notifications sent before LISTEN was restored may have been lost,
-            // so re-poll cluster info immediately instead of waiting for the
-            // next poll interval.
-            Ok(Ok(None)) => {
-                tracing::debug!(
-                    "Cluster notification listener reconnected after connection loss, re-polling"
-                );
+    /// Keep reading the socket while discovery probes followers. `notify_one`
+    /// stores at most one pending refresh, regardless of the size of a burst.
+    async fn listen_for_changes(mut listener: PgListener, changed: Arc<Notify>) {
+        loop {
+            match listener.try_recv().await {
+                Ok(Some(_)) => {}
+                // Notifications may have been lost before LISTEN was restored.
+                Ok(None) => {
+                    tracing::debug!("Cluster notification listener reconnected, re-polling");
+                }
+                Err(error) => {
+                    HandleClusterUpdateError::RecvNotification(error.into())
+                        .report_and_backoff()
+                        .await;
+                }
             }
-            // No notification arrived within `poll_interval`. This is expected
-            // when the cluster is quiet; we re-poll anyway to bound staleness.
-            Err(_) => {
-                tracing::debug!(
-                    ?poll_interval,
-                    "No cluster notification received within the poll interval, re-polling"
-                );
-            }
-            Ok(Err(error)) => {
-                return Err(HandleClusterUpdateError::RecvNotification(error.into()));
-            }
+            changed.notify_one();
         }
-        Ok(())
     }
 
     async fn handle_cluster_update(&mut self) -> Result<(), HandleClusterUpdateError> {
