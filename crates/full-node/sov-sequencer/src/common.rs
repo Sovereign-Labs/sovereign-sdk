@@ -700,6 +700,20 @@ pub fn error_not_fully_synced(details: SequencerNotReadyDetails) -> ErrorObject 
                 details: Default::default(),
             };
         }
+        SequencerNotReadyDetails::PreferredSequencerDaAddressRotated => {
+            return ErrorObject {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "The sequencer rotated its DA address and does not accept transactions until it is restarted.".to_string(),
+                details: Default::default(),
+            };
+        }
+        SequencerNotReadyDetails::NoPreferredSequencer => {
+            return ErrorObject {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "No preferred sequencer is registered. Cannot accept transactions.".to_string(),
+                details: Default::default(),
+            };
+        }
     };
     ErrorObject {
         status: StatusCode::SERVICE_UNAVAILABLE,

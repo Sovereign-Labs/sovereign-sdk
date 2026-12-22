@@ -154,7 +154,7 @@ where
     rollup_block_task_state: Option<BackgroundTaskState<S>>,
     next_event_number: u64,
     next_tx_number: u64,
-    da_address: <S::Da as DaSpec>::Address,
+    pub(crate) da_address: <S::Da as DaSpec>::Address,
     // A sender notifying that this acceptor has successfully shut down. We give a handle to
     // each background task when it is spawned, ensuring that this channel remains open as long
     // as any background task is operational even if the acceptor is dropped.
@@ -921,6 +921,19 @@ where
 
     let stf = StfBlueprint::<S, Rt>::new();
     let mut rt = Rt::default();
+    // An `UpdateDaAddress` moves the preferred sequencer away from this node's signer; batches
+    // signed with the old key would be dropped on chain. `do_batch_start` refuses new batches,
+    // so only a replayed batch gets here, after the chain diverged from this node's soft
+    // confirmations (e.g. the preferred sequencer was slashed).
+    assert_eq!(
+        sov_modules_api::capabilities::SequencerRemuneration::preferred_sequencer(
+            &rt.sequencer_remuneration(),
+            &mut checkpoint
+        ),
+        Some(sequencer_da_address),
+        "This node's DA address is not the preferred sequencer's (left: registry, right: this node). \
+         If the sequencer rotated its DA address, restart the node with the new DA signing key."
+    );
     let mut kernel = rt.kernel();
     let mut accessor: KernelStateAccessor<'_, S> =
         KernelStateAccessor::from_checkpoint(&kernel, &mut checkpoint);

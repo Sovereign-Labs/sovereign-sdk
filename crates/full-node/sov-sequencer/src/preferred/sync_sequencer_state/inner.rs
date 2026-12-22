@@ -559,6 +559,15 @@ where
             .check_replica_status_or_ok_for_leader()?;
 
         self.is_ready.as_ref().map_err(|details| details.clone())?;
+
+        // Only when a batch would have to be started, like `do_batch_start`: this runs for every
+        // transaction and the registry read clones the checkpoint.
+        if !self.executor.has_in_progress_batch() {
+            check_preferred_sequencer(
+                self.registry_preferred_da_address(),
+                self.executor.da_address,
+            )?;
+        }
         Ok(())
     }
 
@@ -660,6 +669,19 @@ where
     fn current_height(&self) -> RollupHeight {
         self.executor.checkpoint.rollup_height_to_access()
     }
+
+    /// The preferred sequencer's DA address in the registry, as of the sequencer's latest state.
+    pub(crate) fn registry_preferred_da_address(
+        &self,
+    ) -> Option<<S::Da as sov_modules_api::DaSpec>::Address> {
+        sov_modules_api::capabilities::SequencerRemuneration::preferred_sequencer(
+            &Rt::default().sequencer_remuneration(),
+            &mut self
+                .executor
+                .checkpoint
+                .clone_with_empty_witness_dropping_temp_cache(),
+        )
+    }
 }
 
 // Methods in this block are shared between Master and Replica.
@@ -686,6 +708,23 @@ where
                     height_to_stop_at,
                 });
             }
+        }
+
+        let Some(registry_da_address) = self.registry_preferred_da_address() else {
+            warn!("No preferred sequencer is registered. Cannot create a new batch.");
+            return Err(BatchCreationError::NoPreferredSequencer);
+        };
+
+        // One of this node's own batches moved the preferred sequencer to another DA address.
+        // That batch may not be on DA yet, so the node keeps publishing and only stops producing,
+        // until the operator restarts it with the new DA signing key.
+        if registry_da_address != self.executor.da_address {
+            warn!(
+                ?registry_da_address,
+                node_da_address = %self.executor.da_address,
+                "This node's DA address is no longer the preferred sequencer's; no batch is started."
+            );
+            return Err(BatchCreationError::NotPreferredSequencer);
         }
 
         if self.batch_blob_sender_status().is_busy() {
@@ -1045,4 +1084,33 @@ where
             .publish_proof_blob(blob_id, proof_bytes, sequence_number)
             .await;
     }
+}
+
+fn check_preferred_sequencer<A: PartialEq>(
+    registered: Option<A>,
+    node: A,
+) -> Result<(), SequencerNotReadyDetails> {
+    match registered {
+        Some(address) if address == node => Ok(()),
+        Some(_) => Err(SequencerNotReadyDetails::PreferredSequencerDaAddressRotated),
+        None => Err(SequencerNotReadyDetails::NoPreferredSequencer),
+    }
+}
+
+#[test]
+fn preferred_sequencer_readiness() {
+    use crate::common::error_not_fully_synced;
+    use axum::http::StatusCode;
+
+    check_preferred_sequencer(Some(1), 1).unwrap();
+
+    let rotated = error_not_fully_synced(check_preferred_sequencer(Some(2), 1).unwrap_err());
+    assert_eq!(rotated.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(rotated.message.contains("rotated its DA address"));
+
+    let missing = error_not_fully_synced(check_preferred_sequencer(None, 1).unwrap_err());
+    assert_eq!(missing.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(missing
+        .message
+        .contains("No preferred sequencer is registered"));
 }
