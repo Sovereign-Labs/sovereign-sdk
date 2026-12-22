@@ -10,7 +10,7 @@ Balance, balance state, and the preferred-sequencer pointer are preserved. The o
 
 ## Activating DA address rotation
 
-`UpdateDaAddress` is accepted from rollup execution height `SEQUENCER_DA_ROTATION_ACTIVATION_HEIGHT` onward. Below it, every registry call keeps its previous state and gas behaviour, so historical replay is unchanged. Fresh chains set it to `0`. Existing chains pick a future height and ship it as a hard fork: every node and verifier must run the new binary before that height is reached. Before shipping, resync the chain from genesis with the new binary and compare state roots with the running nodes: that is the check that replay below the activation height is unchanged.
+`UpdateDaAddress` is accepted from rollup execution height `SEQUENCER_DA_ROTATION_ACTIVATION_HEIGHT` onward. Below it, every registry call keeps its previous state and gas behaviour, so historical replay is unchanged, as long as no blob below that height carries an `UpdateDaAddress` transaction: the previous binary fails to decode it, while this one decodes and reverts it, and the gas used differs. Fresh chains set it to `0`. Existing chains pick a future height and ship it as a hard fork: every node and verifier must run the new binary before that height is reached. Before shipping, resync the chain from genesis with the new binary and compare state roots with the running nodes: that is the check that replay below the activation height is unchanged.
 
 The new call message changes the chain hash. An existing chain must add a `CHAIN_HASH_OVERRIDES` entry (see `constants.toml`) with its previous chain hash for the heights executed before the upgrade, otherwise transactions signed against the old hash are rejected.
 

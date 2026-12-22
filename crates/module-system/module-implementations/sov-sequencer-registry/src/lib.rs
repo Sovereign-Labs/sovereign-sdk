@@ -507,7 +507,8 @@ impl<S: Spec> SequencerRegistry<S> {
         Accessor: StateReader<Kernel, Error = Infallible>
             + StateWriter<Kernel, Error = Infallible>
             + StateReader<User, Error = Infallible>
-            + StateWriter<User, Error = Infallible>,
+            + StateWriter<User, Error = Infallible>
+            + VersionReader,
     >(
         &mut self,
         da_address: &<S::Da as DaSpec>::Address,
@@ -516,8 +517,10 @@ impl<S: Spec> SequencerRegistry<S> {
         self.known_sequencers
             .delete(da_address, state)
             .unwrap_infallible();
-        self.untrack_registration(da_address, state)
-            .unwrap_infallible();
+        if Self::rotation_enabled(state) {
+            self.untrack_registration(da_address, state)
+                .unwrap_infallible();
+        }
 
         if let Some(preferred_sequencer) = self.preferred_sequencer.get(state).unwrap_infallible() {
             if da_address == &preferred_sequencer {
