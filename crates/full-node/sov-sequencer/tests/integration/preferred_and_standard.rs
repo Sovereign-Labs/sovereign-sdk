@@ -417,15 +417,21 @@ async fn preferred_sequencer_keeps_publishing_after_rotating_its_own_da_address(
     preferred.force_close_batch().await.unwrap();
 
     // DA blocks are produced manually, so the rotation batch has not landed yet.
-    preferred
+    let err = preferred
         .api_client()
         .send_raw_tx_to_sequencer(&rotate(1))
         .await
         .expect_err("the node must not soft-confirm after its DA address was rotated away");
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let sov_api_spec::Error::ErrorResponse(response) = err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
     assert!(
-        !preferred.primary_shutdown.is_triggered(),
-        "the node must keep running until its rotation batch has landed on DA"
+        response.message.contains("rotated its DA address"),
+        "{response:?}"
     );
 
     preferred
@@ -436,6 +442,10 @@ async fn preferred_sequencer_keeps_publishing_after_rotating_its_own_da_address(
         )
         .await
         .unwrap();
+    assert!(
+        !preferred.primary_shutdown.is_triggered(),
+        "the node must keep running until its rotation batch has landed on DA"
+    );
 }
 
 /// After rotating its own DA address the preferred sequencer rejects transactions, so the

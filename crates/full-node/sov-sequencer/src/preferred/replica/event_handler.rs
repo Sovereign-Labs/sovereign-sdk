@@ -84,6 +84,14 @@ where
                 );
                 return Err(DBDataRejected::StopHeightReached);
             }
+            Err(ReplicaError::Creation(
+                error @ (BatchCreationError::NotPreferredSequencer
+                | BatchCreationError::NoPreferredSequencer),
+            )) => {
+                tracing::info!(%error, "Replica is no longer preferred, shutting down");
+                self.primary_shutdown.shutdown();
+                return Ok(());
+            }
             Err(ReplicaError::Creation(batch_creation_error)) => {
                 panic!("Replica failed to create a new batch. Error: {batch_creation_error:?}");
             }
@@ -98,5 +106,49 @@ where
                 panic!("Replica unexpectedly shut down");
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preferred::db::BatchToStore;
+    use crate::preferred::sync_sequencer_state::Message;
+    use sov_modules_api::VisibleSlotNumber;
+    use sov_shutdown::PrimaryShutdownController;
+    use sov_test_utils::{runtime::TestOptimisticRuntime, TestSpec};
+    use std::num::NonZero;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn replica_shuts_down_when_no_longer_preferred() {
+        for error in [
+            BatchCreationError::NotPreferredSequencer,
+            BatchCreationError::NoPreferredSequencer,
+        ] {
+            let (message_sender, mut receiver) = mpsc::channel(1);
+            let handler = Arc::new(SequencerStateUpdator::<
+                TestSpec,
+                TestOptimisticRuntime<TestSpec>,
+            > {
+                channel_size: Default::default(),
+                message_sender,
+                primary_shutdown: PrimaryShutdownController::new(),
+            });
+            let mut event = handler.on_db_event(DbData::BatchStart(BatchToStore {
+                sequence_number: 0,
+                blob_id: 0,
+                visible_slot_number_after_increase: VisibleSlotNumber::new_dangerous(1),
+                visible_slots_to_advance: NonZero::new(1).unwrap(),
+            }));
+            assert!(futures::poll!(&mut event).is_pending());
+            let Message::ReplicaBatchStartMsg { resp, .. } = receiver.try_recv().unwrap() else {
+                panic!("expected replica batch start");
+            };
+            assert!(!handler.primary_shutdown.is_triggered());
+            resp.send(Err(ReplicaError::Creation(error))).unwrap();
+            event.await.unwrap();
+            assert!(handler.primary_shutdown.is_triggered());
+        }
     }
 }
