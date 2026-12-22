@@ -33,9 +33,8 @@ impl<S: Spec> SequencerRegistry<S> {
         // old address can only disappear through `withdraw` (refused while this update is
         // pending), `slash_sequencer` (only called during blob selection, before any batch of
         // this block runs) or another rotation (refused while this one is pending), and the
-        // new address is reserved against
-        // registration and other rotations. Anything else is a bug, and applying the move
-        // anyway would lose or misattribute the sequencer's stake.
+        // new address is reserved against registration and other rotations. Anything else is a
+        // bug, and applying the move anyway would lose or misattribute the sequencer's stake.
         let existing_sequencer = self
             .known_sequencers
             .get(&pending.old_da_address, state)

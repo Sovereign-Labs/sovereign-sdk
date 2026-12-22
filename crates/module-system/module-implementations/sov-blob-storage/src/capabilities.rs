@@ -492,9 +492,15 @@ impl<S: Spec> BlobStorage<S> {
                 "Preferred sequencer rotated its DA address; dropping its stored blobs"
             );
             for sequence_number in stale.into_keys() {
-                self.deferred_preferred_sequencer_blobs
-                    .delete(&sequence_number, state)
-                    .unwrap_infallible();
+                let blob = self
+                    .deferred_preferred_sequencer_blobs
+                    .remove(&sequence_number, state)
+                    .unwrap_infallible()
+                    .expect("Blob was present in index but not in storage. This is a bug.");
+                discarded_blobs.push(DiscardedBlob {
+                    hash: HexString(blob.id),
+                    reason: BlobDiscardReason::SenderNoLongerPreferred,
+                });
             }
             self.upcoming_sequence_numbers
                 .set(&sequence_tracker, state)

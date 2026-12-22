@@ -275,6 +275,8 @@ impl<S: Spec> SequencerRegistry<S> {
         }
         let rotation_enabled = Self::rotation_enabled(state);
         if rotation_enabled {
+            // Reachable: a sequencer waiting to withdraw is not active, so its own blob runs as
+            // an unregistered sender's and can schedule a rotation away from this address.
             self.ensure_not_pending_da_address(da_address, state)?;
         }
         self.known_sequencers.delete(da_address, state)?;

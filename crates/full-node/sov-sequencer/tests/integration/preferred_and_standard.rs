@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
@@ -15,8 +16,8 @@ use sov_sequencer::SequencerKindConfig;
 use sov_test_utils::runtime::genesis::optimistic::HighLevelOptimisticGenesisConfig;
 use sov_test_utils::test_rollup::{GenesisSource, RollupBuilder, TestRollup};
 use sov_test_utils::{
-    generate_optimistic_runtime_with_kernel, RtAgnosticBlueprint, TestSpec, TestUser,
-    TEST_FINALIZATION_BLOCKS,
+    generate_optimistic_runtime_with_kernel, RtAgnosticBlueprint, TestSequencer, TestSpec,
+    TestUser, TEST_FINALIZATION_BLOCKS,
 };
 
 use crate::utils::{encode_call, tempdir_inside_codebase_dir};
@@ -36,6 +37,10 @@ const STANDARD_SEQUENCER_DA_ADDRESS: MockAddress = MockAddress::new([0x5e; 32]);
 struct SideBySide {
     preferred: TestRollup<TestBlueprint>,
     standard: TestRollup<TestBlueprint>,
+    /// The genesis (preferred) sequencer.
+    preferred_operator: TestSequencer<S>,
+    /// The account that sent `preferred_tx_hash` with generation 0.
+    preferred_sender: TestUser<S>,
     /// Transfer sent through the preferred sequencer, by an account that touches nothing else.
     preferred_tx_hash: TxHash,
     /// Two transfers sent through the standard sequencer after it got registered, by an account
@@ -47,12 +52,52 @@ struct SideBySide {
         futures::stream::BoxStream<'static, anyhow::Result<api_types::ApiAcceptedTx>>,
 }
 
-fn create_genesis_params() -> (GenesisParams<GenesisConfig<S>>, Vec<TestUser<S>>) {
+fn create_genesis_params() -> (
+    GenesisParams<GenesisConfig<S>>,
+    TestSequencer<S>,
+    Vec<TestUser<S>>,
+) {
     let genesis_config =
         HighLevelOptimisticGenesisConfig::generate().add_accounts_with_default_balance(5);
+    let sequencer = genesis_config.initial_sequencer.clone();
     let users = genesis_config.additional_accounts().to_vec();
     let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
-    (GenesisParams { runtime }, users)
+    (GenesisParams { runtime }, sequencer, users)
+}
+
+fn rotate_da_address(sequencer: &TestSequencer<S>, generation: u64) -> RawTx {
+    encode_call::<RT>(
+        &sequencer.user_info.private_key,
+        generation,
+        &TestRuntimeCall::SequencerRegistry(
+            sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
+                old_da_address: sequencer.da_address,
+                new_da_address: MockAddress::new([0x7a; 32]),
+            },
+        ),
+    )
+}
+
+/// Starts a lone, ready preferred sequencer node and returns it with its genesis sequencer.
+async fn start_preferred_node(with_prover: bool) -> (TestRollup<TestBlueprint>, TestSequencer<S>) {
+    let dir = tempdir_inside_codebase_dir();
+    let (genesis_params, sequencer, _) = create_genesis_params();
+    let builder = RollupBuilder::<TestBlueprint>::new(
+        GenesisSource::CustomParams(genesis_params),
+        BlockProducingConfig::Manual,
+        TEST_FINALIZATION_BLOCKS,
+    )
+    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
+    .set_da_config(|c| c.sender_address = sequencer.da_address);
+    let builder = if with_prover {
+        builder.enable_prover()
+    } else {
+        builder
+    };
+    let preferred = builder.start().await.unwrap();
+    preferred.produce_enough_finalized_slots().await;
+    preferred.wait_for_sequencer_ready().await.unwrap();
+    (preferred, sequencer)
 }
 
 fn transfer(sender: &TestUser<S>, recipient: &TestUser<S>, generation: u64) -> RawTx {
@@ -154,7 +199,7 @@ async fn produce_blocks_until<F, Fut>(
 async fn run_side_by_side() -> SideBySide {
     let preferred_dir = tempdir_inside_codebase_dir();
     let standard_dir = tempdir_inside_codebase_dir();
-    let (genesis_params, users) = create_genesis_params();
+    let (genesis_params, preferred_operator, users) = create_genesis_params();
     let preferred_seq_config = &genesis_params.runtime.sequencer_registry.sequencer_config;
     let (preferred_da_address, sequencer_bond) = (
         preferred_seq_config.seq_da_address,
@@ -275,6 +320,8 @@ async fn run_side_by_side() -> SideBySide {
     SideBySide {
         preferred,
         standard,
+        preferred_operator,
+        preferred_sender: preferred_sender.clone(),
         preferred_tx_hash,
         standard_tx_hashes,
         preferred_tx_stream,
@@ -383,43 +430,15 @@ async fn preferred_sequencer_soft_confirms_non_preferred_txs() {
 /// rotation batch and leave the registry on the old address.
 #[tokio::test(flavor = "multi_thread")]
 async fn preferred_sequencer_keeps_publishing_after_rotating_its_own_da_address() {
-    let dir = tempdir_inside_codebase_dir();
-    let genesis_config = HighLevelOptimisticGenesisConfig::generate();
-    let sequencer = genesis_config.initial_sequencer.clone();
-    let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
+    let (preferred, sequencer) = start_preferred_node(false).await;
 
-    let preferred = RollupBuilder::<TestBlueprint>::new(
-        GenesisSource::CustomParams(GenesisParams { runtime }),
-        BlockProducingConfig::Manual,
-        TEST_FINALIZATION_BLOCKS,
-    )
-    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
-    .set_da_config(|c| c.sender_address = sequencer.da_address)
-    .start()
-    .await
-    .unwrap();
-    preferred.produce_enough_finalized_slots().await;
-    preferred.wait_for_sequencer_ready().await.unwrap();
-
-    let rotate = |generation| {
-        encode_call::<RT>(
-            &sequencer.user_info.private_key,
-            generation,
-            &TestRuntimeCall::SequencerRegistry(
-                sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
-                    old_da_address: sequencer.da_address,
-                    new_da_address: MockAddress::new([0x7a; 32]),
-                },
-            ),
-        )
-    };
-    let rotation_tx = accept_tx(preferred.api_client(), &rotate(0)).await;
+    let rotation_tx = accept_tx(preferred.api_client(), &rotate_da_address(&sequencer, 0)).await;
     preferred.force_close_batch().await.unwrap();
 
     // DA blocks are produced manually, so the rotation batch has not landed yet.
     let err = preferred
         .api_client()
-        .send_raw_tx_to_sequencer(&rotate(1))
+        .send_raw_tx_to_sequencer(&rotate_da_address(&sequencer, 1))
         .await
         .expect_err("the node must not soft-confirm after its DA address was rotated away");
     let sov_api_spec::Error::ErrorResponse(response) = err else {
@@ -452,35 +471,9 @@ async fn preferred_sequencer_keeps_publishing_after_rotating_its_own_da_address(
 /// readiness endpoint must not report it as ready.
 #[tokio::test(flavor = "multi_thread")]
 async fn preferred_sequencer_is_not_ready_after_rotating_its_own_da_address() {
-    let dir = tempdir_inside_codebase_dir();
-    let genesis_config = HighLevelOptimisticGenesisConfig::generate();
-    let sequencer = genesis_config.initial_sequencer.clone();
-    let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
+    let (preferred, sequencer) = start_preferred_node(false).await;
 
-    let preferred = RollupBuilder::<TestBlueprint>::new(
-        GenesisSource::CustomParams(GenesisParams { runtime }),
-        BlockProducingConfig::Manual,
-        TEST_FINALIZATION_BLOCKS,
-    )
-    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
-    .set_da_config(|c| c.sender_address = sequencer.da_address)
-    .start()
-    .await
-    .unwrap();
-    preferred.produce_enough_finalized_slots().await;
-    preferred.wait_for_sequencer_ready().await.unwrap();
-
-    let rotation = encode_call::<RT>(
-        &sequencer.user_info.private_key,
-        0,
-        &TestRuntimeCall::SequencerRegistry(
-            sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
-                old_da_address: sequencer.da_address,
-                new_da_address: MockAddress::new([0x7a; 32]),
-            },
-        ),
-    );
-    accept_tx(preferred.api_client(), &rotation).await;
+    accept_tx(preferred.api_client(), &rotate_da_address(&sequencer, 0)).await;
     preferred.force_close_batch().await.unwrap();
 
     assert!(
@@ -495,24 +488,7 @@ async fn preferred_sequencer_is_not_ready_after_rotating_its_own_da_address() {
 async fn preferred_sequencer_publishes_no_proofs_after_rotating_its_own_da_address() {
     use sov_rollup_interface::node::da::DaService;
 
-    let dir = tempdir_inside_codebase_dir();
-    let genesis_config = HighLevelOptimisticGenesisConfig::generate();
-    let sequencer = genesis_config.initial_sequencer.clone();
-    let runtime = <RT as Runtime<S>>::GenesisConfig::from_minimal_config(genesis_config.into());
-
-    let preferred = RollupBuilder::<TestBlueprint>::new(
-        GenesisSource::CustomParams(GenesisParams { runtime }),
-        BlockProducingConfig::Manual,
-        TEST_FINALIZATION_BLOCKS,
-    )
-    .set_config(|c| c.storage = sov_test_utils::test_rollup::StoragePath::Tmp(dir))
-    .set_da_config(|c| c.sender_address = sequencer.da_address)
-    .enable_prover()
-    .start()
-    .await
-    .unwrap();
-    preferred.produce_enough_finalized_slots().await;
-    preferred.wait_for_sequencer_ready().await.unwrap();
+    let (preferred, sequencer) = start_preferred_node(true).await;
 
     let produce_block = || async {
         preferred.da_service.produce_block_now().await.unwrap();
@@ -549,17 +525,7 @@ async fn preferred_sequencer_publishes_no_proofs_after_rotating_its_own_da_addre
         "attestations must reach DA before the rotation"
     );
 
-    let rotation = encode_call::<RT>(
-        &sequencer.user_info.private_key,
-        0,
-        &TestRuntimeCall::SequencerRegistry(
-            sov_test_utils::sov_sequencer_registry::CallMessage::UpdateDaAddress {
-                old_da_address: sequencer.da_address,
-                new_da_address: MockAddress::new([0x7a; 32]),
-            },
-        ),
-    );
-    accept_tx(preferred.api_client(), &rotation).await;
+    accept_tx(preferred.api_client(), &rotate_da_address(&sequencer, 0)).await;
     preferred.force_close_batch().await.unwrap();
 
     // Attestations admitted before the rotation may still be in flight.
@@ -574,4 +540,91 @@ async fn preferred_sequencer_publishes_no_proofs_after_rotating_its_own_da_addre
             "a proof was published at DA height {height} after the DA address was rotated away"
         );
     }
+}
+
+/// A rotation of the preferred sequencer's DA address can be submitted through another sequencer,
+/// which is the recovery path when the DA key is compromised. The preferred node executes that
+/// batch itself, so it must stop producing and keep running, as after its own rotation.
+#[tokio::test(flavor = "multi_thread")]
+async fn preferred_sequencer_stops_producing_after_rotation_through_standard_sequencer() {
+    use sov_modules_api::capabilities::TransactionAuthenticator;
+    use sov_rollup_interface::node::da::DaService;
+
+    let run = run_side_by_side().await;
+    let rotation = <RT as Runtime<S>>::Auth::encode_with_standard_auth(rotate_da_address(
+        &run.preferred_operator,
+        0,
+    ));
+    let rotation_hash = <RT as Runtime<S>>::Auth::compute_tx_hash(&rotation).unwrap();
+    // Posted from the standard sequencer's DA address directly: the standard sequencer node
+    // assembles a single batch per process, which `run_side_by_side` already used.
+    run.standard
+        .da_service
+        .send_transaction(&borsh::to_vec(&vec![rotation]).unwrap())
+        .await
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The preferred sequencer keeps producing batches until it refuses, so it has batches in
+    // flight when its DA address is rotated away. `run_side_by_side` used generation 0.
+    let generation = AtomicU64::new(1);
+    let next_transfer = || {
+        transfer(
+            &run.preferred_sender,
+            &run.preferred_operator.user_info,
+            generation.fetch_add(1, Ordering::Relaxed),
+        )
+    };
+    produce_blocks_until(
+        &run.preferred,
+        &run.standard,
+        "the preferred sequencer to refuse transactions because of the rotation",
+        || async {
+            match run
+                .preferred
+                .api_client()
+                .send_raw_tx_to_sequencer(&next_transfer())
+                .await
+            {
+                Ok(_) => {
+                    run.preferred.force_close_batch().await.unwrap();
+                    false
+                }
+                Err(error) => error.to_string().contains("rotated its DA address"),
+            }
+        },
+    )
+    .await;
+
+    produce_blocks_until(
+        &run.preferred,
+        &run.standard,
+        "the rotation to execute on the preferred node",
+        || async { ledger_tx(&run.preferred, &rotation_hash).await.is_some() },
+    )
+    .await;
+    assert_eq!(
+        ledger_tx(&run.preferred, &rotation_hash)
+            .await
+            .unwrap()
+            .receipt
+            .result,
+        TxReceiptResult::Successful,
+    );
+
+    // The node replays its unpublished batches on every state update. Let it process the slots
+    // after the rotation: `produce_blocks_until` fails if either node crashes meanwhile.
+    let slots_after_rotation = AtomicU64::new(0);
+    produce_blocks_until(
+        &run.preferred,
+        &run.standard,
+        "the preferred node to process slots after the rotation",
+        || std::future::ready(slots_after_rotation.fetch_add(1, Ordering::Relaxed) >= 5),
+    )
+    .await;
+    assert!(
+        !run.preferred.is_sequencer_ready().await,
+        "the preferred sequencer must stay not ready until it is restarted with the new key"
+    );
 }
