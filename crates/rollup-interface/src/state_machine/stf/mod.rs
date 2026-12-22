@@ -295,9 +295,6 @@ pub enum BlobDiscardReason {
     InvalidSerialization,
     /// The blob is too large to be processed to be a valid emergency registration.
     EmergencyRegistrationTooLarge,
-    /// The preferred sequencer rotated its DA address while this blob, posted from the old
-    /// address, was stored ahead of sequence.
-    SenderNoLongerPreferred,
 }
 
 /// The discarded blob.

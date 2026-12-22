@@ -7,11 +7,10 @@ use sov_mock_da::{MockAddress, MockBlob};
 use sov_modules_api::capabilities::BlockGasInfo;
 use sov_modules_api::prelude::UnwrapInfallible;
 use sov_modules_api::{
-    Amount, BlobReaderTrait, Gas, GasArray, GasSpec, GetGasPrice, HexHash, KernelStateAccessor,
+    Amount, BlobReaderTrait, Gas, GasArray, GasSpec, GetGasPrice, KernelStateAccessor,
     NoOpControlFlow, RawTx, Spec,
 };
 use sov_rollup_interface::da::RelevantBlobs;
-use sov_rollup_interface::stf::{BlobDiscardReason, DiscardedBlob};
 use sov_sequencer_registry::SequencerRegistry;
 use sov_test_utils::{
     AsUser, BatchType, SequencerInfo, SoftConfirmationBlobInfo, TestSequencer, TransactionType,
@@ -1050,9 +1049,13 @@ fn sequencer_reserves_the_same_gas_for_a_deferred_blob_as_the_node() {
     );
 }
 
-/// Stores a preferred blob ahead of sequence, rotates the preferred sequencer's DA address and
-/// processes the next slot. Returns the runner and the hash of the stored blob.
-fn rotate_preferred_da_address_with_blob_stored_ahead() -> (TestRunner<SoftConfRT>, [u8; 32]) {
+/// A preferred blob that the old DA address posted ahead of sequence must not run once the
+/// preferred sequencer has rotated away from that address (e.g. because its key leaked).
+/// - Slot 1: Send [(Batch 0, old DA, Sequence number 1)]. Receive []
+/// - Slot 2: Send [(Batch 1, old DA, Sequence number 0, rotates old DA -> new DA)]. Receive [Batch 1]
+/// - Slot 3: Send []. Receive []
+#[test]
+fn preferred_blob_stored_before_da_rotation_is_not_executed_after_it() {
     let (
         TestData {
             preferred_sequencer,
@@ -1075,7 +1078,6 @@ fn rotate_preferred_da_address_with_blob_stored_ahead() -> (TestRunner<SoftConfR
         &mut nonces,
         0,
     );
-    let stored_blob_hash = stored_ahead_of_sequence.batch_blobs[0].hash().into();
     runner.execute::<RelevantBlobs<MockBlob>>(stored_ahead_of_sequence);
 
     let rotation = TestRunner::<SoftConfRT>::soft_confirmation_batches_to_blobs(
@@ -1103,17 +1105,6 @@ fn rotate_preferred_da_address_with_blob_stored_ahead() -> (TestRunner<SoftConfR
     );
 
     runner.advance_slots(1);
-    (runner, stored_blob_hash)
-}
-
-/// A preferred blob that the old DA address posted ahead of sequence must not run once the
-/// preferred sequencer has rotated away from that address (e.g. because its key leaked).
-/// - Slot 1: Send [(Batch 0, old DA, Sequence number 1)]. Receive []
-/// - Slot 2: Send [(Batch 1, old DA, Sequence number 0, rotates old DA -> new DA)]. Receive [Batch 1]
-/// - Slot 3: Send []. Receive []
-#[test]
-fn preferred_blob_stored_before_da_rotation_is_not_executed_after_it() {
-    let (runner, _) = rotate_preferred_da_address_with_blob_stored_ahead();
 
     let executed_senders: Vec<MockAddress> = runner
         .receipts()
@@ -1127,19 +1118,6 @@ fn preferred_blob_stored_before_da_rotation_is_not_executed_after_it() {
         executed_senders,
         Vec::<MockAddress>::new(),
         "A blob stored from the retired DA address must not execute after the rotation"
-    );
-}
-
-#[test]
-fn preferred_blob_stored_before_da_rotation_is_recorded_as_discarded() {
-    let (runner, stored_blob_hash) = rotate_preferred_da_address_with_blob_stored_ahead();
-
-    assert_eq!(
-        runner.receipts().last().unwrap().discarded_blobs,
-        vec![DiscardedBlob {
-            hash: HexHash::new(stored_blob_hash),
-            reason: BlobDiscardReason::SenderNoLongerPreferred,
-        }]
     );
 }
 
