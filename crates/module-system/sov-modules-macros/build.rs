@@ -3,6 +3,7 @@ use std::{env, fs};
 
 fn main() -> anyhow::Result<()> {
     println!("cargo::rerun-if-env-changed=SOV_EXPAND_PROC_MACROS");
+    println!("cargo::rerun-if-env-changed=DOCS_RS");
 
     let constants_json_path = find_constants_manifest()?;
     if let Some(path) = constants_json_path {
@@ -14,6 +15,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 pub fn find_constants_manifest() -> anyhow::Result<Option<PathBuf>> {
+    // docs.rs builds each crate outside of any workspace, so there is no `constants.toml` to find.
+    if env::var_os("DOCS_RS").is_some() {
+        return Ok(Some(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("constants.toml"),
+        ));
+    }
+
     // The flag check is a workaround to <https://github.com/dtlnay/trybuild/issues/231>.
     // Despite trybuild being a crate to build tests, it won't set the `test` flag. It isn't
     // setting the `trybuild` flag properly either.
