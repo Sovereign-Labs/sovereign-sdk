@@ -1,5 +1,6 @@
 [package]
 name = "sov-rpc-eth-types"
+description = "Ethereum JSON-RPC error and log types used by the Sovereign SDK EVM support"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

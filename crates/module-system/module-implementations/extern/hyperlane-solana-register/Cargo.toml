@@ -1,5 +1,6 @@
 [package]
 name = "sov-hyperlane-register-module"
+description = "A Sovereign SDK module for registering Solana users on a rollup via Hyperlane"
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }

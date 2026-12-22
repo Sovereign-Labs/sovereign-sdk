@@ -1,5 +1,6 @@
 [package]
 name = "sov-kernels"
+description = "Kernel implementations for the Sovereign SDK, including basic and soft-confirmation kernels"
 version.workspace = true
 edition.workspace = true
 license = { workspace = true }

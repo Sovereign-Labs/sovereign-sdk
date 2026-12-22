@@ -1,5 +1,6 @@
 [package]
 name = "sov-ethereum"
+description = "Ethereum-compatible JSON-RPC interface for Sovereign SDK rollups"
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }

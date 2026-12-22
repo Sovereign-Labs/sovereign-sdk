@@ -1,5 +1,6 @@
 [package]
 name = "sovereign-web3"
+description = "Transaction building, signing and serialization for Sovereign SDK rollups"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

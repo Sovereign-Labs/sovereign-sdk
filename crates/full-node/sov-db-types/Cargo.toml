@@ -1,5 +1,6 @@
 [package]
 name = "sov-db-types"
+description = "Storage key types shared by the Sovereign SDK state and database crates"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

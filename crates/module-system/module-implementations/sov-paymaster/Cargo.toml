@@ -1,5 +1,6 @@
 [package]
 name = "sov-paymaster"
+description = "A Sovereign SDK module that allows third parties to pay for gas on behalf of users"
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }

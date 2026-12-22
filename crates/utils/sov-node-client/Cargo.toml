@@ -1,5 +1,6 @@
 [package]
 name = "sov-node-client"
+description = "HTTP client for interacting with Sovereign SDK rollup nodes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

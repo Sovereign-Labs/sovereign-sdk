@@ -1,5 +1,6 @@
 [package]
 name = "sov-capabilities"
+description = "Standard implementations of the runtime capabilities required by Sovereign SDK rollups"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

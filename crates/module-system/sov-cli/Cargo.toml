@@ -1,5 +1,6 @@
 [package]
 name = "sov-cli"
+description = "CLI wallet for managing keys and submitting transactions to Sovereign SDK rollups"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
