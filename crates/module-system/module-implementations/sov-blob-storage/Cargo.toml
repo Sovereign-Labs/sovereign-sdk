@@ -4,7 +4,8 @@ description = "A Sovereign SDK module for holding blobs from Data Availability L
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
-license = "Sovereign Permissionless Commercial License"
+license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 version = { workspace = true }
 readme = "README.md"

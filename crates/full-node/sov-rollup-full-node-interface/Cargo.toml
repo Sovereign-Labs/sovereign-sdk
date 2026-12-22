@@ -4,7 +4,8 @@ description = "Full-node coordination types shared between sov-stf-runner, sov-s
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
-license = "Sovereign Permissionless Commercial License"
+license = { workspace = true }
+license-file = { workspace = true }
 repository = { workspace = true }
 version = { workspace = true }
 publish = true
