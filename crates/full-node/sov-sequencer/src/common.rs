@@ -707,6 +707,13 @@ pub fn error_not_fully_synced(details: SequencerNotReadyDetails) -> ErrorObject 
                 details: Default::default(),
             };
         }
+        SequencerNotReadyDetails::NoPreferredSequencer => {
+            return ErrorObject {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "No preferred sequencer is registered. Cannot accept transactions.".to_string(),
+                details: Default::default(),
+            };
+        }
     };
     ErrorObject {
         status: StatusCode::SERVICE_UNAVAILABLE,

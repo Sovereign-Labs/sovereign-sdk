@@ -562,10 +562,11 @@ where
 
         // Only when a batch would have to be started, like `do_batch_start`: this runs for every
         // transaction and the registry read clones the checkpoint.
-        if !self.executor.has_in_progress_batch()
-            && self.registry_preferred_da_address() != Some(self.executor.da_address)
-        {
-            return Err(SequencerNotReadyDetails::PreferredSequencerDaAddressRotated);
+        if !self.executor.has_in_progress_batch() {
+            check_preferred_sequencer(
+                self.registry_preferred_da_address(),
+                self.executor.da_address,
+            )?;
         }
         Ok(())
     }
@@ -709,11 +710,15 @@ where
             }
         }
 
+        let Some(registry_da_address) = self.registry_preferred_da_address() else {
+            warn!("No preferred sequencer is registered. Cannot create a new batch.");
+            return Err(BatchCreationError::NoPreferredSequencer);
+        };
+
         // One of this node's own batches moved the preferred sequencer to another DA address.
         // That batch may not be on DA yet, so the node keeps publishing and only stops producing,
         // until the operator restarts it with the new DA signing key.
-        let registry_da_address = self.registry_preferred_da_address();
-        if registry_da_address != Some(self.executor.da_address) {
+        if registry_da_address != self.executor.da_address {
             warn!(
                 ?registry_da_address,
                 node_da_address = %self.executor.da_address,
@@ -1079,4 +1084,33 @@ where
             .publish_proof_blob(blob_id, proof_bytes, sequence_number)
             .await;
     }
+}
+
+fn check_preferred_sequencer<A: PartialEq>(
+    registered: Option<A>,
+    node: A,
+) -> Result<(), SequencerNotReadyDetails> {
+    match registered {
+        Some(address) if address == node => Ok(()),
+        Some(_) => Err(SequencerNotReadyDetails::PreferredSequencerDaAddressRotated),
+        None => Err(SequencerNotReadyDetails::NoPreferredSequencer),
+    }
+}
+
+#[test]
+fn preferred_sequencer_readiness() {
+    use crate::common::error_not_fully_synced;
+    use axum::http::StatusCode;
+
+    check_preferred_sequencer(Some(1), 1).unwrap();
+
+    let rotated = error_not_fully_synced(check_preferred_sequencer(Some(2), 1).unwrap_err());
+    assert_eq!(rotated.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(rotated.message.contains("rotated its DA address"));
+
+    let missing = error_not_fully_synced(check_preferred_sequencer(None, 1).unwrap_err());
+    assert_eq!(missing.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(missing
+        .message
+        .contains("No preferred sequencer is registered"));
 }

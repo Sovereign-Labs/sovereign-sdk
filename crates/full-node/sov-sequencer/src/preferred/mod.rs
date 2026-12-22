@@ -526,6 +526,11 @@ where
                             SequencerNotReadyDetails::PreferredSequencerDaAddressRotated,
                         ));
                     }
+                    BatchCreationError::NoPreferredSequencer => {
+                        return Err(error_not_fully_synced(
+                            SequencerNotReadyDetails::NoPreferredSequencer,
+                        ));
+                    }
                     BatchCreationError::PreferredSequencerAtStopHeight {
                         height_to_stop_at,
                         current_height,
@@ -1197,6 +1202,9 @@ pub enum BatchCreationError {
         "This node's DA address is no longer the preferred sequencer's. Cannot create a new batch."
     )]
     NotPreferredSequencer,
+    /// No preferred sequencer is registered.
+    #[error("No preferred sequencer is registered. Cannot create a new batch.")]
+    NoPreferredSequencer,
 }
 
 #[cfg(test)]
