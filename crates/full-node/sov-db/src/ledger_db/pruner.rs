@@ -151,15 +151,32 @@ impl LedgerDb {
 
         // Hash-indexed secondary rows have no range to delete, so they are visited per row.
         // This is what `max_slots` bounds.
+        //
+        // Each holds one number per hash and the last write wins, so a hash that a retained
+        // row also carries now names that row rather than the pruned one. Deleting it blind
+        // would drop the lookup for history that is still here, so the mapping is only
+        // removed while it still points into the range being deleted.
         for slot_number in from.slot.get()..to.slot.get() {
             let slot_number = SlotNumber::new(slot_number);
-            if let Some(slot) = reader.get::<SlotByNumber>(&slot_number)? {
+            let Some(slot) = reader.get::<SlotByNumber>(&slot_number)? else {
+                continue;
+            };
+            if reader
+                .get::<SlotByHash>(&slot.hash)?
+                .is_some_and(|mapped| mapped < to.slot)
+            {
                 batch.delete::<SlotByHash>(&slot.hash)?;
             }
         }
         for batch_number in from.batch.0..to.batch.0 {
             let batch_number = BatchNumber(batch_number);
-            if let Some(stored) = reader.get::<BatchByNumber>(&batch_number)? {
+            let Some(stored) = reader.get::<BatchByNumber>(&batch_number)? else {
+                continue;
+            };
+            if reader
+                .get::<BatchByHash>(&stored.hash)?
+                .is_some_and(|mapped| mapped < to.batch)
+            {
                 batch.delete::<BatchByHash>(&stored.hash)?;
             }
         }

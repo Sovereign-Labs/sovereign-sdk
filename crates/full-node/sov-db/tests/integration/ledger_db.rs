@@ -24,6 +24,8 @@ use sov_test_utils::TestTxReceiptContents;
 define_table_with_seek_key_codec!((EventByNumber) EventNumber => StoredEvent);
 define_table_with_seek_key_codec!((SlotByNumber) SlotNumber => sov_db::schema::types::StoredSlot);
 define_table_with_seek_key_codec!((TxByNumber) TxNumber => StoredTransaction);
+define_table_with_seek_key_codec!((SlotByHash) sov_db::schema::types::DbHash => SlotNumber);
+define_table_with_seek_key_codec!((BatchByHash) sov_db::schema::types::DbHash => sov_db::schema::types::BatchNumber);
 
 #[derive(Debug, serde::Deserialize)]
 struct TestEventKeyOnly;
@@ -677,6 +679,58 @@ async fn test_prune_up_to() {
         .unwrap()
         .is_some());
     assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+}
+
+/// A hash shared with retained history keeps its lookup.
+///
+/// `SlotByHash` and `BatchByHash` hold one number per hash and the last write wins, so when
+/// a pruned row and a retained row carry the same hash the mapping already names the
+/// retained one. Deleting it because the pruned row had that hash loses the lookup for
+/// history that is still here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_shared_with_retained_history_keeps_its_mapping() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    // Four slots, every one of them carrying the same slot hash and the same batch hash.
+    let shared = [7u8; 32];
+    for slot_num in 0..4 {
+        let mut block = MockBlock::default();
+        block.header.height = slot_num;
+        block.header.hash = MockHash(shared);
+        let mut slot = SlotCommit::<_, i32, TestTxReceiptContents>::new(block, vec![]);
+        slot.add_batch(BatchReceipt::<i32, TestTxReceiptContents> {
+            batch_hash: shared,
+            tx_receipts: vec![],
+            ignored_tx_receipts: vec![],
+            inner: 0,
+        });
+        storage_manager.commit(&ledger_db.materialize_slot(slot, b"state-root").unwrap());
+    }
+    assert_eq!(
+        db.get::<SlotByHash>(&shared).unwrap(),
+        Some(SlotNumber::new(3))
+    );
+    assert_eq!(
+        db.get::<BatchByHash>(&shared).unwrap(),
+        Some(sov_db::schema::types::BatchNumber(3))
+    );
+
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &[]).unwrap();
+
+    assert_eq!(
+        db.get::<SlotByHash>(&shared).unwrap(),
+        Some(SlotNumber::new(3)),
+        "the mapping names a retained slot and must survive"
+    );
+    assert_eq!(
+        db.get::<BatchByHash>(&shared).unwrap(),
+        Some(sov_db::schema::types::BatchNumber(3)),
+        "the mapping names a retained batch and must survive"
+    );
 }
 
 /// Emptying a table must not restart its numbering.
