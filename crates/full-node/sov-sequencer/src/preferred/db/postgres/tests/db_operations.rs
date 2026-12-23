@@ -386,3 +386,9 @@ fn batch_to_store(sequence_number: SequenceNumber) -> BatchToStore {
         visible_slots_to_advance: NonZero::new(3).unwrap(),
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_query_that_never_answers_fails_with_a_retryable_error() {
+    let result: Result<(), sqlx::Error> = with_query_timeout(std::future::pending()).await;
+    assert!(matches!(result, Err(sqlx::Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut));
+}

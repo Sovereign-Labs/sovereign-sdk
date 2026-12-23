@@ -4,6 +4,8 @@ mod tests;
 use crate::preferred::db::FailedOperation;
 use crate::PreferredProofDataBytes;
 use anyhow::{anyhow, Result};
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -63,6 +65,23 @@ macro_rules! run_with_retries {
             }
         }
     };
+}
+
+// Without this, a query on a connection that stopped answering never returns, and the caller
+// never reaches the retry in `run_with_retries!`.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn with_query_timeout<T, E: From<io::Error>>(
+    query: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    match tokio::time::timeout(QUERY_TIMEOUT, query).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Postgres query did not finish within {QUERY_TIMEOUT:?}"),
+        )
+        .into()),
+    }
 }
 
 impl PostgresBackend {
@@ -434,8 +453,9 @@ impl DbBackend for PostgresBackend {
         // a successful-but-unacknowledged write are harmless.
         let result = run_with_retries!(
             &self.backoff_policy,
-            sqlx::query(
-                "
+            with_query_timeout(
+                sqlx::query(
+                    "
             WITH batch_insert AS (
                 INSERT INTO in_progress_batch (sequence_number, borsh_value)
                 SELECT $1, $2
@@ -452,11 +472,12 @@ impl DbBackend for PostgresBackend {
                 WHERE event_type IN ('batch_start', 'batch_end', 'new_proof')
             DO UPDATE SET data = EXCLUDED.data;
             "
-            )
-            .bind(i64::try_from(batch_to_store.sequence_number)?)
-            .bind::<&[u8]>(blob_data.as_ref())
-            .bind(&self.node_id)
-            .execute(&self.pool),
+                )
+                .bind(i64::try_from(batch_to_store.sequence_number)?)
+                .bind::<&[u8]>(blob_data.as_ref())
+                .bind(&self.node_id)
+                .execute(&self.pool)
+            ),
             "postgres_db_backend_begin_rollup_block"
         )?;
 
@@ -489,9 +510,10 @@ impl DbBackend for PostgresBackend {
             .collect::<Vec<_>>();
         let txs_refs: Vec<&[u8]> = txs.iter().map(|t| t.as_slice()).collect();
 
-        let result = run_with_retries!(
+        let result =
+            run_with_retries!(
             &self.backoff_policy,
-            sqlx::query::<Postgres>(
+            with_query_timeout(sqlx::query::<Postgres>(
                 "INSERT INTO events (sequence_number, event_type, index_in_batch, hash, data)
                 SELECT *
                     FROM UNNEST(
@@ -512,7 +534,7 @@ impl DbBackend for PostgresBackend {
             .bind(&hashes[..])
             .bind(&txs_refs[..])
             .bind(&self.node_id)
-            .execute(&self.pool),
+            .execute(&self.pool)),
             "postgres_db_backend_add_tx"
         )?;
 
@@ -535,9 +557,10 @@ impl DbBackend for PostgresBackend {
     ) -> anyhow::Result<(), DbError> {
         // Serialize the full FullyBakedTx (including sequencing_data) to preserve metadata
         let tx_serialized = borsh::to_vec(&tx)?;
-        let result = run_with_retries!(
+        let result =
+            run_with_retries!(
             &self.backoff_policy,
-            sqlx::query::<Postgres>(
+            with_query_timeout(sqlx::query::<Postgres>(
                 "INSERT INTO events (sequence_number, event_type, index_in_batch, hash, data)
                     SELECT $1, 'transaction', $2, $3, $4
                 WHERE is_leader($5)
@@ -550,7 +573,7 @@ impl DbBackend for PostgresBackend {
             .bind::<&[u8]>(hash.as_ref())
             .bind(&tx_serialized)
             .bind(&self.node_id)
-            .execute(&self.pool),
+            .execute(&self.pool)),
             "postgres_db_backend_add_tx"
         )?;
 
@@ -575,8 +598,9 @@ impl DbBackend for PostgresBackend {
         // (or upsert) the batch_end event even though in_progress_batch is already gone.
         let result = run_with_retries!(
             &self.backoff_policy,
-            sqlx::query(
-                "WITH leader_check AS (
+            with_query_timeout(
+                sqlx::query(
+                    "WITH leader_check AS (
                     SELECT 1 WHERE is_leader($3)
                 ),
                 batch_delete AS (
@@ -590,11 +614,12 @@ impl DbBackend for PostgresBackend {
                 ON CONFLICT (sequence_number, event_type)
                     WHERE event_type IN ('batch_start', 'batch_end', 'new_proof')
                 DO UPDATE SET data = EXCLUDED.data",
-            )
-            .bind(i64::try_from(sequence_number)?)
-            .bind::<&[u8]>(blob_data.as_ref())
-            .bind(&self.node_id)
-            .execute(&self.pool),
+                )
+                .bind(i64::try_from(sequence_number)?)
+                .bind::<&[u8]>(blob_data.as_ref())
+                .bind(&self.node_id)
+                .execute(&self.pool)
+            ),
             "postgres_db_backend_end_rollup_block"
         )?;
 
@@ -611,7 +636,7 @@ impl DbBackend for PostgresBackend {
     async fn prune(&mut self, up_to_including: SequenceNumber) -> Result<(), DbError> {
         let outcome = run_with_retries!(
             &self.backoff_policy,
-            self.prune_inner(up_to_including),
+            with_query_timeout(self.prune_inner(up_to_including)),
             "postgres_db_backend_prune"
         )?;
 
@@ -659,8 +684,9 @@ impl DbBackend for PostgresBackend {
         // a successful-but-unacknowledged write are harmless.
         let result = run_with_retries!(
             &self.backoff_policy,
-            sqlx::query(
-                "
+            with_query_timeout(
+                sqlx::query(
+                    "
                 WITH blob_insert AS (
                     INSERT INTO proof_blobs (sequence_number, borsh_value)
                     SELECT $1, $2
@@ -675,11 +701,12 @@ impl DbBackend for PostgresBackend {
                 ON CONFLICT (sequence_number, event_type)
                     WHERE event_type IN ('batch_start', 'batch_end', 'new_proof')
                 DO UPDATE SET data = EXCLUDED.data",
-            )
-            .bind(i64::try_from(sequence_number)?)
-            .bind::<&[u8]>(blob_data.as_ref())
-            .bind(&self.node_id)
-            .execute(&self.pool),
+                )
+                .bind(i64::try_from(sequence_number)?)
+                .bind::<&[u8]>(blob_data.as_ref())
+                .bind(&self.node_id)
+                .execute(&self.pool)
+            ),
             "postgres_db_backend_add_proof_blob"
         )?;
 
