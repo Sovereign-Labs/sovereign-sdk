@@ -187,6 +187,28 @@ impl<Da: DaService> DaServiceWithCachedFinalizedHeaders<Da> {
     }
 }
 
+#[cfg(test)]
+impl<Da: DaService> DaServiceWithCachedFinalizedHeaders<Da> {
+    /// Waits until the finalized-header watch reaches the DA service's current height.
+    /// The watch is seeded at construction; this does not wait for recent-header cache insertion.
+    pub(crate) async fn wait_until_caught_up(&self) -> anyhow::Result<()> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let target = self
+            .da_service
+            .get_last_finalized_block_header()
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?
+            .height();
+        let mut receiver = self.last_finalized.clone();
+        tokio::time::timeout(TIMEOUT, receiver.wait_for(|h| h.height() >= target))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Cached finalized header did not reach height {target}")
+            })??;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct FinalizedDaHeadersCacheContainer<Da: DaService> {
     recent_headers: std::sync::RwLock<BTreeMap<u64, <Da::Spec as DaSpec>::BlockHeader>>,
@@ -319,6 +341,35 @@ mod tests {
     use sov_mock_da::storable::StorableMockDaService;
     use std::time::Duration;
 
+    async fn wait_for_cached_header(
+        cache: &DaServiceWithCachedFinalizedHeaders<StorableMockDaService>,
+        height: u64,
+    ) {
+        let mut finalized = cache.last_finalized.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while cache.headers_cache.get_block_header_at(height).is_none() {
+                finalized
+                    .changed()
+                    .await
+                    .expect("background header task stopped before caching the header");
+            }
+        })
+        .await
+        .expect("background header task did not cache the requested header");
+    }
+
+    async fn wait_until_task_finished(
+        cache: &DaServiceWithCachedFinalizedHeaders<StorableMockDaService>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cache.finalized_headers_task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background header task did not finish");
+    }
+
     #[tokio::test]
     async fn test_last_finalized_header_is_cached() -> anyhow::Result<()> {
         let da_service = StorableMockDaService::new_in_memory(Default::default(), 0).await;
@@ -342,7 +393,7 @@ mod tests {
         // If/when background task will switch to subscription, this test is going to break.
         let cached_header = cache.get_last_finalized_block_header()?;
         assert_eq!(cached_header.height(), 5);
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        cache.wait_until_caught_up().await?;
         let cached_header = cache.get_last_finalized_block_header()?;
         assert_eq!(cached_header.height(), 6);
         da_service.send_transaction(&[3; 32]).await.await??;
@@ -368,13 +419,13 @@ mod tests {
         )
         .await?;
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_cached_header(&cache, 10).await;
 
-        let header_5 = cache.get_block_header_at(5).await?;
-        assert_eq!(header_5.height(), 5);
-
-        let header_9 = cache.get_block_header_at(9).await?;
-        assert_eq!(header_9.height(), 9);
+        // A cache hit must succeed even when a fallback to the DA service would fail.
+        da_service.set_fail_after_n_calls(0).await;
+        assert!(da_service.get_block_header_at(10).await.is_err());
+        let header = cache.get_block_header_at(10).await?;
+        assert_eq!(header.height(), 10);
 
         secondary_shutdown_controller.shutdown();
         Ok(())
@@ -383,11 +434,6 @@ mod tests {
     #[tokio::test]
     async fn test_cache_eviction() -> anyhow::Result<()> {
         let da_service = StorableMockDaService::new_in_memory(Default::default(), 0).await;
-
-        // Produce more blocks than MAX_RECENT_HEADERS
-        for _ in 0..110 {
-            da_service.send_transaction(&[1; 32]).await.await??;
-        }
 
         let secondary_shutdown_controller = SecondaryShutdownController::new();
         let da_service = Arc::new(da_service);
@@ -398,19 +444,23 @@ mod tests {
         )
         .await?;
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Let the background poller cache every height, so the next insertion must evict
+        // an older header rather than merely populate an empty cache with the DA tip.
+        let last_height = MAX_RECENT_HEADERS as u64 + 1;
+        for height in 1..=last_height {
+            da_service.send_transaction(&[1; 32]).await.await??;
+            wait_for_cached_header(&cache, height).await;
+        }
 
-        // Cache should have at most MAX_RECENT_HEADERS entries
-        let cache_size = cache
+        let cached_heights: Vec<_> = cache
             .headers_cache
             .recent_headers
             .read()
             .expect(RECENT_HEADERS_POISONED)
-            .len();
-        assert!(
-            cache_size <= MAX_RECENT_HEADERS,
-            "Cache size {cache_size} exceeds MAX_RECENT_HEADERS {MAX_RECENT_HEADERS}"
-        );
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(cached_heights, (2..=last_height).collect::<Vec<_>>());
 
         secondary_shutdown_controller.shutdown();
         Ok(())
@@ -436,8 +486,7 @@ mod tests {
 
         secondary_shutdown_controller.shutdown();
 
-        // Wait a bit for the task to finish
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_until_task_finished(&cache).await;
 
         assert!(cache.finalized_headers_task.is_finished());
 
@@ -528,8 +577,7 @@ mod tests {
         // Abort the background task to simulate failure
         cache.finalized_headers_task.abort();
 
-        // Wait for it to finish
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_until_task_finished(&cache).await;
 
         // Trying to get the last finalized header should now fail
         let result = cache.get_last_finalized_block_header();
