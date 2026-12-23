@@ -1,4 +1,5 @@
 use std::num::NonZero;
+use std::time::Duration;
 
 use rockbound::cache::delta_reader::DeltaReader;
 use sov_blob_sender::BlobInternalId;
@@ -19,6 +20,7 @@ use crate::preferred::{PreferredBlobToReplay, PreferredProofToReplay};
 use crate::{PreferredProofDataBytes, SlotNumber};
 
 const MAX_EXECUTOR_EVENT_QUEUE_DEPTH: usize = 1000;
+const BLOCKED_SEND_WARN_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct ExecutorEventsSender<S: Spec, Rt: Runtime<S>> {
     events_sender: mpsc::Sender<ExecutorEvent<S, Rt>>,
@@ -64,7 +66,18 @@ impl<S: Spec, Rt: Runtime<S>> ExecutorEventsSender<S, Rt> {
                     "Executor event channel is full. Blocking until it becomes available again."
                 );
                 let started_blocking = std::time::Instant::now();
-                if self.events_sender.send(event).await.is_err() {
+                let send = self.events_sender.send(event);
+                tokio::pin!(send);
+                let sent = loop {
+                    match tokio::time::timeout(BLOCKED_SEND_WARN_INTERVAL, &mut send).await {
+                        Ok(sent) => break sent,
+                        Err(_) => tracing::warn!(
+                            blocked_for = ?started_blocking.elapsed(),
+                            "Executor event channel is still full. The side effects task is not keeping up, so the sequencer is stalled."
+                        ),
+                    }
+                };
+                if sent.is_err() {
                     self.shutdown_on_error().await;
                 };
                 metrics.blocked_for_us = started_blocking.elapsed().as_micros() as u64;
