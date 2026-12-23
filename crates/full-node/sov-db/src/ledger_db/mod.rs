@@ -28,6 +28,20 @@ use crate::schema::types::{
 };
 use crate::DbOptions;
 
+/// The range covering every key in `EventCountByKey`, given its largest.
+///
+/// `collect_in_range` excludes its upper bound, so reaching the largest key means stepping
+/// one byte past it. Shared because the pruner enumerates the same index to clear
+/// `EventByKey` without scanning it.
+pub(crate) fn event_key_range(
+    max_key: &sov_rollup_interface::stf::EventKey,
+) -> std::ops::Range<sov_rollup_interface::stf::EventKey> {
+    use sov_rollup_interface::stf::EventKey;
+    let mut upper = max_key.inner().clone();
+    upper.push(0x00);
+    EventKey::new(&[])..EventKey::new(&upper)
+}
+
 /// Helper functions to query from events.
 pub mod event_helper;
 pub mod pruner;
@@ -258,7 +272,6 @@ pub struct LedgerDb {
     db: Arc<RwLock<DeltaReader>>,
     notification_service: LedgerNotificationService,
 }
-
 
 impl LedgerDb {
     const DB_PATH_SUFFIX: &'static str = "ledger";

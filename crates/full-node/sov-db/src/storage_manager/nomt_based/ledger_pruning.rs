@@ -10,15 +10,22 @@ use crate::config::LedgerPrunerConfig;
 use crate::ledger_db::pruner::LedgerPruneStats;
 use crate::ledger_db::LedgerDb;
 
-/// Never prune right behind the tip, however small `slots_to_keep` is: a reader walking
-/// towards the head must still find what it is reaching for. The sequencer store keeps the
-/// same margin for the same reason (`PRUNING_LAG` in `sov-sequencer`), and losing it there
-/// crash-looped a replica.
+/// Never prune right behind the tip, however small `slots_to_keep` is.
+///
+/// The preferred sequencer backfills from the ledger for whatever its cache does not hold, so
+/// `get_next_chunk` and `list_events` read the slots immediately behind the head; deleting
+/// those out from under them turns an ordinary read into a pruned-history error. The
+/// sequencer's own store keeps a margin behind its tip for the same reason, though
+/// `PRUNING_LAG` there counts sequence numbers in that store rather than ledger slots.
 pub(super) const MIN_PRUNING_LAG: u64 = 10;
 
 type CollectJob = JoinHandle<anyhow::Result<(SchemaBatch, LedgerPruneStats)>>;
 
 /// Drives ledger pruning from `finalize`.
+///
+/// The `in_flight` / `last_finish_at_height` pacing mirrors `PruningController`, which does
+/// the same job for state pruning; the two have to stay in step. This one additionally tracks
+/// compaction and whether the last pass left work behind.
 ///
 /// The reads happen on a background thread and only the batch write lands on the finalize
 /// path, so a cold ledger slows pruning down rather than block production. Compaction, which

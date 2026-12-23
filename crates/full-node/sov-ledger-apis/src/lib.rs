@@ -289,9 +289,7 @@ where
             .await
         {
             Ok(Some(batch_response)) => Ok(Batch::new(batch_response, batch_number).into()),
-            Ok(None) => {
-                Err(missing_row(&state.ledger, "Batch", batch_number.into(), |f| f.batch).await)
-            }
+            Ok(None) => Err(missing_row(&state.ledger, "Batch", batch_number, |f| f.batch).await),
             Err(err) => Err(errors::database_error_response_500(err)),
         }
     }
@@ -310,9 +308,7 @@ where
             .await
         {
             Ok(Some(tx_response)) => Ok(Transaction::new(tx_response, tx_number).into()),
-            Ok(None) => {
-                Err(missing_row(&state.ledger, "Transaction", tx_number.into(), |f| f.tx).await)
-            }
+            Ok(None) => Err(missing_row(&state.ledger, "Transaction", tx_number, |f| f.tx).await),
             Err(err) => Err(errors::database_error_response_500(err)),
         }
     }
@@ -352,9 +348,7 @@ where
             .await
         {
             Ok(Some(event_response)) => Ok(event_response.into()),
-            Ok(None) => {
-                Err(missing_row(&state.ledger, "Event", event_number.into(), |f| f.event).await)
-            }
+            Ok(None) => Err(missing_row(&state.ledger, "Event", event_number, |f| f.event).await),
             Err(err) => Err(errors::database_error_response_500(err)),
         }
     }
@@ -1210,6 +1204,26 @@ impl TryFrom<AggregatedProofResponse> for AggregatedProof {
     }
 }
 
+/// Chooses between "never existed" and "pruned" for a missing number-indexed row. The floor
+/// costs a read, so it is only consulted once a lookup has already come back empty.
+async fn missing_row<T>(
+    ledger: &T,
+    resource: &str,
+    requested: u64,
+    oldest: impl Fn(&LedgerFloor) -> u64,
+) -> Response
+where
+    T: LedgerStateProvider + Send + Sync,
+{
+    match ledger.pruned_floor().await {
+        Ok(Some(floor)) if requested < oldest(&floor) => {
+            errors::gone_410(resource, requested, oldest(&floor))
+        }
+        Ok(_) => errors::not_found_404(resource, requested),
+        Err(err) => errors::database_error_response_500(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,25 +1235,5 @@ mod tests {
             NumberOrHash::Hash(HexHash::new([0; 32])).to_string(),
             "0x0000000000000000000000000000000000000000000000000000000000000000",
         );
-    }
-}
-
-/// Chooses between "never existed" and "pruned" for a missing number-indexed row. The floor
-/// costs a read, so it is only consulted once a lookup has already come back empty.
-async fn missing_row<T>(
-    ledger: &T,
-    resource: &str,
-    requested: u64,
-    oldest: impl Fn(&LedgerFloor) -> u64,
-) -> Response
-where
-    T: LedgerStateProvider + Clone + Send + Sync + 'static,
-{
-    match ledger.pruned_floor().await {
-        Ok(Some(floor)) if requested < oldest(&floor) => {
-            errors::gone_410(resource, requested, oldest(&floor))
-        }
-        Ok(_) => errors::not_found_404(resource, requested),
-        Err(err) => errors::database_error_response_500(err),
     }
 }

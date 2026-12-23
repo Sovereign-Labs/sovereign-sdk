@@ -522,6 +522,11 @@ mod tests {
         );
         // State pruning is a separate decision and must not be switched on by this section.
         assert_eq!(configured.pruner, PrunerConfig::Off);
+
+        // The other half of the round trip: what we serialize has to parse back the same.
+        let reserialized: RollupDbConfig =
+            toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(reserialized, configured);
     }
 
     /// A config still carrying the deprecated flat `pruner_*` keys must fail to deserialize

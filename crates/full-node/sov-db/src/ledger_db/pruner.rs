@@ -76,9 +76,12 @@ impl LedgerDb {
     /// slots per call. Resumes from the recorded floor, so a caller drains a backlog by
     /// re-invoking while `more_to_prune` is set.
     ///
+    /// The node does not take this path: it runs [`Self::collect_prune_batch`] on a background
+    /// thread and writes the result itself, to keep the reads off `finalize`.
+    ///
     /// Bounding the pass bounds the write batch. The number-indexed tables go in a handful of
     /// range deletes however wide the range, but the hash-indexed slot and batch rows are one
-    /// delete each, and a mainnet-sized ledger holds millions of them.
+    /// delete each.
     ///
     /// `TxByHash` is deliberately left behind: it is keyed by hash, so there is no range to
     /// delete and clearing it would mean reading every pruned transaction. It therefore names
@@ -150,7 +153,9 @@ impl LedgerDb {
         let mut batch = SchemaBatch::new();
 
         // Hash-indexed secondary rows have no range to delete, so they are visited per row.
-        // This is what `max_slots` bounds.
+        // This is what `max_slots` bounds. Point reads rather than one range scan on purpose:
+        // `DeltaReader` only offers `collect_in_range`, which would hold every row in the
+        // range at once, and these reads are off the finalize path anyway.
         //
         // Each holds one number per hash and the last write wins, so a hash that a retained
         // row also carries now names that row rather than the pruned one. Deleting it blind
@@ -256,12 +261,7 @@ impl LedgerDb {
         let Some((max_key, _)) = reader.get_largest::<EventCountByKey>()? else {
             return Ok(Vec::new());
         };
-        // `collect_in_range`'s upper bound is exclusive, so step past the largest key.
-        let mut upper = max_key.inner().clone();
-        upper.push(0x00);
-        reader.collect_in_range::<EventCountByKey, EventKey>(
-            EventKey::new(&[])..EventKey::new(&upper),
-        )
+        reader.collect_in_range::<EventCountByKey, EventKey>(super::event_key_range(&max_key))
     }
 
     /// Walks a slot down to the first batch, transaction and event that belong to it. Each

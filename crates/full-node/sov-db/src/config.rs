@@ -195,8 +195,9 @@ pub fn default_retained_event_keys() -> Vec<String> {
 
 /// Default slots removed per ledger prune pass when `max_slots_per_pass` is omitted.
 ///
-/// A pass runs inline on finalize, so it is sized to stay short: one slot row and roughly one
-/// batch row are read per slot removed.
+/// The reads run on a background thread, so this sizes the write batch rather than the scan:
+/// the number-indexed tables go in a few range deletes however wide the range, but each slot
+/// removed contributes a hash-indexed slot row and roughly one batch row, one delete each.
 pub fn default_max_slots_per_prune_pass() -> NonZeroU64 {
     NonZeroU64::new(1_000).expect("1_000 is non-zero")
 }

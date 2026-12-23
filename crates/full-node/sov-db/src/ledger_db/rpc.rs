@@ -205,10 +205,7 @@ impl LedgerRpcReader {
         let Some((max_key, _)) = self.db.get_largest_async::<EventCountByKey>().await? else {
             return Ok(Vec::new());
         };
-        let mut upper_bytes = max_key.inner().clone();
-        // range query is exclusive, add a byte so we get the max key as well
-        upper_bytes.push(0x00);
-        let range = EventKey::new(&[])..EventKey::new(&upper_bytes);
+        let range = super::event_key_range(&max_key);
         let entries = self
             .db
             .collect_in_range_async::<EventCountByKey, EventKey>(range)
