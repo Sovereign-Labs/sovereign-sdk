@@ -9,14 +9,18 @@ use sov_rollup_interface::node::ledger_api::LedgerFloor;
 use sov_rollup_interface::stf::EventKey;
 
 use crate::schema::tables::{
-    BatchByHash, BatchByNumber, EventByKey, EventByNumber, EventCountByKey, SlotByHash,
-    SlotByNumber, TxByNumber,
+    BatchByHash, BatchByNumber, EventByKey, EventByNumber, EventCountByKey, LedgerPruningFloor,
+    SlotByHash, SlotByNumber, TxByNumber,
 };
-use crate::schema::types::{BatchNumber, EventKeyNumber, EventNumber, TxNumber};
+use crate::schema::types::{
+    BatchNumber, EventKeyNumber, EventNumber, LedgerPruningFloorSingleton, StoredLedgerFloor,
+    TxNumber,
+};
 
-use super::{LedgerDb, LEDGER_PRUNED_UP_TO_ID};
+use super::LedgerDb;
 
-/// What one prune pass deleted, for logging and metrics.
+/// What one prune pass deleted. The counts are for logging and metrics; `more_to_prune` is
+/// what the caller loops on.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LedgerPruneStats {
     /// Slots removed.
@@ -28,38 +32,29 @@ pub struct LedgerPruneStats {
     /// Events removed.
     pub events: u64,
     /// The pass stopped at `max_slots` rather than reaching the cutoff, so another is due.
+    /// Drives the caller's drain loop rather than reporting anything.
     pub more_to_prune: bool,
-}
-
-/// The number-indexed cutoffs implied by a slot cutoff: the first entry of each kind that
-/// belongs to a retained slot.
-pub(crate) struct Cutoffs {
-    pub(crate) slot: SlotNumber,
-    pub(crate) batch: BatchNumber,
-    pub(crate) tx: TxNumber,
-    pub(crate) event: EventNumber,
 }
 
 impl LedgerDb {
     /// The oldest slot still present, or `None` if nothing has been pruned.
     pub fn pruned_up_to(db: &DB) -> anyhow::Result<Option<SlotNumber>> {
-        db.get::<crate::schema::tables::StfInfoMetadata>(&LEDGER_PRUNED_UP_TO_ID)
+        Ok(db
+            .get::<LedgerPruningFloor>(&LedgerPruningFloorSingleton)?
+            .map(|floor| floor.slot))
     }
 
-    /// The oldest slot, batch, transaction and event still held, resolved from the recorded
-    /// floor. `None` until history has been pruned.
+    /// The oldest slot, batch, transaction and event still held. One read: the floor is
+    /// recorded by the pass that pruned to it, not re-derived from rows that pass deleted.
     pub fn ledger_floor(reader: &DeltaReader) -> anyhow::Result<Option<LedgerFloor>> {
-        let Some(slot) =
-            reader.get::<crate::schema::tables::StfInfoMetadata>(&LEDGER_PRUNED_UP_TO_ID)?
-        else {
-            return Ok(None);
-        };
-        Ok(Self::resolve_cutoffs(reader, slot)?.map(|c| LedgerFloor {
-            slot: c.slot.get(),
-            batch: c.batch.0,
-            tx: c.tx.0,
-            event: c.event.0,
-        }))
+        Ok(reader
+            .get::<LedgerPruningFloor>(&LedgerPruningFloorSingleton)?
+            .map(|floor| LedgerFloor {
+                slot: floor.slot.get(),
+                batch: floor.batch.0,
+                tx: floor.tx.0,
+                event: floor.event.0,
+            }))
     }
 
     /// Deletes slots, batches, transactions and events below `cutoff`, at most `max_slots`
@@ -71,10 +66,10 @@ impl LedgerDb {
     /// delete each, and a mainnet-sized ledger holds millions of them.
     ///
     /// `TxByHash` is deliberately left behind: it is keyed by hash, so there is no range to
-    /// delete and clearing it would mean reading every pruned transaction. A lookup for a
-    /// pruned hash resolves to a transaction number whose row is gone, which the API reports
-    /// as not found. `EventCountByKey` is likewise left alone, making those counts lifetime
-    /// totals rather than a count of stored rows.
+    /// delete and clearing it would mean reading every pruned transaction. It therefore names
+    /// inclusions that no longer exist, which is why `get_tx_by_hash` walks all of a hash's
+    /// numbers rather than trusting the first. `EventCountByKey` is likewise left alone,
+    /// making those counts lifetime totals rather than a count of stored rows.
     pub fn prune_up_to(
         db: Arc<DB>,
         cutoff: SlotNumber,
@@ -102,19 +97,39 @@ impl LedgerDb {
         anyhow::ensure!(max_slots > 0, "max_slots must be at least 1");
         let reader = DeltaReader::new(db, Vec::new());
 
-        let Some((oldest, _)) = reader.get_smallest::<SlotByNumber>()? else {
-            return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
+        // Where the last pass stopped, which is exactly what it deleted up to. Falling back
+        // to the oldest slot still present only covers the first pass ever: afterwards the
+        // rows this would read are the ones earlier passes removed, and the batch, tx and
+        // event ends in particular are no longer derivable from them.
+        let from = match reader.get::<LedgerPruningFloor>(&LedgerPruningFloorSingleton)? {
+            Some(floor) => floor,
+            None => {
+                let Some((oldest, _)) = reader.get_smallest::<SlotByNumber>()? else {
+                    return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
+                };
+                let Some(from) = Self::resolve_cutoffs(&reader, oldest)? else {
+                    return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
+                };
+                from
+            }
         };
-        if cutoff <= oldest {
+        if cutoff <= from.slot {
             return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
         }
-        let target = cutoff.min(SlotNumber::new(oldest.get().saturating_add(max_slots)));
+        let target = cutoff.min(SlotNumber::new(from.slot.get().saturating_add(max_slots)));
 
-        let (Some(from), Some(to)) = (
-            Self::resolve_cutoffs(&reader, oldest)?,
-            Self::resolve_cutoffs(&reader, target)?,
-        ) else {
+        let Some(to) = Self::resolve_cutoffs(&reader, target)? else {
             return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
+        };
+        // `resolve_cutoffs` walks a slot down to its first batch, transaction and event, and
+        // a slot that carries none of them borrows the end of the last row that exists. Once
+        // those rows are themselves pruned that lookup reads zero, so a floor is only ever
+        // raised, never lowered.
+        let to = StoredLedgerFloor {
+            slot: to.slot.max(from.slot),
+            batch: to.batch.max(from.batch),
+            tx: to.tx.max(from.tx),
+            event: to.event.max(from.event),
         };
 
         let mut batch = SchemaBatch::new();
@@ -166,7 +181,7 @@ impl LedgerDb {
             )?;
         }
 
-        batch.put::<crate::schema::tables::StfInfoMetadata>(&LEDGER_PRUNED_UP_TO_ID, &to.slot)?;
+        batch.put::<LedgerPruningFloor>(&LedgerPruningFloorSingleton, &to)?;
 
         let stats = LedgerPruneStats {
             slots: to.slot.get() - from.slot.get(),
@@ -185,8 +200,8 @@ impl LedgerDb {
     fn retained_event_numbers(
         reader: &DeltaReader,
         retain_event_keys: &[EventKey],
-        from: &Cutoffs,
-        to: &Cutoffs,
+        from: &StoredLedgerFloor,
+        to: &StoredLedgerFloor,
     ) -> anyhow::Result<Vec<EventNumber>> {
         let mut numbers = Vec::new();
         for key in retain_event_keys {
@@ -225,7 +240,7 @@ impl LedgerDb {
     pub(crate) fn resolve_cutoffs(
         reader: &DeltaReader,
         slot_number: SlotNumber,
-    ) -> anyhow::Result<Option<Cutoffs>> {
+    ) -> anyhow::Result<Option<StoredLedgerFloor>> {
         let Some(slot) = reader.get::<SlotByNumber>(&slot_number)? else {
             return Ok(None);
         };
@@ -253,7 +268,7 @@ impl LedgerDb {
             },
         };
 
-        Ok(Some(Cutoffs {
+        Ok(Some(StoredLedgerFloor {
             slot: slot_number,
             batch,
             tx,

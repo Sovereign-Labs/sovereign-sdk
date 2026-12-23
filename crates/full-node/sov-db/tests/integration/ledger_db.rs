@@ -571,6 +571,17 @@ fn create_slot_schema_batch(slot_num: u64, ledger_db: &LedgerDb) -> SchemaBatch 
         .unwrap()
 }
 
+/// A slot carrying no batches at all, which is what empties the number-indexed tables when
+/// every slot in the retained window looks like this.
+fn create_empty_slot_schema_batch(slot_num: u64, ledger_db: &LedgerDb) -> SchemaBatch {
+    let mut block = MockBlock::default();
+    block.header.height = slot_num;
+    let slot_commit = SlotCommit::<_, i32, TestTxReceiptContents>::new(block, vec![]);
+    ledger_db
+        .materialize_slot(slot_commit, b"state-root")
+        .unwrap()
+}
+
 /// Pruning must delete every slot below the cutoff and nothing at or above it. Each slot here
 /// holds 2 batches x 3 transactions x 2 events, so the batch, transaction and event cutoffs
 /// are all distinct from the slot cutoff and an off-by-one in deriving any of them shows up.
@@ -666,6 +677,70 @@ async fn test_prune_up_to() {
         .unwrap()
         .is_some());
     assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+}
+
+/// Emptying a table must not restart its numbering.
+///
+/// `get_next_items_numbers` reads the largest key in each table and falls back to zero when
+/// there is none, which was safe while nothing ever deleted from the tail. A retained window
+/// holding no batches empties `BatchByNumber`, `TxByNumber` and `EventByNumber` outright, and
+/// the numbers would then be handed out a second time: a later slot's batch range would sit
+/// below an earlier slot's, and the next pass would compute `to - from` with `to` the smaller
+/// of the two. All it takes is a quiet spell longer than the retention window.
+#[tokio::test(flavor = "multi_thread")]
+async fn pruning_an_empty_window_does_not_reset_numbering() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    for slot_num in 0..3 {
+        storage_manager.commit(&create_slot_schema_batch(slot_num, &ledger_db));
+    }
+    for slot_num in 3..6 {
+        storage_manager.commit(&create_empty_slot_schema_batch(slot_num, &ledger_db));
+    }
+    let before = ledger_db.get_next_items_numbers().unwrap();
+    assert_eq!(
+        (before.batch_number, before.tx_number, before.event_number),
+        (6, 18, 36)
+    );
+
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &[]).unwrap();
+    ledger_db.replace_reader(storage_manager.create_ledger_storage());
+
+    let after = ledger_db.get_next_items_numbers().unwrap();
+    assert_eq!(
+        (after.batch_number, after.tx_number, after.event_number),
+        (before.batch_number, before.tx_number, before.event_number),
+        "pruning must not change the next item numbers"
+    );
+    // The floor is what carries them, and it is exact rather than re-derived from rows the
+    // pass deleted - those reads are what used to report tx and event as 0.
+    let floor = ledger_db.pruned_floor().await.unwrap().unwrap();
+    assert_eq!(
+        (floor.slot, floor.batch, floor.tx, floor.event),
+        (3, 6, 18, 36)
+    );
+
+    // A slot committed after the prune numbers above the floor, so nothing is reused.
+    storage_manager.commit(&create_slot_schema_batch(6, &ledger_db));
+    ledger_db.replace_reader(storage_manager.create_ledger_storage());
+    let slot = ledger_db
+        .get_slot_by_number::<i32, TestTxReceiptContents, TestEventKeyOnly>(
+            SlotNumber::new(6),
+            sov_rollup_interface::node::ledger_api::QueryMode::Compact,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot.batch_range, 6..8, "batch numbers must not be reused");
+
+    // And the pass that follows does not underflow on `to - from`.
+    storage_manager.commit(&create_empty_slot_schema_batch(7, &ledger_db));
+    let stats = LedgerDb::prune_up_to(db, SlotNumber::new(7), 100, &[]).unwrap();
+    assert_eq!(stats.slots, 4);
 }
 
 /// A hash whose earliest inclusion was pruned resolves to a retained one.

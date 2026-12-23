@@ -209,6 +209,39 @@ pub fn split_tx_for_storage<T: TxReceiptContents>(
 )]
 pub struct LatestFinalizedSlotSingleton;
 
+/// A singleton key for the ledger pruning floor.
+#[derive(
+    Clone,
+    Copy,
+    ::core::fmt::Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    ::serde::Serialize,
+    ::serde::Deserialize,
+)]
+pub struct LedgerPruningFloorSingleton;
+
+/// The oldest slot, batch, transaction and event the ledger still holds.
+///
+/// Recorded by the pruner in the same write batch as the deletes it describes. It cannot be
+/// derived afterwards: every number here would have to come from a row that the same pass
+/// removes, and reading one that is already gone silently yields zero. It is also what keeps
+/// numbering monotonic once a table is emptied, so it must never move backwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshDeserialize, BorshSerialize)]
+pub struct StoredLedgerFloor {
+    /// Oldest retained slot.
+    pub slot: SlotNumber,
+    /// Oldest retained batch.
+    pub batch: BatchNumber,
+    /// Oldest retained transaction.
+    pub tx: TxNumber,
+    /// Oldest retained event.
+    pub event: EventNumber,
+}
+
 macro_rules! u64_wrapper {
     ($name:ident) => {
         /// A typed wrapper around u64 implementing `Encode` and `Decode`
