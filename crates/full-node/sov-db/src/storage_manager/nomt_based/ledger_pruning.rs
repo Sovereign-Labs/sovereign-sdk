@@ -3,7 +3,6 @@ use std::thread::JoinHandle;
 
 use anyhow::Context;
 use rockbound::{SchemaBatch, DB};
-use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::stf::EventKey;
 
 use super::groups::DbGroup;
@@ -90,15 +89,16 @@ impl LedgerPruningController {
         if !due {
             return Ok(());
         }
+        // `height` paces the passes and nothing else. It is a DA block height, so it is not
+        // a slot number and cannot be a cutoff; the job derives that from the ledger's head.
         let lag = slots_to_keep.get().max(MIN_PRUNING_LAG);
-        let Some(cutoff) = height.checked_sub(lag) else {
-            return Ok(());
-        };
-
         let max_slots = max_slots_per_pass.get();
         let retain = self.retain.clone();
         self.in_flight = Some(std::thread::spawn(move || {
-            LedgerDb::collect_prune_batch(ledger, SlotNumber::new(cutoff), max_slots, &retain)
+            let Some(cutoff) = LedgerDb::cutoff_behind_head(ledger.clone(), lag)? else {
+                return Ok((SchemaBatch::new(), LedgerPruneStats::default()));
+            };
+            LedgerDb::collect_prune_batch(ledger, cutoff, max_slots, &retain)
         }));
         Ok(())
     }

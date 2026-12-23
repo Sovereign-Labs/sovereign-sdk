@@ -57,6 +57,21 @@ impl LedgerDb {
             }))
     }
 
+    /// The slot `lag` behind the ledger's own head, or `None` while the ledger holds fewer
+    /// slots than that.
+    ///
+    /// The head has to come from the ledger. The height a node finalizes at is a DA block
+    /// height, and the two differ by `genesis_da_height` - millions of blocks on a real DA
+    /// layer, which would put the cutoff permanently above the head and leave retention with
+    /// no effect at all.
+    pub fn cutoff_behind_head(db: Arc<DB>, lag: u64) -> anyhow::Result<Option<SlotNumber>> {
+        let reader = DeltaReader::new(db, Vec::new());
+        let Some((head, _)) = reader.get_largest::<SlotByNumber>()? else {
+            return Ok(None);
+        };
+        Ok(head.get().checked_sub(lag).map(SlotNumber::new))
+    }
+
     /// Deletes slots, batches, transactions and events below `cutoff`, at most `max_slots`
     /// slots per call. Resumes from the recorded floor, so a caller drains a backlog by
     /// re-invoking while `more_to_prune` is set.
