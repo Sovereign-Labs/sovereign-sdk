@@ -23,13 +23,15 @@ impl Pruner {
     }
 
     /// Gathers delete operations for every version older than each key's newest version at
-    /// or before `cutoff`, walking base keys from `resume_from` (or the end of the key space).
+    /// or before `cutoff`, walking base keys downwards from below `resume_from` (or from the
+    /// end of the key space).
     ///
     /// Both the keys examined and the keys queued for deletion are capped by
     /// `max_batch_size`. Capping inspection is what bounds the pass: a pass that finds
     /// nothing to prune would otherwise walk every base key in the database, so the scan is
-    /// most expensive exactly when there is no work to do. The returned cursor is where the
-    /// next pass resumes, `None` once the whole key space has been swept.
+    /// most expensive exactly when there is no work to do. The returned cursor names the last
+    /// key this pass handled, so the next one starts strictly below it; `None` once the whole
+    /// key space has been swept.
     pub fn collect_pruning_batch<T>(
         &self,
         cutoff: SlotNumber,
@@ -154,14 +156,19 @@ where
     T: Schema<Key = VersionedSchemaKey> + 'a,
     VersionedSchemaKey: SeekKeyEncoder<T>,
 {
-    /// Walks base keys from the end of the key space downwards, or from `resume_from`
-    /// (inclusive) when a previous capped pass stopped there.
+    /// Walks base keys from the end of the key space downwards, or from below `resume_from`
+    /// when a previous capped pass stopped there - that pass processed the key it names.
     fn new(db: &'a DB, resume_from: Option<SchemaKey>) -> anyhow::Result<Self> {
         let mut iter = db.iter::<T>()?.rev();
         match resume_from {
-            // Seek to the key's highest possible version so the reverse scan yields that key
-            // first, then continues to keys below it.
-            Some(key) => iter.seek(&(key, SlotNumber::MAX))?,
+            // `seek` is "first key at or after the target" whichever way the iterator runs,
+            // so seeking the cursor's highest version lands on the key *above* it and the
+            // pass hands back what the last one already did. Step past its lowest version
+            // instead, the same way `next` steps from one base key to the one below it.
+            Some(key) => {
+                iter.seek(&(key, SlotNumber::GENESIS))?;
+                iter.next();
+            }
             None => iter.seek_to_last(),
         }
         Ok(Self { iter })
@@ -427,33 +434,44 @@ mod tests {
         uncapped.write_schemas(&output.pruning_batch).unwrap();
         assert!(cursor.is_none());
 
-        let capped_dir = tempfile::tempdir().unwrap();
-        let capped = Arc::new(
-            AccessoryDb::get_rockbound_options()
-                .default_setup_db_as_subdir(capped_dir.path())
-                .unwrap(),
-        );
-        seed(&capped);
-        let pruner = Pruner::new(capped.clone(), Some(3));
-        let mut resume = None;
-        let mut passes = 0;
-        loop {
-            let (output, next) = pruner
-                .collect_pruning_batch::<ModuleAccessoryState>(cutoff, resume)
-                .unwrap();
-            capped.write_schemas(&output.pruning_batch).unwrap();
-            passes += 1;
-            assert!(passes < 50, "capped passes failed to terminate");
-            match next {
-                Some(_) => resume = next,
-                None => break,
+        // A cap of 1 makes no progress at all if the cursor resumes at or above the key it
+        // names, and a cap of 2 repeats the same pair forever; both used to pass silently,
+        // one by skipping every key below the first and the other by never terminating.
+        for cap in [1usize, 2, 3, 7, 20, 50] {
+            let capped_dir = tempfile::tempdir().unwrap();
+            let capped = Arc::new(
+                AccessoryDb::get_rockbound_options()
+                    .default_setup_db_as_subdir(capped_dir.path())
+                    .unwrap(),
+            );
+            seed(&capped);
+            let pruner = Pruner::new(capped.clone(), Some(cap));
+            let mut resume = None;
+            let mut passes = 0;
+            loop {
+                let (output, next) = pruner
+                    .collect_pruning_batch::<ModuleAccessoryState>(cutoff, resume)
+                    .unwrap();
+                capped.write_schemas(&output.pruning_batch).unwrap();
+                passes += 1;
+                assert!(passes <= 30, "cap {cap} failed to terminate");
+                match next {
+                    Some(_) => resume = next,
+                    None => break,
+                }
             }
+            assert_eq!(
+                surviving(&capped),
+                surviving(&uncapped),
+                "cap {cap} must drain to the same state as a single uncapped pass"
+            );
+            // 20 keys at a full `cap` of progress each, plus at most one pass that finds
+            // nothing left. Resuming at or above the cursor key costs a key per pass and
+            // shows up here long before it shows up as a stall.
+            assert!(
+                passes <= 20_usize.div_ceil(cap) + 1,
+                "cap {cap} took {passes} passes; each must advance a full cap"
+            );
         }
-        assert!(passes > 1, "cap of 3 over 20 keys must take several passes");
-        assert_eq!(
-            surviving(&capped),
-            surviving(&uncapped),
-            "draining in capped passes must match a single uncapped pass"
-        );
     }
 }
