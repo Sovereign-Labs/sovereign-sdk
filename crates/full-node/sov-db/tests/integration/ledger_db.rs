@@ -9,7 +9,7 @@ use sov_db::{
 use sov_mock_da::{MockAddress, MockBlob, MockBlock, MockDaSpec, MockHash};
 use sov_mock_zkvm::MockZkvmHost;
 use sov_rollup_interface::common::{HexHash, IntoSlotNumber, SlotNumber};
-use sov_rollup_interface::node::ledger_api::{LedgerStateProvider, SlotIdentifier};
+use sov_rollup_interface::node::ledger_api::{LedgerStateProvider, QueryMode, SlotIdentifier};
 use sov_rollup_interface::stf::{BatchReceipt, BlobDiscardReason, TransactionReceipt, TxEffect};
 use sov_rollup_interface::stf::{DiscardedBlob, StoredEvent};
 use sov_rollup_interface::zk::aggregated_proof::{
@@ -666,6 +666,53 @@ async fn test_prune_up_to() {
         .unwrap()
         .is_some());
     assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+}
+
+/// A hash whose earliest inclusion was pruned resolves to a retained one.
+///
+/// `TxByHash` is left behind by the pruner, so the index still names every inclusion of a
+/// hash, pruned ones included. Resolving to the first number alone reported a retained
+/// transaction as missing, and fetching the row it named panicked on an `unwrap`.
+// Multi-threaded: the by-hash lookup uses `block_in_place`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_inclusion_resolves_to_a_retained_one() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    // The fixture reuses its tx hashes across slots, so this hash is included once per slot:
+    // tx numbers 0, 6, 12, 18, 24, 30.
+    for slot_num in 0..6 {
+        storage_manager.commit(&create_slot_schema_batch(slot_num, &ledger_db));
+    }
+    let hash = [0u8; 32];
+    assert_eq!(
+        ledger_db.get_tx_numbers_by_hash(&hash).await.unwrap(),
+        vec![0, 6, 12, 18, 24, 30]
+    );
+
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &[]).unwrap();
+
+    let found = ledger_db
+        .get_tx_by_hash::<TestTxReceiptContents, TestEventKeyOnly>(&hash, QueryMode::Compact)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.map(|(number, _)| number),
+        Some(18),
+        "the oldest retained inclusion must be returned, not the pruned first one"
+    );
+
+    // The answer follows the floor as it advances. Slot 5 is the highest that exists, so
+    // this prunes everything below it and leaves tx 30 as the only inclusion left.
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(5), 100, &[]).unwrap();
+    let found = ledger_db
+        .get_tx_by_hash::<TestTxReceiptContents, TestEventKeyOnly>(&hash, QueryMode::Compact)
+        .await
+        .unwrap();
+    assert_eq!(found.map(|(number, _)| number), Some(30));
 }
 
 /// A retained key's events outlive the transactions that emitted them.

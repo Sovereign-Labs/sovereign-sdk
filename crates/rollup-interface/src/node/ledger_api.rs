@@ -432,19 +432,24 @@ pub trait LedgerStateProvider {
         T: TxReceiptContents,
         E: for<'a> TryFrom<(u64, &'a StoredEvent), Error = anyhow::Error> + Send + Sync,
     {
-        let tx_id = self
-            .resolve_tx_identifier(&TxIdentifier::Hash(*hash))
-            .await?;
-        if let Some(tx_id) = tx_id {
-            let mut txs = self
-                .get_transactions(&[TxIdentifier::Number(tx_id)], query_mode)
-                .await?;
-            assert_eq!(txs.len(), 1, "Tx id was in storage, but a query for it returned {} results. This is a bug, please report it.", txs.len());
-            let tx = txs.pop().flatten().unwrap(); // Safety: We just asserted that there is exactly one result
-            Ok(Some((tx_id, tx)))
-        } else {
-            Ok(None)
+        // Every inclusion, not just the first: a hash can be included more than once, and
+        // pruning deletes the row while leaving the hash index behind. Resolving to the first
+        // number alone would report a retained inclusion as missing, and fetching a row that
+        // is no longer there used to panic.
+        let tx_numbers = self.get_tx_numbers_by_hash(hash).await?;
+        if tx_numbers.is_empty() {
+            return Ok(None);
         }
+        let identifiers: Vec<_> = tx_numbers
+            .iter()
+            .copied()
+            .map(TxIdentifier::Number)
+            .collect();
+        let txs = self.get_transactions(&identifiers, query_mode).await?;
+        Ok(tx_numbers
+            .into_iter()
+            .zip(txs)
+            .find_map(|(number, tx)| tx.map(|tx| (number, tx))))
     }
 
     /// Get a list of transaction numbers by hash. Since a tx hash itself

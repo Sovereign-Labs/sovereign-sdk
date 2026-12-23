@@ -232,10 +232,27 @@ impl<S: Spec, Rt: Runtime<S>> TransactionCache<S, Rt> {
             .get_events::<RuntimeEventResponse<Rt::RuntimeEvent>>(&needed_event_numbers)
             .await?;
 
+        // A missing row is ordinary above the head - those events simply do not exist yet,
+        // and the flatten below drops them. Below the floor it is pruned history, and
+        // answering with a span that silently does not start where the caller asked is worse
+        // than saying so. The floor costs a read, so it is only consulted once a row is
+        // actually missing.
+        if db_event_opts.iter().any(Option::is_none) {
+            if let Some(floor) = self.ledger_db.pruned_floor().await? {
+                if event_numbers.start < floor.event {
+                    anyhow::bail!(
+                        "Event '{}' has been pruned; the oldest available is '{}'",
+                        event_numbers.start,
+                        floor.event
+                    );
+                }
+            }
+        }
+
         if let Some(first_cached_event) = cached_events.first() {
             // If we had some any of these events in cache, then all of the preceeding events must have been present in the DB.
-            // Assert that this is the case. Note that this only holds if we aren't too aggressive about pruning the ledger DB.
-            // If we add more aggressive pruning, we can safely remove this assertion.
+            // Assert that this is the case. Pruned history is handled above, so reaching
+            // either assertion means a hole no retention policy accounts for.
             assert!(
                 db_event_opts.first().is_some_and(|first_db_event_opt| {
                     first_db_event_opt.as_ref().is_some_and(|first_db_event| {
@@ -489,7 +506,29 @@ impl<S: Spec, Rt: Runtime<S>> AcceptedTxStream<S, Rt> {
                 tracing::error!(%error, "Internal server error while serving tx stream");
                 SubscriptionStreamError::Internal
             })?;
-        let num_txs_requested_from_db = maybe_txs.len();
+        // Pruning deletes rows inside a range the cache cannot cover. The numbering below is
+        // derived from `starting_from` and the position after flattening, so dropping a gap
+        // would relabel every survivor behind it - tx 1 would go out as tx 0.
+        if maybe_txs.iter().any(Option::is_none) {
+            return Err(match ledger_db.pruned_floor().await {
+                Ok(Some(floor)) => SubscriptionStreamError::RequestedPrunedData {
+                    oldest_available: floor.tx,
+                },
+                Ok(None) => {
+                    tracing::error!(
+                        starting_from,
+                        last_needed_tx_number,
+                        "get_transactions_range returned `None` for a transaction that was \
+                         never pruned. This is a bug, please report it."
+                    );
+                    SubscriptionStreamError::Internal
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Could not read the ledger floor while serving tx stream");
+                    SubscriptionStreamError::Internal
+                }
+            });
+        }
         let txs = maybe_txs
             .into_iter()
             .flatten()
@@ -523,9 +562,7 @@ impl<S: Spec, Rt: Runtime<S>> AcceptedTxStream<S, Rt> {
                     },
                 }
             });
-        let num_txs_from_cache = txs_from_cache.len();
         let output = txs.chain(txs_from_cache).collect::<Vec<_>>();
-        assert_eq!(output.len() - num_txs_from_cache, num_txs_requested_from_db, "get_transactions_range returned `None` for some transactions that should have been present in the DB! This is a bug, please report it.");
 
         Ok((output, maybe_subscription))
     }
@@ -729,6 +766,50 @@ mod tests {
         tx
     }
 
+    /// One slot per transaction, each carrying one event, so a slot cutoff prunes a prefix of
+    /// the transaction and event numberings rather than all or nothing.
+    fn build_cache_one_tx_per_slot(
+        slots: u64,
+        next_tx_number: u64,
+    ) -> (
+        tempfile::TempDir,
+        TransactionCache<S, TestRuntime<S>>,
+        std::sync::Arc<rockbound::DB>,
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+        let ledger_db = LedgerDb::with_reader(storage_manager.create_ledger_storage()).unwrap();
+        for number in 0..slots {
+            let mut block = MockBlock::default();
+            block.header.height = number;
+            let mut slot =
+                SlotCommit::<_, MockBlob, TxReceiptContents<S>>::new(block, Default::default());
+            let tx_hash = HexString([number as u8; 32]);
+            slot.add_batch(BatchReceipt::<MockBlob, TxReceiptContents<S>> {
+                batch_hash: [number as u8; 32],
+                tx_receipts: vec![TransactionReceipt {
+                    tx_hash,
+                    body_to_save: None,
+                    events: vec![build_stored_event(number, tx_hash)],
+                    receipt: TxEffect::Successful(SuccessfulTxContents {
+                        gas_used: <<S as Spec>::Gas as Gas>::zero(),
+                    }),
+                }],
+                ignored_tx_receipts: vec![],
+                inner: MockBlob::new(vec![], MockAddress::new([0; 32]), [0; 32]),
+            });
+            let commit_data = ledger_db.materialize_slot(slot, b"state-root").unwrap();
+            storage_manager.commit(&commit_data);
+        }
+        let db = storage_manager.get_db();
+        ledger_db.replace_reader(storage_manager.create_ledger_storage());
+        (
+            temp_dir,
+            TransactionCache::new(ledger_db, next_tx_number, 100),
+            db,
+        )
+    }
+
     fn build_cache_with_db_events(
         event_numbers: std::ops::Range<u64>,
     ) -> (tempfile::TempDir, TransactionCache<S, TestRuntime<S>>) {
@@ -835,6 +916,70 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(epoch); 3],
             "A replayed transaction backfilled from the ledger must carry the epoch it is served under"
+        );
+    }
+
+    /// Replaying across a pruned transaction must say so. Dropping the gap instead would
+    /// renumber the survivors, because a chunk numbers its entries from the requested start
+    /// after the missing ones have been flattened away: tx 1 would go out labelled tx 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tx_stream_reports_pruned_history_instead_of_renumbering() {
+        let (_temp_dir, cache, db) = build_cache_one_tx_per_slot(2, 2);
+        LedgerDb::prune_up_to(
+            db,
+            sov_rollup_interface::common::SlotNumber::new(1),
+            100,
+            &[],
+        )
+        .unwrap();
+
+        let mut stream = cache
+            .subscribe_starting_from_tx_number(Some(0))
+            .await
+            .unwrap();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+
+        match item {
+            Err(SubscriptionStreamError::RequestedPrunedData {
+                oldest_available: 1,
+            }) => {}
+            Err(other) => panic!("expected a pruned-history error naming tx 1, got {other:?}"),
+            Ok(_) => panic!("expected a pruned-history error, got a transaction"),
+        }
+    }
+
+    /// Below the floor a missing event is pruned history and must be reported. Above the head
+    /// it is an event that does not exist yet, which stays a short answer - see
+    /// `test_list_events_entirely_in_future`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_events_reports_pruned_history() {
+        let (_temp_dir, cache, db) = build_cache_one_tx_per_slot(3, 3);
+        cache
+            .write_handle()
+            .insert(build_mock_confirmation_with_events(3, 3..5))
+            .await;
+        LedgerDb::prune_up_to(
+            db,
+            sov_rollup_interface::common::SlotNumber::new(1),
+            100,
+            &[],
+        )
+        .unwrap();
+
+        let error = cache.list_events(0..5).await.unwrap_err();
+        assert!(
+            error.to_string().contains("pruned"),
+            "expected a pruned-history error, got {error}"
+        );
+
+        // The retained span is still served when the request starts at the floor.
+        let events = cache.list_events(1..5).await.unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.number).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
         );
     }
 
