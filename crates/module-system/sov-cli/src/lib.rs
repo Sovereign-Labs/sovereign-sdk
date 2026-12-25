@@ -13,6 +13,8 @@ use sov_modules_api::transaction::{
 use sov_modules_api::{Amount, DispatchCall, HexHash, HexString, Spec};
 use sov_node_client as node_client;
 
+/// Command line parsing with descriptive errors for missing arguments.
+pub mod args;
 /// Types and functionality storing and loading the persistent state of the wallet
 pub mod wallet_state;
 pub mod workflows;

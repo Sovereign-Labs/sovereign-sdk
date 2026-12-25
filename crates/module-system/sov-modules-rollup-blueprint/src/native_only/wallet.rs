@@ -7,7 +7,6 @@ use sov_cli::workflows::keys::KeyWorkflow;
 use sov_cli::workflows::node::NodeWorkflows;
 use sov_cli::workflows::transactions::TransactionWorkflow;
 use sov_cli::{clap, wallet_dir};
-use sov_modules_api::clap::Parser;
 use sov_modules_api::cli::{CliFrontEnd, CliTxImportArg, JsonStringArg};
 use sov_modules_api::execution_mode::ExecutionMode;
 use sov_modules_api::{CliWallet, DispatchCall, Spec};
@@ -85,7 +84,7 @@ where
         let mut wallet_state: WalletState<<Self as RollupBlueprint<M>>::Runtime, Self::Spec> =
             WalletState::load(&wallet_state_path)?;
 
-        let invocation = CliApp::<File, Json, Self::Spec>::parse();
+        let invocation = sov_cli::args::parse::<CliApp<File, Json, Self::Spec>>();
 
         match invocation.workflow {
             Workflows::Transactions(tx) => tx
