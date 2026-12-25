@@ -20,6 +20,9 @@ const LIVENESS_POLL_MULTIPLIER: u32 = 5;
 const READY_ENDPOINT_PATH: &str = "/sequencer/ready";
 const READY_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const READY_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive probes without an HTTP response after which the leader is
+/// withheld.
+const LEADER_PROBE_ATTEMPTS: usize = 2;
 
 /// Information about a registered node.
 #[derive(Debug, Clone, FromRow, PartialEq, Eq)]
@@ -108,15 +111,20 @@ struct AdvertisedClusterInfo {
     /// id with the HTTP status they returned. Disjoint from `errors`: a
     /// follower we could not reach at all is recorded there instead.
     not_ready_followers: BTreeMap<String, reqwest::StatusCode>,
-    errors: Vec<FollowerReadinessProbeError>,
+    errors: Vec<ReadinessProbeError>,
+    /// Set when the database names a leader that is withheld from
+    /// `cluster_info` because its ready endpoint returned no HTTP response.
+    unreachable_leader: Option<ReadinessProbeError>,
 }
 
 impl AdvertisedClusterInfo {
-    fn log(&self) {
+    /// `leader_newly_withheld` is `true` on the update that withholds the
+    /// leader; while it stays withheld the failure is only logged at debug.
+    fn log(&self, leader_newly_withheld: bool) {
         let errors: Vec<_> = self
             .errors
             .iter()
-            .map(FollowerReadinessProbeError::as_log_fields)
+            .map(ReadinessProbeError::as_log_fields)
             .collect();
 
         let not_ready_followers: Vec<_> = self
@@ -125,13 +133,30 @@ impl AdvertisedClusterInfo {
             .map(|(node_id, status)| (node_id.as_str(), status.as_u16()))
             .collect();
 
+        let unreachable_leader = self
+            .unreachable_leader
+            .as_ref()
+            .map(ReadinessProbeError::as_log_fields);
+
+        if leader_newly_withheld {
+            tracing::error!(
+                leader = ?unreachable_leader,
+                "Leader is unreachable, withholding it from the advertised cluster"
+            );
+        }
+
         tracing::debug!(
             advertised_leader = ?self.cluster_info.leader.as_ref().map(|leader| &leader.node_id),
             advertised_followers = ?self.cluster_info.followers.keys().collect::<Vec<_>>(),
             not_ready_followers = ?not_ready_followers,
             errors = ?errors,
+            unreachable_leader = ?unreachable_leader,
             "Advertised cluster info updated"
         );
+    }
+
+    fn leader_unreachable(&self) -> bool {
+        self.unreachable_leader.is_some()
     }
 
     fn not_ready_followers_count(&self) -> usize {
@@ -151,14 +176,23 @@ enum FollowerReadiness {
 }
 
 #[derive(Debug)]
-struct FollowerReadinessProbeError {
+struct ReadinessProbeError {
     /// The probed node, or `None` when the probe task itself failed to join
     /// (panicked or was cancelled) and no node identity is available.
     node: Option<(String, SocketAddr)>,
     error: String,
 }
 
-impl FollowerReadinessProbeError {
+impl ReadinessProbeError {
+    /// `reqwest::Error` displays the same "error sending request" text for a
+    /// timeout and a refused connection, so the message includes its sources.
+    fn from_request_error(node_id: String, address: SocketAddr, error: reqwest::Error) -> Self {
+        Self {
+            node: Some((node_id, address)),
+            error: format!("{:#}", anyhow::Error::from(error)),
+        }
+    }
+
     fn as_log_fields(&self) -> (Option<&str>, Option<SocketAddr>, &str) {
         (
             self.node
@@ -305,6 +339,9 @@ impl NodeDiscovery {
         let http_client = reqwest::Client::builder()
             .connect_timeout(READY_CONNECTION_TIMEOUT)
             .timeout(READY_REQUEST_TIMEOUT)
+            // The probed node's own response is what counts, not whatever it
+            // redirects to.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self {
@@ -454,7 +491,13 @@ impl NodeDiscovery {
             "Last cluster info"
         );
 
-        advertised_info.log();
+        // The leader was advertised (or nothing was emitted yet) and no longer is.
+        let leader_newly_withheld = advertised_info.leader_unreachable()
+            && self
+                .prev_advertised_membership
+                .as_ref()
+                .is_none_or(|prev| prev.leader_id.is_some());
+        advertised_info.log(leader_newly_withheld);
 
         let update_metric = ClusterUpdateMetric {
             membership: membership.clone(),
@@ -463,6 +506,7 @@ impl NodeDiscovery {
             advertised_cluster_changed: advertised_changed,
             not_ready_followers_count: advertised_info.not_ready_followers_count(),
             errored_followers_count: advertised_info.errors_count(),
+            leader_unreachable: advertised_info.leader_unreachable(),
         };
 
         if advertised_changed {
@@ -504,6 +548,13 @@ impl NodeDiscovery {
             });
         }
 
+        // The follower probes are already running as tasks, so this does not
+        // delay them.
+        let unreachable_leader = match &info.leader {
+            Some(leader) => Self::probe_leader(&self.http_client, leader).await.err(),
+            None => None,
+        };
+
         let mut followers = BTreeMap::new();
         let mut not_ready_followers = BTreeMap::new();
         let mut errors = Vec::new();
@@ -517,13 +568,14 @@ impl NodeDiscovery {
                     not_ready_followers.insert(node_id, status);
                 }
                 Ok((node_id, node, Err(error))) => {
-                    errors.push(FollowerReadinessProbeError {
-                        node: Some((node_id, node.address)),
-                        error: error.to_string(),
-                    });
+                    errors.push(ReadinessProbeError::from_request_error(
+                        node_id,
+                        node.address,
+                        error,
+                    ));
                 }
                 Err(error) => {
-                    errors.push(FollowerReadinessProbeError {
+                    errors.push(ReadinessProbeError {
                         node: None,
                         error: error.to_string(),
                     });
@@ -533,11 +585,54 @@ impl NodeDiscovery {
 
         AdvertisedClusterInfo {
             cluster_info: ClusterInfo {
-                leader: info.leader.clone(),
+                leader: if unreachable_leader.is_some() {
+                    None
+                } else {
+                    info.leader.clone()
+                },
                 followers,
             },
             not_ready_followers,
             errors,
+            unreachable_leader,
+        }
+    }
+
+    /// Probes the leader's ready endpoint and returns the failure as an error
+    /// if the leader could not be reached.
+    ///
+    /// The database keeps naming the last leader until another node takes over,
+    /// however long ago it stopped. This probe is what removes a dead leader
+    /// from the advertised cluster when nothing replaces it.
+    ///
+    /// Unlike a follower, the leader has no substitute, so it is advertised
+    /// whenever it returns an HTTP response, whatever the status (a not-ready
+    /// leader answers 503).
+    ///
+    /// It is withheld only if [`LEADER_PROBE_ATTEMPTS`] back-to-back attempts
+    /// all end without a response, so one failed request does not remove it.
+    /// The retries run within the same poll. A refused connection fails at
+    /// once, so only a leader that does not answer at all holds the poll, for
+    /// up to `LEADER_PROBE_ATTEMPTS * READY_REQUEST_TIMEOUT`.
+    async fn probe_leader(
+        http_client: &reqwest::Client,
+        leader: &NodeInfo,
+    ) -> Result<(), ReadinessProbeError> {
+        let url = format!("http://{}{}", leader.address, READY_ENDPOINT_PATH);
+
+        let mut retries_left = LEADER_PROBE_ATTEMPTS - 1;
+        loop {
+            match http_client.get(&url).send().await {
+                Ok(_) => return Ok(()),
+                Err(_) if retries_left > 0 => retries_left -= 1,
+                Err(error) => {
+                    return Err(ReadinessProbeError::from_request_error(
+                        leader.node_id.clone(),
+                        leader.address,
+                        error,
+                    ));
+                }
+            }
         }
     }
 

@@ -15,6 +15,8 @@
 # 2026-12-21
 - #3238 Preferred sequencer: the Postgres database must now be PostgreSQL 14 or newer (a new migration uses `CREATE OR REPLACE TRIGGER`).
 
+# 2026-12-21
+- #3242 Node discovery: a leader whose `/sequencer/ready` endpoint returns no HTTP response on two consecutive attempts is now withheld from the advertised cluster until it answers again. Previously the leader was always advertised.
 # 2026-11-17
 - #3149 Metrics: `sov_rollup_transaction_execution_us` no longer carries the `sequencer` tag (the DA address of the batch's sequencer). Formatting it cost an address encoding and allocation per tx, and no dashboard used it. **Breaking**: the `sequencer_address` field of `sov_metrics::TransactionProcessingMetrics` is removed.
 - #3148 **Breaking Change** Preferred sequencer: removed the cache warm-up workers and the `sequencer.preferred.num_cache_warmup_workers` config value. The workers re-executed every transaction but delivered results to the main executor in time for ~0.04% of transactions; ingest throughput rises ~4% without them. `num_cache_warmup_workers` is still accepted but ignored (an info message is logged at startup when it is set); delete it from your rollup config, as it will stop being accepted in a future release (#3228). The `sov_sequencer_cache_warmup_metrics` metric is gone. Not state- or chain-hash-breaking.
