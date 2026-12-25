@@ -17,19 +17,34 @@ use sov_rollup_interface::zk::aggregated_proof::{
 
 use crate::schema::tables::{
     BatchByHash, BatchByNumber, DiscardedBlobByHash, EventByKey, EventByNumber, EventCountByKey,
-    FinalizedSlots, ProofByUniqueId, ProofReceiptHashesBySlot, SlotByHash, SlotByNumber, TxByHash,
-    TxByNumber, LEDGER_TABLES,
+    FinalizedSlots, LedgerPruningFloor, ProofByUniqueId, ProofReceiptHashesBySlot, SlotByHash,
+    SlotByNumber, TxByHash, TxByNumber, LEDGER_TABLES,
 };
 use crate::schema::tables::{DiscardedBlobHahsByNumber, ProofReceiptByHash};
 use crate::schema::types::{
     split_tx_for_storage, BatchNumber, DiscardedBlobNumber, EventKeyNumber, EventNumber,
-    LatestFinalizedSlotSingleton, ProofUniqueId, StoredBatch, StoredDiscardedBlob, StoredSlot,
-    StoredTransaction, TxNumber,
+    LatestFinalizedSlotSingleton, LedgerPruningFloorSingleton, ProofUniqueId, StoredBatch,
+    StoredDiscardedBlob, StoredSlot, StoredTransaction, TxNumber,
 };
 use crate::DbOptions;
 
+/// The range covering every key in `EventCountByKey`, given its largest.
+///
+/// `collect_in_range` excludes its upper bound, so reaching the largest key means stepping
+/// one byte past it. Shared because the pruner enumerates the same index to clear
+/// `EventByKey` without scanning it.
+pub(crate) fn event_key_range(
+    max_key: &sov_rollup_interface::stf::EventKey,
+) -> std::ops::Range<sov_rollup_interface::stf::EventKey> {
+    use sov_rollup_interface::stf::EventKey;
+    let mut upper = max_key.inner().clone();
+    upper.push(0x00);
+    EventKey::new(&[])..EventKey::new(&upper)
+}
+
 /// Helper functions to query from events.
 pub mod event_helper;
+pub mod pruner;
 mod rpc;
 mod rpc_constants;
 
@@ -319,24 +334,37 @@ impl LedgerDb {
     }
 
     /// Get the next slot, block, transaction, and event numbers.
+    ///
+    /// Each comes from the largest key in its table, except that pruning can empty a table
+    /// outright - a retained window holding no batches leaves `BatchByNumber` with nothing in
+    /// it - and an empty table would otherwise restart numbering at zero and reissue numbers
+    /// the ledger has already used. The recorded floor is the lower bound that prevents it.
+    /// Discarded blobs are not pruned, so they need no such bound.
     pub fn get_next_items_numbers(&self) -> anyhow::Result<ItemNumbers> {
         let db = self.db.read().expect(DB_LOCK_POISONED).clone();
+        let floor = db
+            .get::<LedgerPruningFloor>(&LedgerPruningFloorSingleton)?
+            .unwrap_or_default();
         Ok(ItemNumbers {
             slot_number: Self::last_version_written(&db, SlotByNumber)?
                 .map(|mut x| x.incr())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .max(floor.slot),
             batch_number: Self::last_version_written(&db, BatchByNumber)?
                 .map(|x| x.0 + 1)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .max(floor.batch.0),
             discarded_batch_number: Self::last_version_written(&db, DiscardedBlobHahsByNumber)?
                 .map(|x| x.0 + 1)
                 .unwrap_or_default(),
             tx_number: Self::last_version_written(&db, TxByNumber)?
                 .map(|x| x.0 + 1)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .max(floor.tx.0),
             event_number: Self::last_version_written(&db, EventByNumber)?
                 .map(|x| x.0 + 1)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .max(floor.event.0),
         })
     }
 

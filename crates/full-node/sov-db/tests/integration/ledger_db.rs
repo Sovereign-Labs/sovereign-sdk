@@ -1,14 +1,15 @@
 use futures::StreamExt;
 use rockbound::SchemaBatch;
+use sov_db::ledger_db::pruner::LedgerPruneStats;
 use sov_db::ledger_db::{LedgerDb, SlotCommit};
-use sov_db::schema::types::EventNumber;
+use sov_db::schema::types::{EventNumber, StoredTransaction, TxNumber};
 use sov_db::{
     define_table_with_seek_key_codec, define_table_without_codec, impl_borsh_value_codec,
 };
 use sov_mock_da::{MockAddress, MockBlob, MockBlock, MockDaSpec, MockHash};
 use sov_mock_zkvm::MockZkvmHost;
 use sov_rollup_interface::common::{HexHash, IntoSlotNumber, SlotNumber};
-use sov_rollup_interface::node::ledger_api::{LedgerStateProvider, SlotIdentifier};
+use sov_rollup_interface::node::ledger_api::{LedgerStateProvider, QueryMode, SlotIdentifier};
 use sov_rollup_interface::stf::{BatchReceipt, BlobDiscardReason, TransactionReceipt, TxEffect};
 use sov_rollup_interface::stf::{DiscardedBlob, StoredEvent};
 use sov_rollup_interface::zk::aggregated_proof::{
@@ -21,6 +22,10 @@ use sov_test_utils::storage::SimpleLedgerStorageManager;
 use sov_test_utils::TestTxReceiptContents;
 
 define_table_with_seek_key_codec!((EventByNumber) EventNumber => StoredEvent);
+define_table_with_seek_key_codec!((SlotByNumber) SlotNumber => sov_db::schema::types::StoredSlot);
+define_table_with_seek_key_codec!((TxByNumber) TxNumber => StoredTransaction);
+define_table_with_seek_key_codec!((SlotByHash) sov_db::schema::types::DbHash => SlotNumber);
+define_table_with_seek_key_codec!((BatchByHash) sov_db::schema::types::DbHash => sov_db::schema::types::BatchNumber);
 
 #[derive(Debug, serde::Deserialize)]
 struct TestEventKeyOnly;
@@ -30,6 +35,18 @@ impl TryFrom<(u64, &StoredEvent)> for TestEventKeyOnly {
 
     fn try_from(_: (u64, &StoredEvent)) -> Result<Self, Self::Error> {
         Ok(Self)
+    }
+}
+
+/// Keeps the event number, so a test can say which rows a by-key query returned.
+#[derive(Debug)]
+struct TestEventNumber(u64);
+
+impl TryFrom<(u64, &StoredEvent)> for TestEventNumber {
+    type Error = anyhow::Error;
+
+    fn try_from((number, _): (u64, &StoredEvent)) -> Result<Self, Self::Error> {
+        Ok(Self(number))
     }
 }
 
@@ -554,4 +571,358 @@ fn create_slot_schema_batch(slot_num: u64, ledger_db: &LedgerDb) -> SchemaBatch 
     ledger_db
         .materialize_slot(slot_commit, b"state-root")
         .unwrap()
+}
+
+/// A slot carrying no batches at all, which is what empties the number-indexed tables when
+/// every slot in the retained window looks like this.
+fn create_empty_slot_schema_batch(slot_num: u64, ledger_db: &LedgerDb) -> SchemaBatch {
+    let mut block = MockBlock::default();
+    block.header.height = slot_num;
+    let slot_commit = SlotCommit::<_, i32, TestTxReceiptContents>::new(block, vec![]);
+    ledger_db
+        .materialize_slot(slot_commit, b"state-root")
+        .unwrap()
+}
+
+/// Pruning must delete every slot below the cutoff and nothing at or above it. Each slot here
+/// holds 2 batches x 3 transactions x 2 events, so the batch, transaction and event cutoffs
+/// are all distinct from the slot cutoff and an off-by-one in deriving any of them shows up.
+#[tokio::test]
+async fn test_prune_up_to() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    for slot_num in 0..6 {
+        let schema_batch = create_slot_schema_batch(slot_num, &ledger_db);
+        storage_manager.commit(&schema_batch);
+    }
+    assert!(LedgerDb::pruned_up_to(&db).unwrap().is_none());
+
+    // Drive it one slot at a time: each pass must bound its own work and resume from the
+    // recorded floor, so a backlog drains without ever building one huge write batch.
+    let cutoff = SlotNumber::new(3);
+    let mut stats = LedgerPruneStats::default();
+    let mut passes = 0;
+    loop {
+        let pass = LedgerDb::prune_up_to(db.clone(), cutoff, 1, &[]).unwrap();
+        passes += 1;
+        assert_eq!(pass.slots, 1, "max_slots=1 must remove exactly one slot");
+        assert_eq!(
+            LedgerDb::pruned_up_to(&db).unwrap(),
+            Some(SlotNumber::new(passes)),
+            "the floor must advance by one slot per pass"
+        );
+        stats.slots += pass.slots;
+        stats.batches += pass.batches;
+        stats.transactions += pass.transactions;
+        stats.events += pass.events;
+        if !pass.more_to_prune {
+            break;
+        }
+        assert!(passes < 10, "chunked pruning failed to terminate");
+    }
+
+    // 3 slots x 2 batches x 3 txs x 2 events, same totals a single pass would have deleted.
+    assert_eq!(passes, 3);
+    assert_eq!(stats.slots, 3);
+    assert_eq!(stats.batches, 6);
+    assert_eq!(stats.transactions, 18);
+    assert_eq!(stats.events, 36);
+    assert_eq!(LedgerDb::pruned_up_to(&db).unwrap(), Some(cutoff));
+
+    // The floor the API reports: everything below a field was deleted, so a request for it is
+    // answered differently from one for a number that was never assigned.
+    let floor = ledger_db.pruned_floor().await.unwrap().unwrap();
+    assert_eq!(
+        (floor.slot, floor.batch, floor.tx, floor.event),
+        (3, 6, 18, 36)
+    );
+
+    for slot_num in 0..3u64 {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(slot_num))
+                .unwrap()
+                .is_none(),
+            "slot {slot_num} below the cutoff must be gone"
+        );
+    }
+    for slot_num in 3..6u64 {
+        assert!(
+            db.get::<SlotByNumber>(&SlotNumber::new(slot_num))
+                .unwrap()
+                .is_some(),
+            "slot {slot_num} at or above the cutoff must survive"
+        );
+    }
+
+    // The head is untouched: pruning trims the tail, it does not move the tip.
+    let (head_slot_number, _) = ledger_db.get_head_slot().unwrap().unwrap();
+    assert_eq!(head_slot_number.get(), 5);
+
+    // Events below the cutoff are gone and the retained ones still resolve.
+    assert!(db.get::<EventByNumber>(&EventNumber(0)).unwrap().is_none());
+    assert!(db.get::<EventByNumber>(&EventNumber(35)).unwrap().is_none());
+    assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+
+    // Pruning below the oldest remaining slot is a no-op rather than an error.
+    let again = LedgerDb::prune_up_to(db.clone(), SlotNumber::new(1), 100, &[]).unwrap();
+    assert_eq!(again, Default::default());
+    assert_eq!(LedgerDb::pruned_up_to(&db).unwrap(), Some(cutoff));
+
+    // Compaction after a prune must leave the surviving rows readable.
+    LedgerDb::compact_pruned_cfs(&db).unwrap();
+    assert!(db
+        .get::<SlotByNumber>(&SlotNumber::new(5))
+        .unwrap()
+        .is_some());
+    assert!(db.get::<EventByNumber>(&EventNumber(36)).unwrap().is_some());
+}
+
+/// A hash shared with retained history keeps its lookup.
+///
+/// `SlotByHash` and `BatchByHash` hold one number per hash and the last write wins, so when
+/// a pruned row and a retained row carry the same hash the mapping already names the
+/// retained one. Deleting it because the pruned row had that hash loses the lookup for
+/// history that is still here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_shared_with_retained_history_keeps_its_mapping() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    // Four slots, every one of them carrying the same slot hash and the same batch hash.
+    let shared = [7u8; 32];
+    for slot_num in 0..4 {
+        let mut block = MockBlock::default();
+        block.header.height = slot_num;
+        block.header.hash = MockHash(shared);
+        let mut slot = SlotCommit::<_, i32, TestTxReceiptContents>::new(block, vec![]);
+        slot.add_batch(BatchReceipt::<i32, TestTxReceiptContents> {
+            batch_hash: shared,
+            tx_receipts: vec![],
+            ignored_tx_receipts: vec![],
+            inner: 0,
+        });
+        storage_manager.commit(&ledger_db.materialize_slot(slot, b"state-root").unwrap());
+    }
+    assert_eq!(
+        db.get::<SlotByHash>(&shared).unwrap(),
+        Some(SlotNumber::new(3))
+    );
+    assert_eq!(
+        db.get::<BatchByHash>(&shared).unwrap(),
+        Some(sov_db::schema::types::BatchNumber(3))
+    );
+
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &[]).unwrap();
+
+    assert_eq!(
+        db.get::<SlotByHash>(&shared).unwrap(),
+        Some(SlotNumber::new(3)),
+        "the mapping names a retained slot and must survive"
+    );
+    assert_eq!(
+        db.get::<BatchByHash>(&shared).unwrap(),
+        Some(sov_db::schema::types::BatchNumber(3)),
+        "the mapping names a retained batch and must survive"
+    );
+}
+
+/// Emptying a table must not restart its numbering.
+///
+/// `get_next_items_numbers` reads the largest key in each table and falls back to zero when
+/// there is none, which was safe while nothing ever deleted from the tail. A retained window
+/// holding no batches empties `BatchByNumber`, `TxByNumber` and `EventByNumber` outright, and
+/// the numbers would then be handed out a second time: a later slot's batch range would sit
+/// below an earlier slot's, and the next pass would compute `to - from` with `to` the smaller
+/// of the two. All it takes is a quiet spell longer than the retention window.
+#[tokio::test(flavor = "multi_thread")]
+async fn pruning_an_empty_window_does_not_reset_numbering() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    for slot_num in 0..3 {
+        storage_manager.commit(&create_slot_schema_batch(slot_num, &ledger_db));
+    }
+    for slot_num in 3..6 {
+        storage_manager.commit(&create_empty_slot_schema_batch(slot_num, &ledger_db));
+    }
+    let before = ledger_db.get_next_items_numbers().unwrap();
+    assert_eq!(
+        (before.batch_number, before.tx_number, before.event_number),
+        (6, 18, 36)
+    );
+
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &[]).unwrap();
+    ledger_db.replace_reader(storage_manager.create_ledger_storage());
+
+    let after = ledger_db.get_next_items_numbers().unwrap();
+    assert_eq!(
+        (after.batch_number, after.tx_number, after.event_number),
+        (before.batch_number, before.tx_number, before.event_number),
+        "pruning must not change the next item numbers"
+    );
+    // The floor is what carries them, and it is exact rather than re-derived from rows the
+    // pass deleted - those reads are what used to report tx and event as 0.
+    let floor = ledger_db.pruned_floor().await.unwrap().unwrap();
+    assert_eq!(
+        (floor.slot, floor.batch, floor.tx, floor.event),
+        (3, 6, 18, 36)
+    );
+
+    // A slot committed after the prune numbers above the floor, so nothing is reused.
+    storage_manager.commit(&create_slot_schema_batch(6, &ledger_db));
+    ledger_db.replace_reader(storage_manager.create_ledger_storage());
+    let slot = ledger_db
+        .get_slot_by_number::<i32, TestTxReceiptContents, TestEventKeyOnly>(
+            SlotNumber::new(6),
+            sov_rollup_interface::node::ledger_api::QueryMode::Compact,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot.batch_range, 6..8, "batch numbers must not be reused");
+
+    // And the pass that follows does not underflow on `to - from`.
+    storage_manager.commit(&create_empty_slot_schema_batch(7, &ledger_db));
+    let stats = LedgerDb::prune_up_to(db, SlotNumber::new(7), 100, &[]).unwrap();
+    assert_eq!(stats.slots, 4);
+}
+
+/// A hash whose earliest inclusion was pruned resolves to a retained one.
+///
+/// `TxByHash` is left behind by the pruner, so the index still names every inclusion of a
+/// hash, pruned ones included. Resolving to the first number alone reported a retained
+/// transaction as missing, and fetching the row it named panicked on an `unwrap`.
+// Multi-threaded: the by-hash lookup uses `block_in_place`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_inclusion_resolves_to_a_retained_one() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    // The fixture reuses its tx hashes across slots, so this hash is included once per slot:
+    // tx numbers 0, 6, 12, 18, 24, 30.
+    for slot_num in 0..6 {
+        storage_manager.commit(&create_slot_schema_batch(slot_num, &ledger_db));
+    }
+    let hash = [0u8; 32];
+    assert_eq!(
+        ledger_db.get_tx_numbers_by_hash(&hash).await.unwrap(),
+        vec![0, 6, 12, 18, 24, 30]
+    );
+
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &[]).unwrap();
+
+    let found = ledger_db
+        .get_tx_by_hash::<TestTxReceiptContents, TestEventKeyOnly>(&hash, QueryMode::Compact)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.map(|(number, _)| number),
+        Some(18),
+        "the oldest retained inclusion must be returned, not the pruned first one"
+    );
+
+    // The answer follows the floor as it advances. Slot 5 is the highest that exists, so
+    // this prunes everything below it and leaves tx 30 as the only inclusion left.
+    LedgerDb::prune_up_to(db.clone(), SlotNumber::new(5), 100, &[]).unwrap();
+    let found = ledger_db
+        .get_tx_by_hash::<TestTxReceiptContents, TestEventKeyOnly>(&hash, QueryMode::Compact)
+        .await
+        .unwrap();
+    assert_eq!(found.map(|(number, _)| number), Some(30));
+}
+
+/// A retained key's events outlive the transactions that emitted them.
+///
+/// This is what lets a Hyperlane validator rebuild its merkle tree from
+/// `MerkleTreeHook/InsertedIntoTree` after the history around it is gone: `/ledger/events/
+/// by-key` reads `EventByKey` and then `EventByNumber`, and touches neither the transaction
+/// nor the slot. The fixture alternates `k1` and `k2` within every transaction, so retaining
+/// one of them leaves the pruned event numbers non-contiguous and the range delete has to be
+/// split around each survivor.
+// Multi-threaded: the by-key walk uses `block_in_place`.
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_event_keys_outlive_their_transactions() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut storage_manager = SimpleLedgerStorageManager::new(temp_dir.path());
+    let ledger_storage = storage_manager.create_ledger_storage();
+    let db = storage_manager.get_db();
+    let ledger_db = LedgerDb::with_reader(ledger_storage).unwrap();
+
+    for slot_num in 0..6 {
+        let schema_batch = create_slot_schema_batch(slot_num, &ledger_db);
+        storage_manager.commit(&schema_batch);
+    }
+
+    let retain = [sov_rollup_interface::stf::EventKey::new(b"k1")];
+    let stats = LedgerDb::prune_up_to(db.clone(), SlotNumber::new(3), 100, &retain).unwrap();
+
+    assert_eq!(stats.slots, 3);
+    assert_eq!(stats.transactions, 18);
+    // 3 slots x 2 batches x 3 txs x 2 events, half of them under the retained key.
+    assert_eq!(
+        stats.events, 18,
+        "retained events must not be counted as deleted"
+    );
+
+    // `k1` is the first event of each transaction, so it holds the even numbers.
+    for number in 0..36u64 {
+        let row = db.get::<EventByNumber>(&EventNumber(number)).unwrap();
+        if number % 2 == 0 {
+            assert!(row.is_some(), "retained event {number} must survive");
+        } else {
+            assert!(row.is_none(), "pruned event {number} must be gone");
+        }
+    }
+
+    // Their transactions are gone all the same: retention is per event, not per transaction.
+    for tx in 0..18u64 {
+        assert!(
+            db.get::<TxByNumber>(&TxNumber(tx)).unwrap().is_none(),
+            "transaction {tx} below the cutoff must be pruned"
+        );
+    }
+
+    // The point of all of it: the by-key walk still serves the orphaned events.
+    let page = sov_db::ledger_db::event_helper::get_events_by_key_helper::<TestEventNumber>(
+        &ledger_db, "k1", None, 100, None,
+    )
+    .await
+    .unwrap();
+    let returned: Vec<u64> = page.events_response.iter().map(|e| e.0).collect();
+    assert_eq!(
+        returned,
+        (0..72u64).step_by(2).collect::<Vec<_>>(),
+        "every k1 event must still be readable, pruned slots included"
+    );
+
+    // And the pruned key is absent from the index rather than resolving to deleted rows.
+    let pruned = sov_db::ledger_db::event_helper::get_events_by_key_helper::<TestEventNumber>(
+        &ledger_db, "k2", None, 100, None,
+    )
+    .await
+    .unwrap();
+    let returned: Vec<u64> = pruned.events_response.iter().map(|e| e.0).collect();
+    assert_eq!(
+        returned,
+        (37..72u64).step_by(2).collect::<Vec<_>>(),
+        "k2 must keep only what is at or above the cutoff"
+    );
+
+    // Compaction drops the tombstones around the survivors without taking them too.
+    LedgerDb::compact_pruned_cfs(&db).unwrap();
+    assert!(db.get::<EventByNumber>(&EventNumber(0)).unwrap().is_some());
+    assert!(db.get::<EventByNumber>(&EventNumber(1)).unwrap().is_none());
 }

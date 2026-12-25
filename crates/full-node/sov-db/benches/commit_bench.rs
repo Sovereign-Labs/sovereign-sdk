@@ -334,6 +334,7 @@ fn main() {
         kernel_page_cache_upper_levels: None,
         nomt_metrics_enabled: true,
         pruner: PrunerConfig::Off,
+        ledger_pruner: Default::default(),
     };
     let mut manager = Manager::new(config, false).unwrap();
     let mut rng = StdRng::seed_from_u64(SEED);

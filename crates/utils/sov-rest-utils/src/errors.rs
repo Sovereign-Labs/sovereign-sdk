@@ -49,6 +49,29 @@ pub fn not_implemented_501() -> Response {
     .into_response()
 }
 
+/// For a resource that existed and has since been pruned, which is not the same answer as
+/// one that was never assigned.
+pub fn gone_410(
+    resource_name_capitalized: &str,
+    resource_id: impl ToString,
+    oldest: u64,
+) -> Response {
+    ErrorObject {
+        status: StatusCode::GONE,
+        message: format!(
+            "{} '{}' has been pruned; the oldest available is '{}'",
+            resource_name_capitalized,
+            resource_id.to_string(),
+            oldest
+        ),
+        details: json_obj!({
+            "id": resource_id.to_string(),
+            "oldest_available": oldest,
+        }),
+    }
+    .into_response()
+}
+
 /// Returns a 404 error when the given resource was not found.
 pub fn not_found_404(resource_name_capitalized: &str, resource_id: impl ToString) -> Response {
     ErrorObject {

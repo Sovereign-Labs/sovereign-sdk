@@ -286,12 +286,32 @@ pub struct PaginatedEventResponse<E> {
     pub next: Option<String>,
 }
 
+/// The oldest slot, batch, transaction and event a pruned ledger still holds. Anything below
+/// a field existed once and has been deleted, which callers report differently from an
+/// identifier that was never assigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerFloor {
+    /// Oldest retained slot number.
+    pub slot: u64,
+    /// Oldest retained batch number.
+    pub batch: u64,
+    /// Oldest retained transaction number.
+    pub tx: u64,
+    /// Oldest retained event number.
+    pub event: u64,
+}
+
 /// A [`LedgerStateProvider`] provides a way to query the ledger for information about
 /// slots, batches, transactions, and events.
 #[async_trait]
 pub trait LedgerStateProvider {
     /// The error type for fallible methods on this trait.
     type Error: std::fmt::Display + Send + Sync + 'static;
+
+    /// The oldest history the ledger still holds, or `None` when nothing has been pruned.
+    async fn pruned_floor(&self) -> Result<Option<LedgerFloor>, Self::Error> {
+        Ok(None)
+    }
 
     /// Get the latest slot number in the ledger.
     async fn get_head_slot_number(&self) -> Result<SlotNumber, Self::Error>;
@@ -412,19 +432,24 @@ pub trait LedgerStateProvider {
         T: TxReceiptContents,
         E: for<'a> TryFrom<(u64, &'a StoredEvent), Error = anyhow::Error> + Send + Sync,
     {
-        let tx_id = self
-            .resolve_tx_identifier(&TxIdentifier::Hash(*hash))
-            .await?;
-        if let Some(tx_id) = tx_id {
-            let mut txs = self
-                .get_transactions(&[TxIdentifier::Number(tx_id)], query_mode)
-                .await?;
-            assert_eq!(txs.len(), 1, "Tx id was in storage, but a query for it returned {} results. This is a bug, please report it.", txs.len());
-            let tx = txs.pop().flatten().unwrap(); // Safety: We just asserted that there is exactly one result
-            Ok(Some((tx_id, tx)))
-        } else {
-            Ok(None)
+        // Every inclusion, not just the first: a hash can be included more than once, and
+        // pruning deletes the row while leaving the hash index behind. Resolving to the first
+        // number alone would report a retained inclusion as missing, and fetching a row that
+        // is no longer there used to panic.
+        let tx_numbers = self.get_tx_numbers_by_hash(hash).await?;
+        if tx_numbers.is_empty() {
+            return Ok(None);
         }
+        let identifiers: Vec<_> = tx_numbers
+            .iter()
+            .copied()
+            .map(TxIdentifier::Number)
+            .collect();
+        let txs = self.get_transactions(&identifiers, query_mode).await?;
+        Ok(tx_numbers
+            .into_iter()
+            .zip(txs)
+            .find_map(|(number, tx)| tx.map(|tx| (number, tx))))
     }
 
     /// Get a list of transaction numbers by hash. Since a tx hash itself

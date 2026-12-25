@@ -50,6 +50,8 @@ pub enum SubscriptionStreamError {
     },
     #[error("Requested future data. The next available item is {next_available}")]
     RequestedFutureData { next_available: u64 },
+    #[error("Requested pruned history. The oldest available item is {oldest_available}")]
+    RequestedPrunedData { oldest_available: u64 },
     #[error("Internal server error")]
     Internal,
 }
@@ -100,6 +102,15 @@ impl ReportableWsError for SubscriptionStreamError {
                     "description": "Attempted to subscribe to data that hasn't been produced yet.",
                     "details": {
                         "next_available": *next_available,
+                    },
+                })
+            }
+            SubscriptionStreamError::RequestedPrunedData { oldest_available } => {
+                json_obj!({
+                    "error": "REQUESTED_PRUNED_DATA",
+                    "description": "Attempted to subscribe from a point that has been pruned.",
+                    "details": {
+                        "oldest_available": *oldest_available,
                     },
                 })
             }

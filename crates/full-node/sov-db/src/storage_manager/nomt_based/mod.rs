@@ -1,7 +1,10 @@
 //! Implementation of [`HierarchicalStorageManager`] based on NOMT
 
 mod groups;
+mod ledger_pruning;
 mod pruning;
+
+use self::ledger_pruning::LedgerPruningController;
 #[cfg(test)]
 mod tests;
 
@@ -142,6 +145,7 @@ pub struct NomtStorageManager<Da: DaSpec, H, S: InitializableNativeNomtStorage<H
     /// Owns the pruning schedule and runtime: the resolved policy, the in-flight background
     /// pruner job, and test-only observability counters.
     pruning: PruningController,
+    ledger_pruning: LedgerPruningController,
 
     /// When true, `create_state_for` will generate witness hints for ZK proving.
     witness_generation_enabled: bool,
@@ -169,6 +173,8 @@ where
         witness_generation: bool,
     ) -> anyhow::Result<Self> {
         let mut pruning = PruningController::new(custom_config.config().pruner());
+        let ledger_pruning =
+            LedgerPruningController::new(custom_config.config().ledger_pruner.clone());
         let mut db_group = DbGroup::new(custom_config)?;
         db_group.update_ledger_finalized_height()?;
         // Run the one-time startup prune now (a no-op unless `PrunerConfig::OnceAtStartup`), before
@@ -182,6 +188,7 @@ where
             nomt_snapshots: Arc::new(Default::default()),
             db_group,
             pruning,
+            ledger_pruning,
             witness_generation_enabled: witness_generation,
             _phantom_s: Default::default(),
         })
@@ -589,6 +596,9 @@ where
             ?preparation_time,
             ?apply_time,
             "Finalization complete");
+
+        self.ledger_pruning
+            .on_finalize(&self.db_group, block_header.height())?;
 
         let pruning_commit_time = self
             .pruning
