@@ -64,6 +64,8 @@ mod tests {
             chain_id: 4321,
             chain_name: "TestChain".to_owned(),
             chain_hash_overrides: overrides,
+            hyperlane_bridge_domain: None,
+            accept_legacy_v0_txs_until_height: 0,
         }
     }
 

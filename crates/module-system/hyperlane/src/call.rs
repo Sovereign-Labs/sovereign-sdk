@@ -6,6 +6,7 @@ use sov_bank::Amount;
 use sov_modules_api::macros::{config_value, UniversalWallet};
 use sov_modules_api::{
     Context, EventEmitter, GasMeter, HexHash, HexString, SafeVec, Spec, TxState,
+    HYPERLANE_BRIDGE_DOMAIN,
 };
 use strum::{EnumDiscriminants, EnumIs, VariantArray};
 
@@ -117,7 +118,7 @@ where
         let message = Message {
             version: MESSAGE_VERSION,
             nonce: dispatch_state.nonce,
-            origin_domain: config_value!("HYPERLANE_BRIDGE_DOMAIN"),
+            origin_domain: *HYPERLANE_BRIDGE_DOMAIN,
             sender,
             dest_domain: destination_domain,
             recipient: recipient_address,
@@ -189,7 +190,7 @@ where
             message.version,
             MESSAGE_VERSION,
         );
-        let bridge_domain = config_value!("HYPERLANE_BRIDGE_DOMAIN");
+        let bridge_domain = *HYPERLANE_BRIDGE_DOMAIN;
 
         // Ensure the message is intended for us
         anyhow::ensure!(
@@ -301,7 +302,7 @@ fn validate_validator_announcement<S: Spec>(
     signature: ValidatorSignature,
     gas_meter: &mut impl GasMeter<Spec = S>,
 ) -> Result<()> {
-    let domain = config_value!("HYPERLANE_BRIDGE_DOMAIN");
+    let domain = *HYPERLANE_BRIDGE_DOMAIN;
 
     let domain_hash = DomainHash::new(
         domain,

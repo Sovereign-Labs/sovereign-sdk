@@ -248,6 +248,10 @@ struct ChainConfigToml {
     chain_name: MaybeConst<String>,
     #[serde(rename = "CHAIN_HASH_OVERRIDES")]
     chain_hash_overrides: MaybeConst<Vec<ChainHashOverrideToml>>,
+    #[serde(rename = "HYPERLANE_BRIDGE_DOMAIN", default)]
+    hyperlane_bridge_domain: Option<MaybeConst<u32>>,
+    #[serde(rename = "ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT", default)]
+    accept_legacy_v0_txs_until_height: Option<MaybeConst<u64>>,
 }
 
 /// A TOML value that is written either bare (`CHAIN_ID = 4321`) or in the `{ const = ... }`
@@ -327,11 +331,12 @@ fn resolve_chain_hash_overrides(
         .collect()
 }
 
-/// Parses the patchable chain identity values from a complete `constants.toml` document.
+/// Parses the patchable chain configuration values from a complete `constants.toml` document.
 ///
-/// Values outside `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` are ignored, but all
-/// three keys must be present. Each value may use either the bare or the `{ const = ... }`
-/// form.
+/// Values outside `CHAIN_ID`, `CHAIN_NAME`, `CHAIN_HASH_OVERRIDES`, `HYPERLANE_BRIDGE_DOMAIN`,
+/// and `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT` are ignored. `CHAIN_ID`, `CHAIN_NAME`, and
+/// `CHAIN_HASH_OVERRIDES` must be present, while the remaining keys default cleanly when omitted.
+/// Each value may use either the bare or the `{ const = ... }` form.
 #[cfg(feature = "toml")]
 pub fn parse_chain_config_toml(input: &str) -> Result<ChainConfig, String> {
     let value: toml::Value = toml::from_str(input).map_err(|error| error.to_string())?;
@@ -349,6 +354,15 @@ pub fn parse_chain_config_value(value: toml::Value) -> Result<ChainConfig, Strin
         chain_hash_overrides: resolve_chain_hash_overrides(
             &input.constants.chain_hash_overrides.into_inner(),
         )?,
+        hyperlane_bridge_domain: input
+            .constants
+            .hyperlane_bridge_domain
+            .map(MaybeConst::into_inner),
+        accept_legacy_v0_txs_until_height: input
+            .constants
+            .accept_legacy_v0_txs_until_height
+            .map(MaybeConst::into_inner)
+            .unwrap_or(0),
     };
     validate_chain_config(&config).map_err(|error| error.to_string())?;
     Ok(config)
@@ -384,7 +398,7 @@ impl ChainHashOverride {
 /// Magic prefix of a patchable chain-configuration record.
 pub const CHAIN_CONFIG_MAGIC: [u8; 16] = *b"SOV_CHAIN_CONFIG";
 /// Version of the patchable chain-configuration payload.
-pub const CHAIN_CONFIG_VERSION: u32 = 1;
+pub const CHAIN_CONFIG_VERSION: u32 = 2;
 /// Capacity reserved for the Borsh chain-configuration payload.
 pub const CHAIN_CONFIG_PAYLOAD_CAPACITY: usize = 8192;
 /// Total fixed byte length of a patchable chain-configuration record.
@@ -395,7 +409,7 @@ pub const CHAIN_CONFIG_MAX_NAME_LEN: usize = 256;
 /// Maximum number of chain hash overrides in one record.
 pub const CHAIN_CONFIG_MAX_OVERRIDES: usize = 64;
 /// Domain separator used by the chain-configuration record digest.
-pub const CHAIN_CONFIG_DIGEST_DOMAIN: &[u8] = b"SOV_CHAIN_CONFIG_V1";
+pub const CHAIN_CONFIG_DIGEST_DOMAIN: &[u8] = b"SOV_CHAIN_CONFIG_V2";
 
 const CHAIN_CONFIG_SPEC: BinarySectionSpec = BinarySectionSpec::new(
     CHAIN_CONFIG_MAGIC,
@@ -413,6 +427,10 @@ pub struct ChainConfig {
     pub chain_name: String,
     /// Historical schema hashes selected by rollup height.
     pub chain_hash_overrides: Vec<ChainHashOverride>,
+    /// Hyperlane bridge domain identifier, when configured in `constants.toml`.
+    pub hyperlane_bridge_domain: Option<u32>,
+    /// Rollup execution height below which legacy V0 transactions remain accepted.
+    pub accept_legacy_v0_txs_until_height: u64,
 }
 
 /// Error returned when encoding, decoding, or validating a chain-configuration record.
