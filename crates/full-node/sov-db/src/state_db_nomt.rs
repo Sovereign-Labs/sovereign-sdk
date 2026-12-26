@@ -84,21 +84,26 @@ impl<H: digest::Digest<OutputSize = digest::typenum::U32> + Send + Sync> NomtSta
     pub(crate) fn commit(&self, overlay: StateOverlay) -> anyhow::Result<MerklizedCommitMetric> {
         let start = std::time::Instant::now();
         let StateOverlay { user, kernel } = overlay;
-        // 1.
+
         #[cfg(feature = "test-utils")]
         crate::test_utils::CommitFaultInjectionLocation::BeforeCommittingKernelNomt
             .inject_fault_if_configured();
 
-        // 2.
-        let write_kernel = self.commit_kernel(kernel)?;
+        let (write_kernel, write_user) = std::thread::scope(|s| {
+            let span = tracing::Span::current();
+            let user = s.spawn(move || {
+                let _guard = span.entered();
+                #[cfg(feature = "test-utils")]
+                crate::test_utils::CommitFaultInjectionLocation::BeforeCommittingUserNomt
+                    .inject_fault_if_configured();
 
-        // 3.
-        #[cfg(feature = "test-utils")]
-        crate::test_utils::CommitFaultInjectionLocation::BeforeCommittingUserNomt
-            .inject_fault_if_configured();
-
-        // 4.
-        let write_user = self.commit_user(user)?;
+                self.commit_user(user)
+            });
+            // Finish the kernel commit before propagating an injected user panic.
+            let write_kernel = self.commit_kernel(kernel);
+            (write_kernel, crate::join_scoped(user))
+        });
+        let (write_kernel, write_user) = (write_kernel?, write_user?);
 
         let total = start.elapsed();
         Ok(MerklizedCommitMetric {

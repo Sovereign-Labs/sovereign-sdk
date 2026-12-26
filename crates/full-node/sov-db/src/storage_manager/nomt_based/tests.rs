@@ -17,6 +17,7 @@ use crate::historical_state::HistoricalStateReader;
 use crate::ledger_db::LedgerDb;
 use crate::schema::types::slot_key::{SlotKey, SlotValue};
 use crate::schema::types::{BatchNumber, DiscardedBlobNumber, StoredSlot};
+use crate::state_db_nomt::NomtStateDb;
 use crate::storage_manager::tests::arbitrary::ForkDescription;
 use crate::storage_manager::tests::data_helpers::verify_accessory_db;
 use crate::storage_manager::tests::generic_tests::{
@@ -641,6 +642,35 @@ fn build_finalized_backlog_off(db_path: &Path, keys_to_write: &[Vec<u64>]) {
     }
     // Pruning was off, so nothing was pruned and the full backlog is intact on disk.
     assert_eq!(storage_manager.pruning_commits_count(), 0);
+}
+
+#[test]
+fn restart_rolls_back_user_nomt_when_only_user_committed() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    build_finalized_backlog_off(temp_dir.path(), &[vec![1], vec![1]]);
+    let config = RollupDbConfig::default_in_path(temp_dir.path().to_path_buf());
+
+    // Simulate a crash after the user commit reached disk but before the kernel commit did.
+    let db = NomtStateDb::<H>::new(config.clone())?;
+    let before = db.get_root_hashes();
+    let key = KeyPath::from(H::digest([1, 0, 0]));
+    let write = nomt::KeyReadWrite::Write(Some(2u64.to_be_bytes().to_vec()));
+    db.user
+        .begin_session(Default::default())
+        .finish(vec![(key, write)])?
+        .into_overlay()
+        .commit(&db.user)?;
+    drop(db);
+
+    let partial = NomtStateDb::<H>::new(config.clone())?.get_root_hashes();
+    assert_ne!(partial.user, before.user);
+    assert_eq!(partial.kernel, before.kernel);
+
+    drop(Sm::new(config.clone(), false)?);
+    let recovered = NomtStateDb::<H>::new(config)?.get_root_hashes();
+    assert_eq!(recovered.user, before.user);
+    assert_eq!(recovered.kernel, before.kernel);
+    Ok(())
 }
 
 /// `PrunerConfig::OnceAtStartup` must, when the storage manager is constructed, synchronously prune
