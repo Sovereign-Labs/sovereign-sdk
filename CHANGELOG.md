@@ -1,3 +1,6 @@
+# 2026-12-28
+- #3256 EVM: custom precompiles can now revert by returning the new `PrecompileError::Revert { gas_used, output }`, which refunds unspent gas and returns `output` to the caller. All other errors still consume all forwarded gas. Exhaustive matches on `PrecompileError` need a new arm. Switching a live precompile to `Revert` is state-breaking and must be gated by an activation height.
+
 # 2026-11-19
 - #2443 DB: STF infos for the prover now live in a separate `ProofManagerDb` (`<storage>/proof-manager`) instead of the `LedgerDb`. They are written only once their DA block is finalized, so the prover is no longer notified about non-finalized slots. The legacy STF-info column families stay in the `LedgerDb` so existing databases still open.
 
