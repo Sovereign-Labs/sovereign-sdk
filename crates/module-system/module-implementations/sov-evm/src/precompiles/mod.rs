@@ -32,6 +32,9 @@ pub struct PrecompileOutput {
 }
 
 /// Error from a Sovereign precompile.
+///
+/// Every variant except [`PrecompileError::Revert`] halts the call frame: all forwarded gas is
+/// consumed and the caller receives empty return data.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum PrecompileError {
     /// The precompile ran out of EVM gas.
@@ -43,6 +46,19 @@ pub enum PrecompileError {
     /// The precompile failed while reading Sovereign state.
     #[error("precompile state error: {0}")]
     State(String),
+    /// The precompile reverted, like a Solidity `revert`: unspent gas is refunded and `output` is
+    /// returned to the caller.
+    ///
+    /// Contracts can observe both fields, so they must be identical in native execution, DA replay
+    /// and zk execution. For a precompile that is already live, replacing another error with this
+    /// one is state-breaking and must be gated by an activation height.
+    #[error("precompile reverted with output {output}")]
+    Revert {
+        /// EVM gas consumed by the precompile. The call runs out of gas if this exceeds its limit.
+        gas_used: u64,
+        /// Revert data returned to the EVM caller, conventionally an ABI-encoded Solidity error.
+        output: Bytes,
+    },
 }
 
 /// Execution environment passed to Sovereign precompiles.
@@ -151,7 +167,13 @@ where
         };
 
         if let Err(error) = &result {
-            if !matches!(error, PrecompileError::OutOfGas) && ctx.journal().depth() == 1 {
+            // The error context only describes halts. Out-of-gas has its own halt reason, and
+            // reverts carry their own output.
+            let needs_error_context = !matches!(
+                error,
+                PrecompileError::OutOfGas | PrecompileError::Revert { .. }
+            );
+            if needs_error_context && ctx.journal().depth() == 1 {
                 ctx.local_mut()
                     .set_precompile_error_context(error.to_string());
             }
@@ -180,32 +202,29 @@ where
 }
 
 fn convert_to_interpreter_result(result: PrecompileResult, gas_limit: u64) -> InterpreterResult {
-    match result {
-        Ok(output) => {
-            let mut gas = Gas::new(gas_limit);
-            if !gas.record_cost(output.gas_used) {
-                return InterpreterResult {
-                    result: InstructionResult::PrecompileOOG,
-                    gas: Gas::new(gas_limit),
-                    output: Bytes::new(),
-                };
-            }
-            InterpreterResult {
-                result: InstructionResult::Return,
-                gas,
-                output: output.bytes,
-            }
+    let (result, gas_used, output) = match result {
+        Ok(output) => (InstructionResult::Return, output.gas_used, output.bytes),
+        Err(PrecompileError::Revert { gas_used, output }) => {
+            (InstructionResult::Revert, gas_used, output)
         }
-        Err(PrecompileError::OutOfGas) => InterpreterResult {
+        Err(PrecompileError::OutOfGas) => (InstructionResult::PrecompileOOG, 0, Bytes::new()),
+        Err(PrecompileError::InvalidInput(_) | PrecompileError::State(_)) => {
+            (InstructionResult::PrecompileError, 0, Bytes::new())
+        }
+    };
+
+    let mut gas = Gas::new(gas_limit);
+    if !gas.record_cost(gas_used) {
+        return InterpreterResult {
             result: InstructionResult::PrecompileOOG,
             gas: Gas::new(gas_limit),
             output: Bytes::new(),
-        },
-        Err(_) => InterpreterResult {
-            result: InstructionResult::PrecompileError,
-            gas: Gas::new(gas_limit),
-            output: Bytes::new(),
-        },
+        };
+    }
+    InterpreterResult {
+        result,
+        gas,
+        output,
     }
 }
 
@@ -223,5 +242,33 @@ mod tests {
             9,
         );
         assert_eq!(result.result, InstructionResult::PrecompileOOG);
+    }
+
+    #[test]
+    fn interpreter_result_reports_revert_with_output_and_unspent_gas() {
+        let output = Bytes::from_static(b"revert data");
+        let result = convert_to_interpreter_result(
+            Err(PrecompileError::Revert {
+                gas_used: 300,
+                output: output.clone(),
+            }),
+            1_000,
+        );
+        assert_eq!(result.result, InstructionResult::Revert);
+        assert_eq!(result.gas.remaining(), 700);
+        assert_eq!(result.output, output);
+    }
+
+    #[test]
+    fn interpreter_result_reports_oog_when_revert_cost_exceeds_limit() {
+        let result = convert_to_interpreter_result(
+            Err(PrecompileError::Revert {
+                gas_used: 10,
+                output: Bytes::from_static(b"unused"),
+            }),
+            9,
+        );
+        assert_eq!(result.result, InstructionResult::PrecompileOOG);
+        assert_eq!(result.output, Bytes::new());
     }
 }

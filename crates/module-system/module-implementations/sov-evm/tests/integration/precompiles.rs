@@ -10,7 +10,8 @@ use sov_address::{EthereumAddress, FromVmAddress, MultiAddress, MultiAddressEvm}
 use sov_bank::{config_gas_token_id, Amount, Coins};
 use sov_eth_dev_signer::Signer;
 use sov_evm::precompiles::{
-    BankBalancePrecompile, SequencingTimestampPrecompile, BANK_BALANCE_PRECOMPILE_ADDRESS,
+    BankBalancePrecompile, EvmPrecompileEnv, EvmPrecompileSet, PrecompileError, PrecompileResult,
+    SequencingTimestampPrecompile, BANK_BALANCE_PRECOMPILE_ADDRESS,
     SEQUENCING_TIMESTAMP_PRECOMPILE_ADDRESS,
 };
 use sov_evm::{
@@ -24,7 +25,7 @@ use sov_modules_api::configurable_spec::ConfigurableSpec;
 use sov_modules_api::macros::config_value;
 use sov_modules_api::sov_universal_wallet::schema::UniversalWallet;
 use sov_modules_api::transaction::Transaction;
-use sov_modules_api::{RawTx, SafeVec, Spec, TxEffect};
+use sov_modules_api::{RawTx, SafeVec, Spec, TxEffect, TxState};
 use sov_rollup_interface::da::Time;
 use sov_rollup_interface::execution_mode::Native;
 use sov_test_utils::runtime::genesis::optimistic::HighLevelOptimisticGenesisConfig;
@@ -62,6 +63,30 @@ sov_evm::generate_precompile_set! {
     struct CompositePrecompiles<S> {
         bank_balance: BankBalancePrecompile<S>,
         sequencing_timestamp: SequencingTimestampPrecompile<S>,
+    }
+}
+
+const REVERTING_PRECOMPILE_ADDRESS: Address = address!("0000000000000000000000000000000000010003");
+const REVERTING_PRECOMPILE_GAS: u64 = 1_234;
+
+/// Always reverts, echoing its input as the revert data.
+#[derive(Clone, Default)]
+struct RevertingPrecompile;
+
+impl<S: Spec> EvmPrecompileSet<S> for RevertingPrecompile {
+    const ADDRESSES: &'static [Address] = &[REVERTING_PRECOMPILE_ADDRESS];
+
+    fn execute<ST: TxState<S>>(
+        &self,
+        _address: Address,
+        input: &[u8],
+        _gas_limit: u64,
+        _env: &mut EvmPrecompileEnv<'_, S, ST>,
+    ) -> PrecompileResult {
+        Err(PrecompileError::Revert {
+            gas_used: REVERTING_PRECOMPILE_GAS,
+            output: Bytes::copy_from_slice(input),
+        })
     }
 }
 
@@ -176,6 +201,12 @@ define_runtime!(
     CompositeRuntime,
     CompositeRuntimeCall,
     Evm<S, CompositePrecompiles<S>>
+);
+define_runtime!(
+    reverting_runtime,
+    RevertingRuntime,
+    RevertingRuntimeCall,
+    Evm<S, RevertingPrecompile>
 );
 
 #[track_caller]
@@ -884,6 +915,85 @@ fn rpc_trace_paths_initialize_custom_precompiles() {
         };
         assert_eq!(frame.error, None);
         assert_eq!(frame.revert_reason, None);
+    });
+}
+
+#[test]
+fn reverting_precompile_returns_output_and_unspent_gas_to_calling_contract() {
+    let PrecompileSetup {
+        mut runner, caller, ..
+    } = reverting_runtime::setup_with_enabled_custom_precompiles(vec![
+        REVERTING_PRECOMPILE_ADDRESS,
+    ]);
+    let tester = deploy_tester(&mut runner, &caller);
+
+    let revert_data = Bytes::from_static(b"revert data");
+    let call = PrecompileTester::callPrecompileCall {
+        precompile: REVERTING_PRECOMPILE_ADDRESS,
+        input: revert_data.clone(),
+    };
+    let (tx, tx_hash) = create_evm_tx_with_hash::<reverting_runtime::RT, S>(
+        1,
+        &caller,
+        TxKind::Call(tester),
+        Bytes::from(call.abi_encode()),
+        1_000_000,
+    );
+    runner.execute_transaction(TransactionTestCase {
+        input: tx,
+        assert: Box::new(|ctx, _state| {
+            assert!(ctx.tx_receipt.is_successful());
+        }),
+    });
+
+    runner.query_state(|state| {
+        let opts = GethDebugTracingOptions::new_tracer(GethDebugBuiltInTracerType::CallTracer);
+        let trace = Evm::<S, RevertingPrecompile>::default()
+            .debug_trace_transaction(&Default::default(), tx_hash, Some(opts), state)
+            .expect("debug_traceTransaction should trace the reverting precompile");
+        let GethTrace::CallTracer(frame) = trace else {
+            panic!("expected call tracer output");
+        };
+
+        assert_eq!(frame.error, None, "the calling contract should not fail");
+        let output = PrecompileTester::callPrecompileCall::abi_decode_returns(
+            &frame.output.expect("callPrecompile should return data"),
+        )
+        .expect("callPrecompile output should decode");
+        assert!(!output.success);
+        assert_eq!(output.result, revert_data);
+        assert_eq!(
+            frame.calls[0].gas_used,
+            U256::from(REVERTING_PRECOMPILE_GAS),
+            "the precompile should consume only the gas it reported, not all forwarded gas"
+        );
+    });
+}
+
+#[test]
+fn eth_call_exposes_revert_data_of_reverting_precompile() {
+    let PrecompileSetup { runner, caller, .. } =
+        reverting_runtime::setup_with_enabled_custom_precompiles(vec![
+            REVERTING_PRECOMPILE_ADDRESS,
+        ]);
+    let revert_data = Bytes::from_static(b"revert data");
+
+    runner.query_visible_state(|state| {
+        let error = Evm::<S, RevertingPrecompile>::default()
+            .eth_call(
+                precompile_request(
+                    caller.address(),
+                    REVERTING_PRECOMPILE_ADDRESS,
+                    revert_data.clone(),
+                ),
+                None,
+                None,
+                None,
+                state,
+            )
+            .expect_err("eth_call to a reverting precompile should fail");
+        let data = error.data().expect("revert error should carry data").get();
+        assert_eq!(data, format!("\"{revert_data}\""));
     });
 }
 
