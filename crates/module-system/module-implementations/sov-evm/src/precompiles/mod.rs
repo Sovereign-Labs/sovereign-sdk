@@ -244,6 +244,28 @@ mod tests {
         assert_eq!(result.result, InstructionResult::PrecompileOOG);
     }
 
+    // Halts must keep `Gas::new(gas_limit)` and empty output: changing either is state-breaking.
+    #[test]
+    fn interpreter_result_halts_with_unchanged_gas_and_empty_output() {
+        let gas_limit = 1_000;
+        for (error, expected_result) in [
+            (PrecompileError::OutOfGas, InstructionResult::PrecompileOOG),
+            (
+                PrecompileError::InvalidInput("bad input".to_string()),
+                InstructionResult::PrecompileError,
+            ),
+            (
+                PrecompileError::State("bad state".to_string()),
+                InstructionResult::PrecompileError,
+            ),
+        ] {
+            let result = convert_to_interpreter_result(Err(error), gas_limit);
+            assert_eq!(result.result, expected_result);
+            assert_eq!(result.gas, Gas::new(gas_limit));
+            assert_eq!(result.output, Bytes::new());
+        }
+    }
+
     #[test]
     fn interpreter_result_reports_revert_with_output_and_unspent_gas() {
         let output = Bytes::from_static(b"revert data");

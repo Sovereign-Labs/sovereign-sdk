@@ -997,6 +997,90 @@ fn eth_call_exposes_revert_data_of_reverting_precompile() {
     });
 }
 
+#[test]
+fn top_level_transaction_to_reverting_precompile_commits_failed_receipt_without_burning_gas() {
+    let PrecompileSetup {
+        mut runner, caller, ..
+    } = reverting_runtime::setup_with_enabled_custom_precompiles(vec![
+        REVERTING_PRECOMPILE_ADDRESS,
+    ]);
+    let gas_limit = 1_000_000;
+
+    runner.execute_transaction(TransactionTestCase {
+        input: create_evm_tx::<reverting_runtime::RT, S>(
+            0,
+            &caller,
+            TxKind::Call(REVERTING_PRECOMPILE_ADDRESS),
+            Bytes::from_static(b"revert data"),
+            gas_limit,
+        ),
+        assert: Box::new(move |ctx, state| {
+            assert!(ctx.tx_receipt.is_successful());
+            let receipt = Evm::<S>::default()
+                .receipt(0, state)
+                .expect("reverted call should have an EVM receipt")
+                .0;
+            assert!(!receipt.receipt.success);
+            assert!(
+                receipt.gas_used < gas_limit,
+                "a revert should not consume the full gas limit, but used {}",
+                receipt.gas_used
+            );
+        }),
+    });
+}
+
+#[test]
+fn eth_estimate_gas_exposes_revert_data_of_reverting_precompile() {
+    let PrecompileSetup { runner, caller, .. } =
+        reverting_runtime::setup_with_enabled_custom_precompiles(vec![
+            REVERTING_PRECOMPILE_ADDRESS,
+        ]);
+    let revert_data = Bytes::from_static(b"revert data");
+
+    runner.query_visible_state(|state| {
+        let error = Evm::<S, RevertingPrecompile>::default()
+            .eth_estimate_gas_helper(
+                precompile_request(
+                    caller.address(),
+                    REVERTING_PRECOMPILE_ADDRESS,
+                    revert_data.clone(),
+                ),
+                None,
+                None,
+                None,
+                state,
+            )
+            .expect_err("eth_estimateGas for a reverting precompile should fail");
+        let data = error.data().expect("revert error should carry data").get();
+        assert_eq!(data, format!("\"{revert_data}\""));
+    });
+}
+
+#[test]
+fn eth_create_access_list_reports_reverting_precompile() {
+    let PrecompileSetup { runner, caller, .. } =
+        reverting_runtime::setup_with_enabled_custom_precompiles(vec![
+            REVERTING_PRECOMPILE_ADDRESS,
+        ]);
+
+    runner.query_visible_state(|state| {
+        let access_list = Evm::<S, RevertingPrecompile>::default()
+            .eth_create_access_list(
+                precompile_request(caller.address(), REVERTING_PRECOMPILE_ADDRESS, Bytes::new()),
+                None,
+                state,
+            )
+            .expect("eth_createAccessList should report the revert in its result");
+        assert_eq!(access_list.error, Some("execution reverted".to_string()));
+        assert_eq!(
+            access_list.gas_used,
+            U256::from(REVERTING_PRECOMPILE_GAS),
+            "only the gas reported by the precompile should be used, as rollup metering has no intrinsic gas"
+        );
+    });
+}
+
 fn create_evm_tx<RT, Sp>(
     nonce: u64,
     caller: &EvmAccount,
