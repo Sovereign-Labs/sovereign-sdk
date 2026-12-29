@@ -1140,10 +1140,10 @@
       "type": "object",
       "properties": {
         "concurrent_sync_tasks": {
-          "description": "How many concurrent tasks to prefetch DA block during sync.",
+          "description": "Maximum concurrent finalized DA block fetches during sync. Zero disables prefetching.",
           "type": "integer",
           "format": "uint8",
-          "default": 5,
+          "default": 6,
           "maximum": 255,
           "minimum": 0
         },
@@ -1158,7 +1158,7 @@
           "$ref": "#/$defs/HttpServerConfig"
         },
         "pre_fetched_blocks_capacity": {
-          "description": "How many blocks maximum will be stored in memory.\nIt affects total concurrent requests done do DA service.\nIt should be larger than `concurrent_sync_tasks`.",
+          "description": "Maximum number of blocks in flight, waiting for earlier heights, or queued for the runner.\nA capacity below `concurrent_sync_tasks` also limits concurrent fetches to this value.",
           "type": "integer",
           "format": "uint",
           "default": 20,
