@@ -916,6 +916,14 @@ where
         reason: &'static str,
     ) {
         let mut inner = self.get_inner_with_timing(reason).await;
+        if inner.executor_events_sender.has_pending_proof(&data.0) {
+            debug!(
+                blob_id,
+                proof_len = data.0.len(),
+                "Skipping duplicate pending proof blob"
+            );
+            return;
+        }
         let sequence_number = inner.take_sequence_number_for_proof();
         let proof_bytes =
             proof_bytes(&data.0, sequence_number).expect("Serialization to vec is infallible");

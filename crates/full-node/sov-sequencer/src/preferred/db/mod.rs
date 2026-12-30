@@ -20,7 +20,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use borsh::{BorshDeserialize, BorshSerialize};
 use sov_blob_sender::{new_blob_id, BlobInternalId};
-use sov_blob_storage::{PreferredBatchData, SequenceNumber};
+use sov_blob_storage::{PreferredBatchData, PreferredProofData, SequenceNumber};
 use sov_full_node_configs::sequencer::ConfiguredNodeRole;
 use sov_full_node_configs::sequencer::PostgresConfig;
 use sov_modules_api::capabilities::BlobSelector;
@@ -30,7 +30,7 @@ use sov_modules_api::{
 use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_rollup_interface::node::da::DaWriteRole;
 use sov_shutdown::PrimaryShutdownController;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZero;
 use std::path::Path;
@@ -225,9 +225,25 @@ pub(crate) enum DbEvent {
     },
 }
 
+fn extract_pending_proof_payload(data: &PreferredProofDataBytes) -> Option<Box<[u8]>> {
+    match PreferredProofData::try_from_slice(&data.0) {
+        Ok(proof) => Some(proof.data.into_boxed_slice()),
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                "Failed to deserialize PreferredProofData while indexing pending proofs; skipping deduplication entry"
+            );
+            None
+        }
+    }
+}
+
 pub struct BlobsCache {
     proofs_and_completed_batches: BTreeMap<SequenceNumber, ReadBlob>,
     in_progress_batch: Option<InProgressBatch>,
+    /// Raw proof payloads (`PreferredProofData::data`) of proofs currently pending
+    /// replay into the next batch, used to deduplicate retried proofs.
+    pending_proofs: HashSet<Box<[u8]>>,
     event_stream: Option<mpsc::Sender<DbEvent>>,
     primary_shutdown: PrimaryShutdownController,
 }
@@ -238,12 +254,64 @@ impl BlobsCache {
         in_progress_batch: Option<InProgressBatch>,
         primary_shutdown: PrimaryShutdownController,
     ) -> Self {
-        Self {
+        let mut cache = Self {
             proofs_and_completed_batches: completed_blobs,
             in_progress_batch,
+            pending_proofs: HashSet::new(),
             event_stream: None,
             primary_shutdown,
+        };
+        cache.rebuild_pending_proofs();
+        cache
+    }
+
+    fn rebuild_pending_proofs(&mut self) {
+        self.pending_proofs.clear();
+        let highest_completed_batch =
+            self.proofs_and_completed_batches
+                .values()
+                .rev()
+                .find_map(|blob| match blob {
+                    ReadBlob::Batch(batch) => Some(batch.sequence_number),
+                    ReadBlob::Proof { .. } => None,
+                });
+        let last_batch_seq = match (
+            self.in_progress_batch.as_ref().map(|b| b.sequence_number),
+            highest_completed_batch,
+        ) {
+            (Some(in_progress), Some(completed)) => Some(in_progress.max(completed)),
+            (Some(in_progress), None) => Some(in_progress),
+            (None, Some(completed)) => Some(completed),
+            (None, None) => None,
+        };
+
+        for blob in self.proofs_and_completed_batches.values().rev() {
+            match blob {
+                ReadBlob::Proof {
+                    sequence_number,
+                    data,
+                    ..
+                } => {
+                    if last_batch_seq.is_some_and(|b| *sequence_number <= b) {
+                        break;
+                    }
+                    if let Some(payload) = extract_pending_proof_payload(data) {
+                        self.pending_proofs.insert(payload);
+                    }
+                }
+                ReadBlob::Batch(batch) => {
+                    if last_batch_seq.is_some_and(|b| batch.sequence_number <= b) {
+                        break;
+                    }
+                }
+            }
         }
+    }
+
+    /// Returns true if a proof with the exact same serialized payload bytes is already
+    /// pending replay into the next batch.
+    pub fn has_pending_proof(&self, proof_data: &[u8]) -> bool {
+        self.pending_proofs.contains(proof_data)
     }
 
     pub fn in_progress_batch_opt(&self) -> Option<&InProgressBatch> {
@@ -422,6 +490,19 @@ impl BlobsCache {
             tx_hashes: vec![],
         });
 
+        // All proofs with sequence numbers strictly below `sequence_number` are now
+        // claimed for replay by this batch and are no longer pending.
+        if self
+            .proofs_and_completed_batches
+            .keys()
+            .next_back()
+            .is_none_or(|&k| k < sequence_number)
+        {
+            self.pending_proofs.clear();
+        } else {
+            self.rebuild_pending_proofs();
+        }
+
         self.send_event_if_necessary(DbEvent::BatchStarted {
             sequence_number,
             visible_slot_number_after_increase,
@@ -434,6 +515,7 @@ impl BlobsCache {
     pub fn clean_all_batches(&mut self) {
         self.proofs_and_completed_batches.clear();
         self.in_progress_batch = None;
+        self.pending_proofs.clear();
     }
 
     pub async fn insert_proof_blob(
@@ -442,6 +524,15 @@ impl BlobsCache {
         data: PreferredProofDataBytes,
         sequence_number: SequenceNumber,
     ) {
+        if self
+            .in_progress_batch
+            .as_ref()
+            .is_none_or(|b| sequence_number > b.sequence_number)
+        {
+            if let Some(payload) = extract_pending_proof_payload(&data) {
+                self.pending_proofs.insert(payload);
+            }
+        }
         self.proofs_and_completed_batches.insert(
             sequence_number,
             ReadBlob::Proof {
@@ -493,6 +584,7 @@ impl BlobsCache {
     pub async fn prune(&mut self, prune_up_to_including: SequenceNumber) {
         self.proofs_and_completed_batches
             .retain(|sequence_number, _| *sequence_number > prune_up_to_including);
+        self.rebuild_pending_proofs();
     }
 
     pub fn subscribe_to_events(&mut self, sender: mpsc::Sender<DbEvent>) {
@@ -848,4 +940,155 @@ where
         .kernel()
         .next_sequence_number(&mut state)
         .checked_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZero;
+    use std::sync::Arc;
+
+    use sov_blob_sender::new_blob_id;
+    use sov_modules_api::VisibleSlotNumber;
+    use sov_shutdown::PrimaryShutdownController;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::preferred::preferred_blob_sender::proof_bytes;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_proofs_dedup_across_batch_lifecycle_and_restart() {
+        let dir = TempDir::new().unwrap();
+        let shutdown = PrimaryShutdownController::new();
+
+        let proof_a = b"serialized-proof-a";
+        let proof_b = b"serialized-proof-b";
+
+        // 1. Insert proof_a into BlobsCache and persist it to RocksDB.
+        {
+            let mut backend = RocksDbBackend::new(dir.path()).await.unwrap();
+            let mut cache = BlobsCache::new(Default::default(), None, shutdown.clone());
+
+            assert!(!cache.has_pending_proof(proof_a));
+            let blob_id = new_blob_id();
+            let encoded_a = proof_bytes(proof_a, 0).unwrap();
+            cache.insert_proof_blob(blob_id, encoded_a.clone(), 0).await;
+            backend.add_proof_blob(0, blob_id, encoded_a).await.unwrap();
+
+            assert!(cache.has_pending_proof(proof_a));
+            assert!(!cache.has_pending_proof(proof_b));
+            assert_eq!(cache.proofs_for_replay(1).len(), 1);
+        }
+
+        // 2. Simulate a sequencer restart: reopen RocksDB and rebuild BlobsCache via initial_data().
+        {
+            let backend = RocksDbBackend::new(dir.path()).await.unwrap();
+            let db = PreferredSequencerDb::with_backend(Box::new(backend), shutdown.clone());
+            let (next_seq, mut cache) = db.initial_data().await.unwrap();
+
+            assert_eq!(next_seq, 1);
+            assert!(
+                cache.has_pending_proof(proof_a),
+                "pending proof must still be tracked after restart"
+            );
+            assert!(!cache.has_pending_proof(proof_b));
+            assert_eq!(cache.proofs_for_replay(next_seq).len(), 1);
+
+            // Start batch at seq 1 — proof_a is now claimed by this batch and no longer pending.
+            let batch_blob_id = cache
+                .start_batch(
+                    VisibleSlotNumber::new_dangerous(1),
+                    NonZero::new(1).unwrap(),
+                    next_seq,
+                )
+                .await;
+            assert!(
+                !cache.has_pending_proof(proof_a),
+                "proof claimed by started batch must no longer be pending"
+            );
+
+            // Proof_b arrives while batch 1 is in progress (seq 2).
+            let proof_b_blob_id = new_blob_id();
+            let encoded_b = proof_bytes(proof_b, 2).unwrap();
+            cache
+                .insert_proof_blob(proof_b_blob_id, encoded_b.clone(), 2)
+                .await;
+            assert!(cache.has_pending_proof(proof_b));
+
+            // Close batch 1: proof_b (seq 2 > 1) must stay pending for the next batch.
+            let _closed = cache.terminate_batch().await;
+            assert!(cache.has_pending_proof(proof_b));
+            assert!(!cache.has_pending_proof(proof_a));
+            assert_eq!(cache.proofs_for_replay(3).len(), 1);
+
+            // Persist batch 1 and proof_b to RocksDB so we can test restart after a closed batch.
+            drop(db);
+            let mut backend = RocksDbBackend::new(dir.path()).await.unwrap();
+            let batch_to_store = BatchToStore {
+                blob_id: batch_blob_id,
+                sequence_number: 1,
+                visible_slot_number_after_increase: VisibleSlotNumber::new_dangerous(1),
+                visible_slots_to_advance: NonZero::new(1).unwrap(),
+            };
+            backend.begin_rollup_block(batch_to_store).await.unwrap();
+            backend.end_rollup_block(batch_to_store).await.unwrap();
+            backend
+                .add_proof_blob(2, proof_b_blob_id, encoded_b)
+                .await
+                .unwrap();
+        }
+
+        // 3. Restart again: proof_a was before batch 1 (not pending), proof_b is after batch 1 (pending).
+        {
+            let backend = RocksDbBackend::new(dir.path()).await.unwrap();
+            let db = PreferredSequencerDb::with_backend(Box::new(backend), shutdown.clone());
+            let (next_seq, cache) = db.initial_data().await.unwrap();
+
+            assert_eq!(next_seq, 3);
+            assert!(
+                !cache.has_pending_proof(proof_a),
+                "already-replayed proof before last batch must not be pending"
+            );
+            assert!(
+                cache.has_pending_proof(proof_b),
+                "proof after last completed batch must be pending after restart"
+            );
+            let replay = cache.proofs_for_replay(next_seq);
+            assert_eq!(replay.len(), 1);
+            assert_eq!(replay[0].sequence_number, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_proofs_cleared_on_prune_and_clean_all_batches() {
+        let shutdown = PrimaryShutdownController::new();
+        let mut cache = BlobsCache::new(Default::default(), None, shutdown);
+
+        let proof_a = b"proof-a";
+        let proof_b = b"proof-b";
+        cache
+            .insert_proof_blob(new_blob_id(), proof_bytes(proof_a, 0).unwrap(), 0)
+            .await;
+        cache
+            .insert_proof_blob(new_blob_id(), proof_bytes(proof_b, 1).unwrap(), 1)
+            .await;
+        assert!(cache.has_pending_proof(proof_a));
+        assert!(cache.has_pending_proof(proof_b));
+
+        cache.prune(0).await;
+        assert!(!cache.has_pending_proof(proof_a));
+        assert!(cache.has_pending_proof(proof_b));
+
+        cache.clean_all_batches();
+        assert!(!cache.has_pending_proof(proof_b));
+    }
+
+    #[tokio::test]
+    async fn pending_proofs_tolerates_non_borsh_payload() {
+        let shutdown = PrimaryShutdownController::new();
+        let mut cache = BlobsCache::new(Default::default(), None, shutdown);
+
+        let raw = PreferredProofDataBytes(Arc::new(*b"raw_non_borsh_bytes"));
+        cache.insert_proof_blob(new_blob_id(), raw, 0).await;
+        assert!(!cache.has_pending_proof(b"raw_non_borsh_bytes"));
+    }
 }
