@@ -288,6 +288,7 @@ async fn test_duplicate_pending_proof_deduplicated_across_restart_and_escrowed_o
         let shutdown = PrimaryShutdownController::new();
         let (tx, rx) = watch::channel(initial_info.clone());
         let da = MockDaService::new(seq_da_address);
+        let mut proof_posted_rx = da.subscribe_proof_posted();
         let (seq, handles) =
             PreferredSequencer::<TestSpec, TestRuntime<TestSpec>, MockDaService>::create(
                 da,
@@ -311,8 +312,22 @@ async fn test_duplicate_pending_proof_deduplicated_across_restart_and_escrowed_o
         seq.produce_and_publish_proof_blob(duplicate_proof.clone())
             .await?;
 
-        // Give the side-effects task a moment to persist to RocksDB before shutdown.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Deterministically wait for the first proof blob to be persisted to RocksDB and published
+        // to MockDaService (the side-effects task writes to RocksDB before publishing to DA).
+        tokio::time::timeout(Duration::from_secs(5), proof_posted_rx.recv())
+            .await
+            .expect("timed out waiting for first proof blob to be posted")
+            .expect("proof_posted channel closed unexpectedly");
+
+        // Ensure the duplicate submission did not publish a second proof blob.
+        assert!(
+            matches!(
+                proof_posted_rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "duplicate proof blob must not be published a second time"
+        );
+
         shutdown.shutdown();
         for handle in handles {
             let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
@@ -325,6 +340,7 @@ async fn test_duplicate_pending_proof_deduplicated_across_restart_and_escrowed_o
         let shutdown = PrimaryShutdownController::new();
         let (tx, rx) = watch::channel(initial_info.clone());
         let da = MockDaService::new(seq_da_address);
+        let mut proof_posted_rx = da.subscribe_proof_posted();
         let (seq, handles) =
             PreferredSequencer::<TestSpec, TestRuntime<TestSpec>, MockDaService>::create(
                 da,
@@ -348,7 +364,9 @@ async fn test_duplicate_pending_proof_deduplicated_across_restart_and_escrowed_o
             .await?;
 
         // Submit a valid transaction to trigger starting a rollup block and replaying pending proofs.
-        // With stake == 2 * standard_gas_escrow, this succeeds iff at most 1 proof is replayed and escrowed.
+        // With stake == 2 * standard_gas_escrow:
+        // - If >= 2 proofs were replayed, block start panics in escrow_funds_for_preferred_sequencer.
+        // - Below we also assert that the post-block-start stake reflects exactly 1 batch + 1 proof escrow.
         let tx = tx_set_value(&admin.private_key, 0, 42);
         let baked_tx =
             <<TestRuntime<TestSpec> as Runtime<TestSpec>>::Auth as TransactionAuthenticator<
@@ -357,6 +375,53 @@ async fn test_duplicate_pending_proof_deduplicated_across_restart_and_escrowed_o
         seq.accept_tx(baked_tx, IpAddr::V4(Ipv4Addr::LOCALHOST))
             .await
             .map_err(|e| anyhow::anyhow!("accept_tx failed: {e:?}"))?;
+
+        // The 3rd (post-restart) duplicate submission must not have been published to DA.
+        assert!(
+            matches!(
+                proof_posted_rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "post-restart duplicate proof blob must not be published to DA"
+        );
+
+        // Verify via ApiState that the replayed proof actually ran and consumed gas from its escrow.
+        // Initial stake was 2 * standard_gas_escrow:
+        // - The open batch holds 1 * standard_gas_escrow (unrefunded until batch close).
+        // - If 0 proofs had been replayed, remaining stake would equal exactly standard_gas_escrow.
+        // - Because 1 proof was replayed, it escrowed the 2nd standard_gas_escrow, paid its
+        //   pre-execution check fee, and refunded the remainder, leaving strictly less than
+        //   standard_gas_escrow.
+        // Combined with accept_tx succeeding (at most 1 proof escrowed), this proves exactly 1
+        // proof was replayed and escrowed.
+        let api_state = seq.api_state();
+        let runtime = TestRuntime::<TestSpec>::default();
+        let mut checkpoint_rx = api_state.checkpoint_receiver();
+        let remaining_stake = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut accessor = api_state.default_api_state_accessor();
+                let bal = runtime
+                    .sequencer_registry
+                    .get_sender_balance_via_api(&seq_da_address, &mut accessor);
+                if bal.is_some_and(|b| b < standard_gas_escrow) {
+                    return bal;
+                }
+                if checkpoint_rx.changed().await.is_err() {
+                    return bal;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let mut accessor = api_state.default_api_state_accessor();
+            runtime
+                .sequencer_registry
+                .get_sender_balance_via_api(&seq_da_address, &mut accessor)
+        });
+        assert!(
+            remaining_stake.is_some_and(|b| b < standard_gas_escrow),
+            "expected remaining stake ({remaining_stake:?}) to be strictly less than standard_gas_escrow ({standard_gas_escrow}), proving 1 proof was replayed and charged from its escrow"
+        );
 
         shutdown.shutdown();
         for handle in handles {
