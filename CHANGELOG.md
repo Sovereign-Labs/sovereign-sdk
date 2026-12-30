@@ -1,3 +1,6 @@
+# 2026-12-30
+- #3260 **Breaking Change** Dependencies: updated `risc0-zkvm` to 3.2.0 and `risc0-build` to 3.0.8 (GHSA-2hwm-f3w3-mqh4). Receipts produced by earlier versions no longer verify and must be regenerated. Run `make install-risc0-toolchain`, rebuild RISC Zero guests and check their code commitments. In a rollup, require `risc0-zkvm = "3.2.0"` in the workspace and in each RISC Zero guest crate, then update their lockfiles.
+
 # 2026-11-19
 - #2443 DB: STF infos for the prover now live in a separate `ProofManagerDb` (`<storage>/proof-manager`) instead of the `LedgerDb`. They are written only once their DA block is finalized, so the prover is no longer notified about non-finalized slots. The legacy STF-info column families stay in the `LedgerDb` so existing databases still open.
 

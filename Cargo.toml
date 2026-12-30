@@ -318,9 +318,9 @@ tungstenite = "0.29.0"
 uuid = { version = "1.10", default-features = false } # v1.9 is important because it guarantees monotic UUIDv7 generation: https://github.com/uuid-rs/uuid/releases/tag/1.9.0.
 num_cpus = "1.16"
 ruint = { version = "1", default-features = false }
-risc0-zkvm = { version = "3.0", default-features = false }
-risc0-zkvm-platform = "2.2"
-risc0-build = "3.0"
+risc0-zkvm = { version = "3.2.0", default-features = false }
+risc0-zkvm-platform = "2.2.3"
+risc0-build = "3.0.8"
 # All sp1-* and slop-* crates ship from the same SP1 release and must be upgraded
 # in lockstep. Self-rooted zkvm-guest workspaces
 # (examples/demo-rollup/provers/sp1/guest-* and crates/adapters/sp1/fibonacci-program)
