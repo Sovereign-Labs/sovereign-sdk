@@ -8,7 +8,7 @@ resolver = "2"
 [workspace]
 
 [dependencies]
-risc0-zkvm = { version = "3.0", default-features = false, features = ["std"] }
+risc0-zkvm = { version = "3.2.0", default-features = false, features = ["std"] }
 sov-mock-da = { path = "../../../../../crates/adapters/mock-da" }
 demo-stf = { path = "../../../stf" }
 sov-metrics = { path = "../../../../../crates/full-node/sov-metrics", optional = true }
