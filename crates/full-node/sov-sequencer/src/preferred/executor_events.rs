@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::common::AcceptedTx;
 use crate::metrics::{track_in_progress_batch_size, PreferredSequencerExecutorEventSendingMetrics};
-use crate::preferred::db::{BlobsCache, ReadBatch};
+use crate::preferred::db::{proof_dedup_key, BlobsCache, ReadBatch};
 use crate::preferred::{
     exit_rollup, Confirmation, DbEvent, PreferredBatchToReplay, ReadBlob, RecoveryStrategy,
 };
@@ -29,8 +29,9 @@ pub(crate) struct ExecutorEventsSender<S: Spec, Rt: Runtime<S>> {
 impl<S: Spec, Rt: Runtime<S>> ExecutorEventsSender<S, Rt> {
     pub fn new(
         primary_shutdown: PrimaryShutdownController,
-        cache: BlobsCache,
+        mut cache: BlobsCache,
     ) -> (Self, mpsc::Receiver<ExecutorEvent<S, Rt>>) {
+        cache.set_proof_dedup_key(proof_dedup_key::<S>);
         let (sender, receiver) = mpsc::channel(MAX_EXECUTOR_EVENT_QUEUE_DEPTH);
         (
             Self {
