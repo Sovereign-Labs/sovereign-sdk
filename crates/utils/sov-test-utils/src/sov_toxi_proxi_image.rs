@@ -16,9 +16,12 @@ const TOXIPROXY_TAG: &str = "2.12.0";
 const TOXIPROXY_API_PORT: u16 = 8474;
 const TOXIPROXY_POSTGRES_PORT: u16 = 8666;
 const TOXIPROXY_DA_PORT: u16 = 8667;
+const TOXIPROXY_READINESS_PORT: u16 = 8671;
 const TOXIPROXY_POSTGRES_PROXY_NAME: &str = "proxied_postgres";
 const TOXIPROXY_DA_PROXY_NAME: &str = "proxied_da";
+const TOXIPROXY_READINESS_PROXY_NAME: &str = "proxied_readiness";
 const TOXIPROXY_SLOW_DA_TOXIC_NAME: &str = "proxied_slow_da";
+const TOXIPROXY_SLOW_READINESS_TOXIC_NAME: &str = "proxied_slow_readiness";
 const TOXIPROXY_SLOW_DA_LATENCY_MS: u64 = 1_000_000;
 const TOXIPROXY_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const TOXIPROXY_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,13 +53,14 @@ impl Image for SovToxiProxiImage {
     }
 
     fn expose_ports(&self) -> &[ContainerPort] {
-        const EXPOSED_PORTS: [ContainerPort; 6] = [
+        const EXPOSED_PORTS: [ContainerPort; 7] = [
             ContainerPort::Tcp(TOXIPROXY_API_PORT),
             ContainerPort::Tcp(TOXIPROXY_POSTGRES_PORT),
             ContainerPort::Tcp(TOXIPROXY_DA_PORT),
             ContainerPort::Tcp(TOXIPROXY_CELESTIA_RPC_PORTS[0]),
             ContainerPort::Tcp(TOXIPROXY_CELESTIA_RPC_PORTS[1]),
             ContainerPort::Tcp(TOXIPROXY_CELESTIA_RPC_PORTS[2]),
+            ContainerPort::Tcp(TOXIPROXY_READINESS_PORT),
         ];
         &EXPOSED_PORTS
     }
@@ -68,6 +72,7 @@ pub struct ToxiProxySetup {
     client: reqwest::Client,
     api_base_url: String,
     proxied_da_addr: Option<SocketAddr>,
+    proxied_readiness_addr: Option<SocketAddr>,
     proxied_postgres_connection_string: String,
 }
 
@@ -77,17 +82,33 @@ impl ToxiProxySetup {
         postgres_connection_string: &str,
         da_upstream_port: u16,
     ) -> Self {
-        Self::start(postgres_connection_string, Some(da_upstream_port)).await
+        Self::start(postgres_connection_string, Some(da_upstream_port), None).await
+    }
+
+    /// Starts toxiproxy with a Postgres proxy and a readiness-probe proxy.
+    pub async fn start_for_postgres_and_readiness(
+        postgres_connection_string: &str,
+        readiness_upstream_port: u16,
+    ) -> Self {
+        Self::start(
+            postgres_connection_string,
+            None,
+            Some(readiness_upstream_port),
+        )
+        .await
     }
 
     /// Starts toxiproxy with only a Postgres proxy.
     pub async fn start_for_postgres(postgres_connection_string: &str) -> Self {
-        Self::start(postgres_connection_string, None).await
+        Self::start(postgres_connection_string, None, None).await
     }
 
-    /// Starts toxiproxy with a Postgres proxy, plus a DA proxy when
-    /// `da_upstream_port` is `Some`.
-    async fn start(postgres_connection_string: &str, da_upstream_port: Option<u16>) -> Self {
+    /// Starts toxiproxy with a Postgres proxy, plus optional DA and readiness proxies.
+    async fn start(
+        postgres_connection_string: &str,
+        da_upstream_port: Option<u16>,
+        readiness_upstream_port: Option<u16>,
+    ) -> Self {
         prepull_image_best_effort(SovToxiProxiImage).await;
 
         let toxiproxy = SovToxiProxiImage
@@ -148,11 +169,27 @@ impl ToxiProxySetup {
             None => None,
         };
 
+        let proxied_readiness_addr = match readiness_upstream_port {
+            Some(readiness_upstream_port) => {
+                Self::create_readiness_proxy(&client, &api_base_url, readiness_upstream_port).await;
+                let toxiproxy_readiness_port = toxiproxy
+                    .get_host_port_ipv4(TOXIPROXY_READINESS_PORT.tcp())
+                    .await
+                    .expect("Failed to map toxiproxy readiness port");
+                Some(SocketAddr::new(
+                    Self::resolve_proxy_host_ip(&toxiproxy_host),
+                    toxiproxy_readiness_port,
+                ))
+            }
+            None => None,
+        };
+
         Self {
             container: toxiproxy,
             client,
             api_base_url,
             proxied_da_addr,
+            proxied_readiness_addr,
             proxied_postgres_connection_string,
         }
     }
@@ -189,10 +226,34 @@ impl ToxiProxySetup {
         .await;
     }
 
+    /// Sets or clears downstream latency on the readiness-probe proxy.
+    pub async fn set_readiness_latency(&self, latency: Option<Duration>) {
+        let latency_ms = latency.map_or(0, |d| {
+            u64::try_from(d.as_millis()).expect("latency overflow")
+        });
+        Self::set_proxy_latency(
+            &self.client,
+            &self.api_base_url,
+            TOXIPROXY_READINESS_PROXY_NAME,
+            TOXIPROXY_SLOW_READINESS_TOXIC_NAME,
+            latency_ms,
+            latency.is_some(),
+            "Failed to configure slow readiness probe toxic",
+        )
+        .await;
+    }
+
     /// Returns the DA endpoint that points at toxiproxy.
     pub fn proxied_da_addr(&self) -> SocketAddr {
         self.proxied_da_addr
             .expect("DA proxy was not configured; create the setup with start_for_postgres_and_da")
+    }
+
+    /// Returns the readiness endpoint that points at toxiproxy.
+    pub fn proxied_readiness_addr(&self) -> SocketAddr {
+        self.proxied_readiness_addr.expect(
+            "Readiness proxy was not configured; create the setup with start_for_postgres_and_readiness",
+        )
     }
 
     /// Returns the Postgres connection string rewritten to point at toxiproxy.
@@ -343,6 +404,27 @@ impl ToxiProxySetup {
             format!("{api_base_url}/proxies"),
             &create_proxy_body,
             "Failed to create toxiproxy DA proxy",
+        )
+        .await;
+    }
+
+    /// Creates the toxiproxy listener that forwards readiness-probe traffic to the host endpoint.
+    async fn create_readiness_proxy(
+        client: &reqwest::Client,
+        api_base_url: &str,
+        readiness_port: u16,
+    ) {
+        let create_proxy_body = json!({
+            "name": TOXIPROXY_READINESS_PROXY_NAME,
+            "listen": format!("0.0.0.0:{TOXIPROXY_READINESS_PORT}"),
+            "upstream": format!("host.docker.internal:{readiness_port}"),
+        });
+
+        Self::post_json(
+            client,
+            format!("{api_base_url}/proxies"),
+            &create_proxy_body,
+            "Failed to create toxiproxy readiness proxy",
         )
         .await;
     }
