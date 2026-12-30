@@ -143,3 +143,226 @@ async fn flaky_test_proof_generation_doesnt_break_sequencer() -> anyhow::Result<
 
     Ok(())
 }
+
+/// Regression test for #3140: duplicate pending proof blobs submitted before and after a
+/// preferred sequencer restart must be deduplicated so only one proof is persisted, replayed,
+/// and escrowed when the next block starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_duplicate_pending_proof_deduplicated_across_restart_and_escrowed_once(
+) -> anyhow::Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sov_db::ledger_db::LedgerDb;
+    use sov_mock_da::{MockBlob, MockBlockHeader, MockDaService};
+    use sov_modules_api::capabilities::TransactionAuthenticator;
+    use sov_modules_api::{Amount, ExecutionContext, Gas, GasSpec, StateTransitionFunction};
+    use sov_modules_stf_blueprint::StfBlueprint;
+    use sov_rollup_full_node_interface::StateUpdateInfo;
+    use sov_rollup_interface::common::SlotNumber;
+    use sov_rollup_interface::da::RelevantBlobs;
+    use sov_rollup_interface::node::SyncStatus;
+    use sov_sequencer::preferred::{
+        PreferredSequencer, PreferredSequencerConfig, RecoveryStrategy,
+    };
+    use sov_sequencer::{
+        ProofBlobSender, Sequencer, SequencerConfig, SerializedProofWithDetailsBytes,
+    };
+    use sov_shutdown::PrimaryShutdownController;
+    use sov_test_utils::storage::{SimpleLedgerStorageManager, SimpleStorageManager};
+    use sov_test_utils::TestStorageSpec;
+    use tokio::sync::watch;
+
+    let (mut genesis_params, admin) = create_genesis_params();
+    let seq_rollup_address = genesis_params
+        .runtime
+        .sequencer_registry
+        .sequencer_config
+        .seq_rollup_address;
+    let seq_da_address = genesis_params
+        .runtime
+        .sequencer_registry
+        .sequencer_config
+        .seq_da_address;
+
+    // Give the preferred sequencer enough stake for exactly 1 batch + 1 proof escrow.
+    // If duplicate pending proofs are not deduplicated, replaying >= 2 proofs panics on
+    // `escrow_funds_for_preferred_sequencer` when starting the block.
+    let standard_gas_escrow = <TestSpec as GasSpec>::max_tx_check_costs()
+        .checked_value(<TestSpec as GasSpec>::initial_base_fee_per_gas())
+        .expect("initial gas escrow must not overflow");
+    genesis_params.runtime.sequencer_registry.minimum_bond = Amount::ZERO;
+    genesis_params
+        .runtime
+        .sequencer_registry
+        .sequencer_config
+        .seq_bond = standard_gas_escrow
+        .checked_mul(Amount::from(2u64))
+        .expect("2x escrow must not overflow");
+
+    let mut storage_manager = SimpleStorageManager::<TestStorageSpec>::new();
+    let genesis_storage = storage_manager.create_storage();
+    let stf = StfBlueprint::<TestSpec, TestRuntime<TestSpec>>::new();
+    let (genesis_root, change_set) =
+        stf.init_chain(&Default::default(), genesis_storage, genesis_params);
+    storage_manager.commit(change_set);
+
+    // Advance one empty DA slot so the kernel records a visible hash for height 1.
+    let block_header = MockBlockHeader::from_height(1);
+    let mut blobs = RelevantBlobs::<MockBlob> {
+        proof_blobs: vec![],
+        batch_blobs: vec![],
+    };
+    let slot_result = stf.apply_slot(
+        &genesis_root,
+        storage_manager.create_storage(),
+        Default::default(),
+        &block_header,
+        blobs.as_iters(),
+        ExecutionContext::Node,
+    );
+    storage_manager.commit(slot_result.change_set);
+    let storage = storage_manager.create_storage();
+
+    let storage_dir = tempdir_inside_codebase_dir();
+    let ledger_db = LedgerDb::with_reader(
+        SimpleLedgerStorageManager::new(storage_dir.path()).create_ledger_storage(),
+    )?;
+
+    let initial_info = StateUpdateInfo {
+        storage,
+        ledger_reader: ledger_db.clone_reader(),
+        next_event_number: 0,
+        next_tx_number: 0,
+        slot_number: SlotNumber::new(1),
+        latest_finalized_slot_number: SlotNumber::new(1),
+        sync_status: SyncStatus::Synced {
+            synced_da_height: 1,
+        },
+    };
+
+    let build_config = || SequencerConfig {
+        automatic_batch_production: false,
+        max_allowed_node_distance_behind: 100,
+        dropped_tx_ttl_secs: 60,
+        rollup_address: seq_rollup_address,
+        admin_addresses: vec![],
+        sequencer_kind_config: PreferredSequencerConfig {
+            recovery_strategy: RecoveryStrategy::TryToSave,
+            disable_state_root_consistency_checks: true,
+            ideal_lag_behind_finalized_slot: 0,
+            ..PreferredSequencerConfig::default()
+        },
+        max_batch_size_bytes: TEST_MAX_BATCH_SIZE,
+        max_concurrent_batch_blobs: 10,
+        blob_processing_timeout_secs: 60,
+        extension: None,
+    };
+
+    let wait_ready = |seq: PreferredSequencer<TestSpec, TestRuntime<TestSpec>, MockDaService>| async move {
+        let mut last_err = None;
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match seq.is_ready().await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        last_err = Some(e);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        })
+        .await;
+        if res.is_err() {
+            panic!("preferred sequencer did not become ready in time; last_err={last_err:?}");
+        }
+    };
+
+    let duplicate_proof =
+        SerializedProofWithDetailsBytes(Arc::from(b"duplicate-proof-payload".as_slice()));
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // 1. First run: submit the exact same proof blob twice before any batch starts, then shut down.
+    {
+        let shutdown = PrimaryShutdownController::new();
+        let (tx, rx) = watch::channel(initial_info.clone());
+        let da = MockDaService::new(seq_da_address);
+        let (seq, handles) =
+            PreferredSequencer::<TestSpec, TestRuntime<TestSpec>, MockDaService>::create(
+                da,
+                rx,
+                storage_dir.path(),
+                build_config(),
+                10,
+                ledger_db.clone(),
+                ledger_db.clone(),
+                shutdown.clone(),
+                None,
+                bind_addr,
+            )
+            .await?;
+
+        tx.send(initial_info.clone()).unwrap();
+        wait_ready(seq.clone()).await;
+
+        seq.produce_and_publish_proof_blob(duplicate_proof.clone())
+            .await?;
+        seq.produce_and_publish_proof_blob(duplicate_proof.clone())
+            .await?;
+
+        // Give the side-effects task a moment to persist to RocksDB before shutdown.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shutdown.shutdown();
+        for handle in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+    }
+
+    // 2. Restart on the same storage directory, submit the same proof blob a third time,
+    //    then start a block by submitting a transaction.
+    {
+        let shutdown = PrimaryShutdownController::new();
+        let (tx, rx) = watch::channel(initial_info.clone());
+        let da = MockDaService::new(seq_da_address);
+        let (seq, handles) =
+            PreferredSequencer::<TestSpec, TestRuntime<TestSpec>, MockDaService>::create(
+                da,
+                rx,
+                storage_dir.path(),
+                build_config(),
+                10,
+                ledger_db.clone(),
+                ledger_db.clone(),
+                shutdown.clone(),
+                None,
+                bind_addr,
+            )
+            .await?;
+
+        tx.send(initial_info.clone()).unwrap();
+        wait_ready(seq.clone()).await;
+
+        // Resubmit the exact same proof after restart (as the prover does on restart).
+        seq.produce_and_publish_proof_blob(duplicate_proof.clone())
+            .await?;
+
+        // Submit a valid transaction to trigger starting a rollup block and replaying pending proofs.
+        // With stake == 2 * standard_gas_escrow, this succeeds iff at most 1 proof is replayed and escrowed.
+        let tx = tx_set_value(&admin.private_key, 0, 42);
+        let baked_tx =
+            <<TestRuntime<TestSpec> as Runtime<TestSpec>>::Auth as TransactionAuthenticator<
+                TestSpec,
+            >>::encode_with_standard_auth(tx);
+        seq.accept_tx(baked_tx, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .map_err(|e| anyhow::anyhow!("accept_tx failed: {e:?}"))?;
+
+        shutdown.shutdown();
+        for handle in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+    }
+
+    Ok(())
+}

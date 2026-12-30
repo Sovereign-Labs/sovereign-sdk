@@ -137,6 +137,10 @@ impl<S: Spec, Rt: Runtime<S>> ExecutorEventsSender<S, Rt> {
         };
     }
 
+    pub(crate) fn has_pending_proof(&self, proof_data: &[u8]) -> bool {
+        self.cache.has_pending_proof(proof_data)
+    }
+
     pub(crate) async fn publish_proof_blob(
         &mut self,
         blob_id: BlobInternalId,
