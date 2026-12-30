@@ -1,5 +1,5 @@
 # 2026-12-30
-- #3140 Preferred sequencer: deduplicate pending proof blobs across restarts (by attestation transition identity ignoring the changing bonding Merkle proof for optimistic attestations, and by payload bytes for other proof types) so prover retries on restart no longer accumulate duplicate pending proofs and exhaust sequencer stake during block-start escrow. Sequencer-only bug fix; not state-breaking.
+- #3140 Preferred sequencer: deduplicate pending proof blobs by payload bytes (rebuilt from `BlobsCache` across restarts) so prover retries on restart no longer accumulate duplicate pending proofs and exhaust sequencer stake during block-start escrow. Sequencer-only bug fix; not state-breaking.
 
 # 2026-11-19
 - #2443 DB: STF infos for the prover now live in a separate `ProofManagerDb` (`<storage>/proof-manager`) instead of the `LedgerDb`. They are written only once their DA block is finalized, so the prover is no longer notified about non-finalized slots. The legacy STF-info column families stay in the `LedgerDb` so existing databases still open.

@@ -24,15 +24,12 @@ use sov_blob_storage::{PreferredBatchData, PreferredProofData, SequenceNumber};
 use sov_full_node_configs::sequencer::ConfiguredNodeRole;
 use sov_full_node_configs::sequencer::PostgresConfig;
 use sov_modules_api::capabilities::BlobSelector;
-use sov_modules_api::proof_metadata::{ProofType, SerializeProofWithDetails};
-use sov_modules_api::{DaSpec, Storage};
 use sov_modules_api::{
     FullyBakedTx, KernelStateAccessor, Runtime, Spec, StateCheckpoint, TxHash, VisibleSlotNumber,
 };
 use sov_rollup_full_node_interface::StateUpdateInfo;
 use sov_rollup_interface::node::da::DaWriteRole;
 use sov_shutdown::PrimaryShutdownController;
-use sov_state::StorageProof;
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZero;
@@ -228,58 +225,9 @@ pub(crate) enum DbEvent {
     },
 }
 
-/// Function computing the deduplication key for a raw proof payload (`PreferredProofData::data`).
-pub type ProofDedupKeyFn = fn(&[u8]) -> Box<[u8]>;
-
-const DEDUP_TAG_RAW: u8 = 0;
-const DEDUP_TAG_ATTESTATION: u8 = 1;
-
-/// Default deduplication key: exact raw proof payload bytes (domain-separated).
-pub fn raw_proof_dedup_key(payload: &[u8]) -> Box<[u8]> {
-    let mut key = Vec::with_capacity(1 + payload.len());
-    key.push(DEDUP_TAG_RAW);
-    key.extend_from_slice(payload);
-    key.into_boxed_slice()
-}
-
-/// Spec-aware deduplication key for pending proof payloads.
-///
-/// For optimistic attestations (`ProofType::OptimisticProofAttestation`), deduplicates by
-/// `(initial_state_root, slot_hash, post_state_root, claimed_slot_number)`, ignoring the
-/// `proof_of_bond.proof` Merkle proof bytes which change whenever the latest storage root
-/// advances between restarts. All other proof types fall back to exact raw payload bytes.
-pub fn proof_dedup_key<S: Spec>(payload: &[u8]) -> Box<[u8]> {
-    if let Ok(SerializeProofWithDetails {
-        proof: ProofType::OptimisticProofAttestation(att),
-        ..
-    }) = SerializeProofWithDetails::<S>::try_from_slice(payload)
-    {
-        type AttestationFor<S> = sov_rollup_interface::optimistic::Attestation<
-            <<S as Spec>::Da as DaSpec>::SlotHash,
-            <<S as Spec>::Storage as Storage>::Root,
-            StorageProof<<<S as Spec>::Storage as Storage>::Proof>,
-        >;
-        if let Ok(attestation) = att.to_attestation().map(|a: AttestationFor<S>| a) {
-            if let Ok(key) = borsh::to_vec(&(
-                DEDUP_TAG_ATTESTATION,
-                attestation.initial_state_root,
-                attestation.slot_hash,
-                attestation.post_state_root,
-                attestation.proof_of_bond.claimed_slot_number,
-            )) {
-                return key.into_boxed_slice();
-            }
-        }
-    }
-    raw_proof_dedup_key(payload)
-}
-
-fn extract_pending_proof_payload(
-    data: &PreferredProofDataBytes,
-    key_fn: ProofDedupKeyFn,
-) -> Option<Box<[u8]>> {
+fn extract_pending_proof_payload(data: &PreferredProofDataBytes) -> Option<Box<[u8]>> {
     match PreferredProofData::try_from_slice(&data.0) {
-        Ok(proof) => Some(key_fn(&proof.data)),
+        Ok(proof) => Some(proof.data.into_boxed_slice()),
         Err(err) => {
             tracing::warn!(
                 %err,
@@ -293,9 +241,9 @@ fn extract_pending_proof_payload(
 pub struct BlobsCache {
     proofs_and_completed_batches: BTreeMap<SequenceNumber, ReadBlob>,
     in_progress_batch: Option<InProgressBatch>,
-    /// Deduplication keys of proofs currently pending replay into the next batch.
+    /// Raw proof payloads (`PreferredProofData::data`) of proofs currently pending
+    /// replay into the next batch, used to deduplicate retried proofs.
     pending_proofs: HashSet<Box<[u8]>>,
-    proof_dedup_key: ProofDedupKeyFn,
     event_stream: Option<mpsc::Sender<DbEvent>>,
     primary_shutdown: PrimaryShutdownController,
 }
@@ -310,7 +258,6 @@ impl BlobsCache {
             proofs_and_completed_batches: completed_blobs,
             in_progress_batch,
             pending_proofs: HashSet::new(),
-            proof_dedup_key: raw_proof_dedup_key,
             event_stream: None,
             primary_shutdown,
         };
@@ -348,8 +295,7 @@ impl BlobsCache {
                     if last_batch_seq.is_some_and(|b| *sequence_number <= b) {
                         break;
                     }
-                    if let Some(payload) = extract_pending_proof_payload(data, self.proof_dedup_key)
-                    {
+                    if let Some(payload) = extract_pending_proof_payload(data) {
                         self.pending_proofs.insert(payload);
                     }
                 }
@@ -362,17 +308,10 @@ impl BlobsCache {
         }
     }
 
-    /// Configures the deduplication key function and rebuilds the pending proof set.
-    pub fn set_proof_dedup_key(&mut self, key_fn: ProofDedupKeyFn) {
-        self.proof_dedup_key = key_fn;
-        self.rebuild_pending_proofs();
-    }
-
-    /// Returns true if a proof with the same deduplication key is already
+    /// Returns true if a proof with the exact same serialized payload bytes is already
     /// pending replay into the next batch.
     pub fn has_pending_proof(&self, proof_data: &[u8]) -> bool {
-        let key = (self.proof_dedup_key)(proof_data);
-        self.pending_proofs.contains(&key)
+        self.pending_proofs.contains(proof_data)
     }
 
     pub fn in_progress_batch_opt(&self) -> Option<&InProgressBatch> {
@@ -590,7 +529,7 @@ impl BlobsCache {
             .as_ref()
             .is_none_or(|b| sequence_number > b.sequence_number)
         {
-            if let Some(payload) = extract_pending_proof_payload(&data, self.proof_dedup_key) {
+            if let Some(payload) = extract_pending_proof_payload(&data) {
                 self.pending_proofs.insert(payload);
             }
         }
@@ -1151,85 +1090,5 @@ mod tests {
         let raw = PreferredProofDataBytes(Arc::new(*b"raw_non_borsh_bytes"));
         cache.insert_proof_blob(new_blob_id(), raw, 0).await;
         assert!(!cache.has_pending_proof(b"raw_non_borsh_bytes"));
-    }
-
-    #[tokio::test]
-    async fn pending_proofs_dedup_attestations_with_different_bonding_proofs() {
-        use sov_modules_api::transaction::{PriorityFeeBips, TxDetails};
-        use sov_rollup_interface::common::SlotNumber;
-        use sov_rollup_interface::optimistic::{Attestation, ProofOfBond, SerializedAttestation};
-        use sov_state::namespaces::ProvableNamespace;
-        use sov_state::storage::{SlotKey, SlotValue};
-
-        type S = sov_test_utils::TestSpec;
-        type TestSlotHash = <<S as Spec>::Da as DaSpec>::SlotHash;
-        type TestStateRoot = <<S as Spec>::Storage as Storage>::Root;
-        type TestBondProof = StorageProof<<<S as Spec>::Storage as Storage>::Proof>;
-        type TestAttestation = Attestation<TestSlotHash, TestStateRoot, TestBondProof>;
-
-        let make_attestation_payload = |slot: u64, post_root_byte: u8, bond_proof_bytes: &[u8]| {
-            let attestation: TestAttestation = Attestation {
-                initial_state_root: BorshDeserialize::try_from_slice(&[0u8; 64]).unwrap(),
-                slot_hash: BorshDeserialize::try_from_slice(&[0u8; 32]).unwrap(),
-                post_state_root: BorshDeserialize::try_from_slice(&[post_root_byte; 64]).unwrap(),
-                proof_of_bond: ProofOfBond {
-                    claimed_slot_number: SlotNumber::new(slot),
-                    proof: StorageProof {
-                        key: SlotKey::from_slice(b"bond-key"),
-                        value: Some(SlotValue::from(bond_proof_bytes.to_vec())),
-                        proof: BorshDeserialize::try_from_slice(&[0u8; 8]).unwrap(),
-                        namespace: ProvableNamespace::User,
-                    },
-                },
-            };
-            let serialized = SerializedAttestation::from_attestation(&attestation).unwrap();
-            let with_details = SerializeProofWithDetails::<S> {
-                proof: ProofType::OptimisticProofAttestation(serialized),
-                details: TxDetails {
-                    max_priority_fee_bips: PriorityFeeBips::ZERO,
-                    max_fee: sov_modules_api::Amount::from(100u64),
-                    gas_limit: None,
-                    chain_hash_fragment: 0,
-                },
-            };
-            borsh::to_vec(&with_details).unwrap()
-        };
-
-        let att_slot1_bond_v1 = make_attestation_payload(1, 0xAA, b"merkle-proof-at-root-1");
-        let att_slot1_bond_v2 = make_attestation_payload(1, 0xAA, b"merkle-proof-at-root-2-longer");
-        let att_slot2 = make_attestation_payload(2, 0xAA, b"merkle-proof-at-root-1");
-        let att_slot1_diff_root = make_attestation_payload(1, 0xBB, b"merkle-proof-at-root-1");
-
-        // Sanity: the two slot-1 attestations have different raw bytes.
-        assert_ne!(att_slot1_bond_v1, att_slot1_bond_v2);
-
-        let shutdown = PrimaryShutdownController::new();
-        let mut cache = BlobsCache::new(Default::default(), None, shutdown);
-        cache.set_proof_dedup_key(proof_dedup_key::<S>);
-
-        cache
-            .insert_proof_blob(
-                new_blob_id(),
-                proof_bytes(&att_slot1_bond_v1, 0).unwrap(),
-                0,
-            )
-            .await;
-
-        assert!(
-            cache.has_pending_proof(&att_slot1_bond_v1),
-            "exact same attestation must be detected as pending"
-        );
-        assert!(
-            cache.has_pending_proof(&att_slot1_bond_v2),
-            "same attestation with a newer bonding Merkle proof must be deduplicated"
-        );
-        assert!(
-            !cache.has_pending_proof(&att_slot2),
-            "attestation for a different slot must not be deduplicated"
-        );
-        assert!(
-            !cache.has_pending_proof(&att_slot1_diff_root),
-            "attestation with a different post_state_root must not be deduplicated"
-        );
     }
 }
