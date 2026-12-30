@@ -30,9 +30,9 @@ use sov_modules_api::{
     FullyBakedTx, KernelStateAccessor, Runtime, Spec, StateCheckpoint, TxHash, VisibleSlotNumber,
 };
 use sov_rollup_full_node_interface::StateUpdateInfo;
-use sov_rollup_interface::common::SlotNumber;
 use sov_rollup_interface::node::da::DaWriteRole;
 use sov_shutdown::PrimaryShutdownController;
+use sov_state::StorageProof;
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZero;
@@ -254,18 +254,21 @@ pub fn proof_dedup_key<S: Spec>(payload: &[u8]) -> Box<[u8]> {
         ..
     }) = SerializeProofWithDetails::<S>::try_from_slice(payload)
     {
-        let raw = att.raw_attestation.as_slice();
-        let mut cursor = raw;
-        if <<S::Storage as Storage>::Root as BorshDeserialize>::deserialize(&mut cursor).is_ok()
-            && <<S::Da as DaSpec>::SlotHash as BorshDeserialize>::deserialize(&mut cursor).is_ok()
-            && <<S::Storage as Storage>::Root as BorshDeserialize>::deserialize(&mut cursor).is_ok()
-            && <SlotNumber as BorshDeserialize>::deserialize(&mut cursor).is_ok()
-        {
-            let prefix_len = raw.len() - cursor.len();
-            let mut key = Vec::with_capacity(1 + prefix_len);
-            key.push(DEDUP_TAG_ATTESTATION);
-            key.extend_from_slice(&raw[..prefix_len]);
-            return key.into_boxed_slice();
+        type AttestationFor<S> = sov_rollup_interface::optimistic::Attestation<
+            <<S as Spec>::Da as DaSpec>::SlotHash,
+            <<S as Spec>::Storage as Storage>::Root,
+            StorageProof<<<S as Spec>::Storage as Storage>::Proof>,
+        >;
+        if let Ok(attestation) = att.to_attestation().map(|a: AttestationFor<S>| a) {
+            if let Ok(key) = borsh::to_vec(&(
+                DEDUP_TAG_ATTESTATION,
+                attestation.initial_state_root,
+                attestation.slot_hash,
+                attestation.post_state_root,
+                attestation.proof_of_bond.claimed_slot_number,
+            )) {
+                return key.into_boxed_slice();
+            }
         }
     }
     raw_proof_dedup_key(payload)
@@ -1153,22 +1156,30 @@ mod tests {
     #[tokio::test]
     async fn pending_proofs_dedup_attestations_with_different_bonding_proofs() {
         use sov_modules_api::transaction::{PriorityFeeBips, TxDetails};
+        use sov_rollup_interface::common::SlotNumber;
         use sov_rollup_interface::optimistic::{Attestation, ProofOfBond, SerializedAttestation};
+        use sov_state::namespaces::ProvableNamespace;
+        use sov_state::storage::{SlotKey, SlotValue};
 
         type S = sov_test_utils::TestSpec;
+        type TestSlotHash = <<S as Spec>::Da as DaSpec>::SlotHash;
+        type TestStateRoot = <<S as Spec>::Storage as Storage>::Root;
+        type TestBondProof = StorageProof<<<S as Spec>::Storage as Storage>::Proof>;
+        type TestAttestation = Attestation<TestSlotHash, TestStateRoot, TestBondProof>;
 
         let make_attestation_payload = |slot: u64, post_root_byte: u8, bond_proof_bytes: &[u8]| {
-            let attestation: Attestation<
-                <<S as Spec>::Da as DaSpec>::SlotHash,
-                <<S as Spec>::Storage as Storage>::Root,
-                Vec<u8>,
-            > = Attestation {
+            let attestation: TestAttestation = Attestation {
                 initial_state_root: BorshDeserialize::try_from_slice(&[0u8; 64]).unwrap(),
                 slot_hash: BorshDeserialize::try_from_slice(&[0u8; 32]).unwrap(),
                 post_state_root: BorshDeserialize::try_from_slice(&[post_root_byte; 64]).unwrap(),
                 proof_of_bond: ProofOfBond {
                     claimed_slot_number: SlotNumber::new(slot),
-                    proof: bond_proof_bytes.to_vec(),
+                    proof: StorageProof {
+                        key: SlotKey::from_slice(b"bond-key"),
+                        value: Some(SlotValue::from(bond_proof_bytes.to_vec())),
+                        proof: BorshDeserialize::try_from_slice(&[0u8; 8]).unwrap(),
+                        namespace: ProvableNamespace::User,
+                    },
                 },
             };
             let serialized = SerializedAttestation::from_attestation(&attestation).unwrap();
