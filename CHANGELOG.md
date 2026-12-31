@@ -258,6 +258,7 @@ since a fully default blanket implementation is not possible with the new traits
 - #2735 Internal change: moves EVM RPC tests to sov-ethereum from sov-demo-rollup
 
 # 2026-04-08
+- #2686 Updates hive testing suite and simplifies analysis
 - #2695 adds a new `ext_getStorageProof` RPC endpoint to the EVM module
 - #2704 Replaces `reth`-related crates. No breakage is intended.
 - #2710 Marks demo-rollup's bank test as flaky.
